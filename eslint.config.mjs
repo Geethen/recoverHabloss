@@ -61,6 +61,7 @@ export default [
         URLSearchParams: "readonly",
         AbortController: "readonly",
         AbortSignal: "readonly",
+        DOMException: "readonly",
         TextEncoder: "readonly",
         btoa: "readonly",
         // --- loaded as classic scripts before the app module
