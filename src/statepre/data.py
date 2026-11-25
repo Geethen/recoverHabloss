@@ -234,7 +234,8 @@ def _pseudo_years(plots: pd.DataFrame) -> list[pd.DataFrame]:
 #: writing side; it lives twice because the two scripts must not import each
 #: other (this one has no ``ee`` dependency and must stay that way).
 POOL_YEAR = {"glance_strict": 2018, "glance_broad": 2018, "lucas": 2018,
-             "hcropland_all": 2020, "hcropland_strict": 2020}
+             "hcropland_all": 2020, "hcropland_strict": 2020,
+             "swisscrop": 2022}
 
 
 def load_glance(pool: str = "glance_strict",
@@ -282,6 +283,35 @@ def _long_pool(frame: pd.DataFrame, pool: str) -> pd.DataFrame:
     })
     out[FEATURES] = frame[bands(year)].astype("float64").to_numpy()
     return out
+
+
+def load_swiss(grassland: str = "cropland",
+               embeddings_dir: Path | None = None) -> pd.DataFrame:
+    """The SwissCrop25 state pool at 2022, under one reading of Grassland.
+
+    ``grassland`` decides where SwissCrop25's 20 grassland declaration codes --
+    intensive/extensive meadow, pasture, alpine pasture, ley -- land in a legend
+    of three. It is a **parameter and not a constant** because section AB4
+    measured what turns on it: 56% of this pool's Cropland mass. That is the same
+    boundary V1b named as the mechanism behind LUCAS's failure, so the two
+    readings are the experiment rather than a detail of it.
+
+    The two readings are the *same rows* with one column rewritten, which is what
+    makes ``swiss_crop`` and ``swiss_nat`` a paired comparison: no resampling, no
+    re-extraction, no difference in geography or count. ``drop`` removes the
+    grassland rows entirely and is the third reading -- a smaller pool that
+    refuses to answer, which is the honest option if neither mapping is right.
+    """
+    if grassland not in ("cropland", "nature", "drop"):
+        raise ValueError("grassland must be 'cropland', 'nature' or 'drop', "
+                         f"got {grassland!r}")
+    frame = _read_pool("swisscrop", embeddings_dir).copy()
+    if grassland == "drop":
+        frame = frame.loc[frame["group"] != "grassland"].reset_index(drop=True)
+    frame["state"] = frame["group"].map(
+        {"artificial": "artificial", "cropland_core": "cropland",
+         "nature_core": "nature", "grassland": grassland}).astype(str)
+    return _long_pool(frame, "swisscrop")
 
 
 def load_hcropland(quality: str = "strict",
@@ -387,6 +417,56 @@ def _arm_glance_lucas_endpoints(plots, seed, pool="glance_strict", **kw):
                      + _endpoints(plots), ignore_index=True)
 
 
+# --- SwissCrop25 (section AC) -------------------------------------------------
+# The LUCAS arm set, restated on a pool that is denser, far more local, and drawn
+# to a legend whose grassland row is explicitly ambiguous. Every arm comes in a
+# `_crop` and a `_nat` reading of identical rows.
+
+@arm("swiss_crop", "the SwissCrop25 2022 pool alone, Grassland read as Cropland.")
+def _arm_swiss_crop(plots, seed, **kw):
+    return load_swiss("cropland")
+
+
+@arm("swiss_nat", "the SwissCrop25 2022 pool alone, Grassland read as Nature. "
+                  "Identical rows to swiss_crop; one column differs.")
+def _arm_swiss_nat(plots, seed, **kw):
+    return load_swiss("nature")
+
+
+@arm("swiss_drop", "SwissCrop25 with the grassland rows removed -- the pool that "
+                   "refuses to answer the ambiguous question.")
+def _arm_swiss_drop(plots, seed, **kw):
+    return load_swiss("drop")
+
+
+@arm("swiss_crop_endpoints", "SwissCrop25 (Grassland=Cropland) + the endpoints. "
+                             "The regional analogue of glance_endpoints.")
+def _arm_swiss_crop_endpoints(plots, seed, **kw):
+    return pd.concat([load_swiss("cropland")] + _endpoints(plots),
+                     ignore_index=True)
+
+
+@arm("swiss_nat_endpoints", "SwissCrop25 (Grassland=Nature) + the endpoints.")
+def _arm_swiss_nat_endpoints(plots, seed, **kw):
+    return pd.concat([load_swiss("nature")] + _endpoints(plots),
+                     ignore_index=True)
+
+
+@arm("glance_swiss_crop_endpoints",
+     "U3's winning union + SwissCrop25 (Grassland=Cropland). "
+     "THE HYPOTHESIS OF SECTION AC.")
+def _arm_glance_swiss_crop_endpoints(plots, seed, pool="glance_strict", **kw):
+    return pd.concat([load_glance(pool), load_swiss("cropland")]
+                     + _endpoints(plots), ignore_index=True)
+
+
+@arm("glance_swiss_nat_endpoints",
+     "U3's winning union + SwissCrop25 (Grassland=Nature).")
+def _arm_glance_swiss_nat_endpoints(plots, seed, pool="glance_strict", **kw):
+    return pd.concat([load_glance(pool), load_swiss("nature")]
+                     + _endpoints(plots), ignore_index=True)
+
+
 def _resample_footprint(pool: pd.DataFrame, footprint: pd.DataFrame,
                         seed: int) -> pd.DataFrame:
     """``pool``'s rows inside ``footprint``'s blocks, resampled to its row count.
@@ -478,6 +558,16 @@ def _arm_glance_eudup_endpoints(plots, seed, pool="glance_strict", **kw):
     glance = load_glance(pool)
     return pd.concat([glance,
                       _resample_footprint(glance, load_glance("lucas"), seed)]
+                     + _endpoints(plots), ignore_index=True)
+
+
+@arm("glance_chdup_endpoints",
+     "density control for section AC: glance_endpoints + GLanCE resampled to "
+     "SwissCrop25's count inside its blocks. Same rows added, no new labels.")
+def _arm_glance_chdup_endpoints(plots, seed, pool="glance_strict", **kw):
+    glance = load_glance(pool)
+    return pd.concat([glance,
+                      _resample_footprint(glance, load_swiss("cropland"), seed)]
                      + _endpoints(plots), ignore_index=True)
 
 

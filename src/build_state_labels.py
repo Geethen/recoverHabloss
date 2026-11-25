@@ -127,9 +127,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import ee
+import numpy as np
 import pandas as pd
 
 from extract_embeddings_gee import (
@@ -148,9 +150,27 @@ YEAR = 2018
 #: The year each source's labels are valid for, and therefore the year its
 #: embeddings are pulled at. Not a free choice: a state label read against the
 #: wrong year's embedding is a mislabelled row wherever the ground changed.
-SOURCE_YEAR = {"lucas": 2018, "glance": 2018, "hcropland": 2020}
+SOURCE_YEAR = {"lucas": 2018, "glance": 2018, "hcropland": 2020,
+               "swisscrop": 2022}
 DEFAULT_OUTPUT = project_data_dir("embeddings")
 HCROPLAND_SHAPEFILE = project_data_dir("hcropland30") / "point_samples.shp"
+
+#: SwissCrop25 lv3 -> the four sampling groups.  ``grassland`` is deliberately
+#: its own group and NOT resolved here: section AB4 measured that 56% of the
+#: Cropland mass turns on where those 20 declaration codes go, which is the same
+#: legend boundary that killed LUCAS (V1b).  Carrying the group through to the
+#: parquet makes ``swiss_crop`` and ``swiss_nat`` two readings of **identical
+#: rows**, so the arm difference is the legend and nothing else.
+SWISS_GROUPS = {
+    "Built-up": "artificial",
+    "Arable Land": "cropland_core",
+    "Permanent": "cropland_core",
+    "Forest": "nature_core",
+    "Water": "nature_core",
+    "Wetland": "nature_core",
+    "Unproductive Area": "nature_core",
+    "Grassland": "grassland",
+}
 
 GLANCE_ASSET = "projects/sat-io/open-datasets/GLANCE/GLANCE_TRAINING_DATA_V1"
 LUCAS_ASSET = "JRC/LUCAS_HARMO/THLOC/V1"
@@ -317,6 +337,128 @@ def hcropland_points(quality: str = "strict",
     return out.drop_duplicates(["lon", "lat"]).reset_index(drop=True)
 
 
+def swisscrop_points(year: int = 2022, per_group: int = 3000,
+                     tiles: int = 6000, purity: float = 0.75,
+                     per_tile_group: int = 3, min_sep: int = 8,
+                     seed: int = 0, cache: Path | None = None) -> pd.DataFrame:
+    """A state pool drawn from SwissCrop25's parcel labels (section AB / AC).
+
+    SwissCrop25 is negative as a *transition* source (AB: its non-crop frame is a
+    frozen swissTLM3D base map).  That verdict does not carry over to this use.
+    A state pool needs one date and one class per location, which is exactly what
+    a base map plus a declaration register supplies, so the question of whether
+    it helps the pretraining phase is open and is what this builds the rows for.
+
+    Three sampling decisions, each of which would bias the pool if made lazily:
+
+    * **Spread over tiles, not within them.**  A 128x128 tile is 1.28 km; taking
+      thousands of pixels from a handful of tiles would buy correlated rows and a
+      pool that is really "n tiles" wide.  Points are drawn from ``tiles``
+      separate cubes, at most ``per_tile_group`` **per group** each and at least
+      ``min_sep`` pixels apart inside one cube.  The per-group cap is not a
+      refinement: built-up is 0.23% of the homogeneous pixels, so a uniform
+      within-tile draw returns essentially none of it.
+    * **Homogeneous 3x3 or nothing.**  AlphaEarth is a 10 m embedding and the
+      geolocation is not exact to the pixel, so a label is kept only where the
+      eight neighbours share its lv3 class and its own cover fraction is at least
+      ``purity``.  This is a real filter, not a formality: it removes most of
+      swissTLM3D's roads and railways, which at 10 m are mixed pixels rather than
+      built-up ones.
+    * **Grassland is not resolved here.**  See ``SWISS_GROUPS``.
+
+    Returns a lon/lat table in EPSG:4326 with ``lv3`` and ``group`` carried, and
+    ``state`` left as the cropland-side reading; ``statepre.data.load_swiss``
+    re-derives it.
+    """
+    import pyproj
+    from concurrent.futures import ThreadPoolExecutor
+    from probe_swisscrop25 import Labels, load_taxonomy, _session
+
+    cache = cache or Path(os.path.expanduser("~/.cache/swisscrop25_probe"))
+    cache.mkdir(parents=True, exist_ok=True)
+    session = _session()
+    _, lv3_of = load_taxonomy(str(cache), session)
+    lab = Labels(year, str(cache), session)
+    keys = sorted(lab.tiles)
+    rng = np.random.default_rng(seed)
+    keys = [keys[i] for i in rng.permutation(len(keys))[:tiles]]
+    print(f"swisscrop {year}: reading {len(keys):,} of {len(lab.tiles):,} tiles",
+          flush=True)
+
+    # EPSG:32632 is the grid every SwissCrop25 tile is written on (AB1), and the
+    # tile name carries its own origin, so no per-tile metadata read is needed.
+    to_wgs = pyproj.Transformer.from_crs(32632, 4326, always_xy=True)
+    # A handful of LNF codes carry a null lv3; they are not a class and must not
+    # become one, so they are dropped from the lookup rather than mapped to "".
+    lut = {int(c): v for c, v in lv3_of.items() if isinstance(v, str) and v}
+    rows = []
+
+    def one(key):
+        try:
+            return key, lab.hard(key, thr=purity)
+        except Exception as exc:                      # a tile is not worth a run
+            print(f"  skipped {key}: {type(exc).__name__}", flush=True)
+            return key, None
+
+    with ThreadPoolExecutor(6) as ex:
+        for key, hard in ex.map(one, keys):
+            if hard is None:
+                continue
+            l3 = np.empty(hard.shape, dtype=object)
+            l3[:] = ""
+            for c in np.unique(hard):
+                if c:
+                    l3[hard == c] = lut.get(int(c), "")
+            # 3x3 homogeneity on lv3, interior only.
+            core = l3[1:-1, 1:-1]
+            same = np.ones(core.shape, bool)
+            for di in (0, 1, 2):
+                for dj in (0, 1, 2):
+                    same &= l3[di:di + core.shape[0], dj:dj + core.shape[1]] == core
+            # Stratify WITHIN the tile.  Artificial is 0.23% of the homogeneous
+            # pixels, so a uniform draw of a handful per tile returns none of it
+            # -- a 60-tile trial drew 0 built-up before this loop was per-group.
+            for group in ("artificial", "cropland_core", "grassland",
+                          "nature_core"):
+                sel = np.zeros(core.shape, bool)
+                for cls, g in SWISS_GROUPS.items():
+                    if g == group:
+                        sel |= core == cls
+                ii, jj = np.where(same & sel)
+                if not len(ii):
+                    continue
+                taken = []
+                for t in rng.permutation(len(ii)):
+                    y, x = int(ii[t]) + 1, int(jj[t]) + 1
+                    if any(abs(y - b) < min_sep and abs(x - b2) < min_sep
+                           for b, b2 in taken):
+                        continue
+                    taken.append((y, x))
+                    e = key[0] + x * 10 + 5       # pixel centre on the 10 m grid
+                    n = key[1] - y * 10 - 5
+                    lon, latd = to_wgs.transform(e, n)
+                    rows.append((lon, latd, l3[y, x], group,
+                                 f"{key[0]}_{key[1]}"))
+                    if len(taken) >= per_tile_group:
+                        break
+
+    frame = pd.DataFrame(rows, columns=["lon", "lat", "lv3", "group", "tile"])
+    print(f"  {len(frame):,} candidate points; groups "
+          f"{frame['group'].value_counts().to_dict()}", flush=True)
+    out = []
+    for g, part in frame.groupby("group"):
+        take = min(per_group, len(part))
+        out.append(part.sample(take, random_state=seed))
+        if take < per_group:
+            print(f"  WARNING: {g} short -- {take:,} of {per_group:,}", flush=True)
+    frame = pd.concat(out, ignore_index=True)
+    # The cropland-side reading, so the parquet is usable without data.py.
+    frame["state"] = frame["group"].map(
+        {"artificial": "artificial", "cropland_core": "cropland",
+         "grassland": "cropland", "nature_core": "nature"})
+    return frame.drop_duplicates(["lon", "lat"]).reset_index(drop=True)
+
+
 def stratified_sample(fc: ee.FeatureCollection, per_class: int, seed: int,
                       keep: list[str]) -> pd.DataFrame:
     """``per_class`` rows per coarse3 state, drawn on a seeded random column.
@@ -380,7 +522,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", default=PROJECT)
     parser.add_argument("--sources", nargs="+", default=["lucas", "glance"],
-                        choices=["lucas", "glance", "hcropland"])
+                        choices=["lucas", "glance", "hcropland", "swisscrop"])
     parser.add_argument("--per-class", type=int, default=5000,
                         help="rows per coarse3 state per source (GEE pools only)")
     parser.add_argument("--seed", type=int, default=0)
@@ -401,6 +543,21 @@ def main() -> None:
                              "cropland point. 'all' is the default because the "
                              "uncertainty rides along and the cut is cheaper to "
                              "make downstream than a re-extraction is")
+    parser.add_argument("--swiss-year", type=int, default=SOURCE_YEAR["swisscrop"],
+                        help="SwissCrop25 season to draw the states from; 2019 "
+                             "and 2020 have incomplete national coverage")
+    parser.add_argument("--swiss-per-group", type=int, default=3000,
+                        help="rows per sampling GROUP (artificial / cropland_core "
+                             "/ grassland / nature_core), not per coarse3 state -- "
+                             "grassland is the swing block and is kept separable")
+    parser.add_argument("--swiss-tiles", type=int, default=6000,
+                        help="tiles to read; built-up is the binding constraint "
+                             "at ~0.5 usable px per tile, the other groups are "
+                             "saturated long before this")
+    parser.add_argument("--swiss-per-tile-group", type=int, default=3)
+    parser.add_argument("--swiss-min-sep", type=int, default=8,
+                        help="minimum pixel separation within a tile and group")
+    parser.add_argument("--swiss-purity", type=float, default=0.75)
     parser.add_argument("--dry-run", action="store_true",
                         help="print pool sizes per state and stop")
     args = parser.parse_args()
@@ -411,15 +568,30 @@ def main() -> None:
     extras = {"lucas": ["elc10_class", "point_id"],
               "glance": ["Dataset_Code", "Continent_Code", "Start_Year",
                          "End_Year", "LC_Confidence", "Glance_ID"],
-              "hcropland": ["uncertainty", "map_id"]}
+              "hcropland": ["uncertainty", "map_id"],
+              "swisscrop": ["lv3", "group", "tile"]}
     tags = {"glance": f"glance_{args.glance_quality}",
-            "hcropland": f"hcropland_{args.hcrop_quality}"}
+            "hcropland": f"hcropland_{args.hcrop_quality}",
+            "swisscrop": "swisscrop"}
 
     for source in args.sources:
-        year = SOURCE_YEAR[source]
+        year = args.swiss_year if source == "swisscrop" else SOURCE_YEAR[source]
         tag = tags.get(source, source)
 
-        if source == "hcropland":
+        if source == "swisscrop":
+            # Like hcropland this is built locally, not queried from an asset --
+            # the labels come out of the HuggingFace tars over HTTP Range.
+            points = swisscrop_points(year=year, per_group=args.swiss_per_group,
+                                      tiles=args.swiss_tiles,
+                                      purity=args.swiss_purity,
+                                      per_tile_group=args.swiss_per_tile_group,
+                                      min_sep=args.swiss_min_sep, seed=args.seed)
+            counts = points["state"].value_counts().to_dict()
+            print(f"\n{tag}: {len(points):,} points at {year}; "
+                  f"states {counts}; lv3 {points['lv3'].value_counts().to_dict()}")
+            if args.dry_run:
+                continue
+        elif source == "hcropland":
             # A local file: no Earth Engine query to count, and no stratified
             # draw to make -- the pool is one state and every point of it is kept.
             points = hcropland_points(args.hcrop_quality)
