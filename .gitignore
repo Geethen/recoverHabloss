@@ -239,3 +239,11 @@ __marimo__/
 # Office exports and a scratch auth notebook: local only
 *.pptx
 geeauth.ipynb
+
+# JavaScript: dependencies live outside the repo (errapp/ and labeller/ setup.sh)
+node_modules/
+*.tsbuildinfo
+
+# Rendered reports (Quarto); the .md sources are what is tracked
+docs/*.html
+docs/*_files/
