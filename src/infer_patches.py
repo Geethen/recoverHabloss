@@ -296,9 +296,12 @@ async def main_async(args):
         patches = patches.head(args.limit)
     print(f"{len(patches)} patches from {args.patches}", flush=True)
 
+    extra = (args.extra_aef, args.extra_s2) if args.extra_aef else None
     models, aef_cols, *_ = fit_models(
         args.s2, args.seed, [args.model], args.seeds, args.model_cache_dir,
-        not args.no_model_cache)
+        not args.no_model_cache, extra, args.extra_tag)
+    # fit_models names an extra-row fit `<recipe>__<tag>`; rasters and meta carry it
+    args.model = f"{args.model}__{args.extra_tag}" if extra else args.model
     entry = models[args.model]
     ref_t, _ = novelty_reference()
     print(f"novelty reference: {ref_t.shape[1]} labelled plots", flush=True)
@@ -392,7 +395,14 @@ def main() -> None:
     parser.add_argument("--model-cache-dir", type=Path,
                         default=project_data_dir("models", "s2_ensembles"))
     parser.add_argument("--no-model-cache", action="store_true")
+    parser.add_argument("--extra-aef", type=Path, default=None,
+                        help="extra labelled rows appended to training, as in "
+                             "infer_s2.py; needs --extra-s2")
+    parser.add_argument("--extra-s2", type=Path, default=None)
+    parser.add_argument("--extra-tag", default="extra")
     args = parser.parse_args()
+    if bool(args.extra_aef) != bool(args.extra_s2):
+        parser.error("--extra-aef and --extra-s2 go together")
     warnings.filterwarnings("ignore")
     asyncio.run(main_async(args))
 

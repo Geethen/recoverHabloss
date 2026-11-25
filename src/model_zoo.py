@@ -1079,6 +1079,47 @@ def to_merged_label(label: str) -> str:
     return f"{veg(before)} -> {veg(after)}"
 
 
+def to_natother_label(label: str) -> str:
+    """Collapse a coarse3 transition to Natural / Other (Cropland + Artificial).
+
+    The alternative middle level to merged2: it puts the noisy Cropland/Nature
+    boundary *across* the middle level instead of inside it, so Cropland <->
+    Nature changes become change at the gate and Cropland <-> Artificial
+    changes become stable (Other -> Other).
+    """
+    if label == RARE_LABEL:
+        return RARE_LABEL
+    before, after = label.split(" -> ")
+    nat = lambda c: "Natural" if c == "Nature" else "Other"  # noqa: E731
+    return f"{nat(before)} -> {nat(after)}"
+
+
+def to_direction_label(label: str) -> str:
+    """Group coarse3 transitions by direction of change, keeping the gate exact.
+
+    stable | loss to built-up (-> Artificial) | recovery (Artificial ->) |
+    change within vegetation (Cropland <-> Nature). Written as ``A -> B`` so
+    ``is_change_label`` still reads the gate off it: only the stable group has
+    equal endpoints.
+    """
+    if label == RARE_LABEL:
+        return RARE_LABEL
+    before, after = label.split(" -> ")
+    if before == after:
+        return "Stable -> Stable"
+    if after == "Artificial":
+        return "Vegetation -> Artificial"
+    if before == "Artificial":
+        return "Artificial -> Vegetation"
+    return "Vegetation -> Vegetation'"
+
+
+#: Middle level of `HierarchicalSoftmaxNN`; every one is a grouping of coarse3,
+#: and the gate is read off whichever is chosen.
+MIDDLE_LEVELS = {"vegart": to_merged_label, "natother": to_natother_label,
+                 "direction": to_direction_label}
+
+
 class HierarchicalSoftmaxNN:
     """Coarse-to-fine transition network with merged2 as the middle level.
 
@@ -1137,6 +1178,7 @@ class HierarchicalSoftmaxNN:
                  siam_combine: str = "conc", siam_year_adapter: str = "none",
                  siam_crfe: str = "none", siam_pyramid: bool = False,
                  siam_fiim: str = "none", siam_hidden=(512, 256),
+                 siam_years: str = "none", siam_years_pos: bool = True,
                  deep_sup_weight: float = 0.0,
                  dice_weight: float = 0.0, dice_level: str = "gate",
                  set_ce_weight: float = 0.0, set_ce_level: str = "fine",
@@ -1171,12 +1213,32 @@ class HierarchicalSoftmaxNN:
                  crt_epochs: int = 0, crt_lr: float = 2e-4,
                  patch_tensor=None, patch_ids=None, patch_augment: bool = True,
                  patch_dim: int = 64,
-                 aef_siam: bool = False):
+                 aef_siam: bool = False, middle: str = "vegart",
+                 block_head=None, block_weight: float = 1.0,
+                 block_hidden: int = 256, block_detach: bool = False,
+                 distill_level: str = "merged"):
         self.columns = list(columns)
         self.arch = arch
         self.loss = loss
         self.epochs = epochs
         self.level_weights = level_weights
+        if middle not in MIDDLE_LEVELS:
+            raise ValueError(f"Unknown middle level: {middle!r}")
+        self.middle = middle
+        # The section-V specialist folded into this network: a second head on the
+        # shared representation, trained only on rows of ``block_head``'s classes,
+        # that redistributes the fine head's mass on that block at inference --
+        # the chain-rule composition, at one forward pass. None = off.
+        self.block_head_classes = list(block_head) if block_head else None
+        self.block_weight = block_weight
+        self.block_hidden = block_hidden
+        # Stop the block head's gradient at the representation, so the trunk
+        # trains exactly as without it and the head is a probe on top.
+        self.block_detach = block_detach
+        # Which level ``soft_merged`` teacher posteriors are given at: "merged"
+        # (the original use) or "fine", where they are coarse3 posteriors -- the
+        # route for distilling a composed base+specialist into one network.
+        self.distill_level = distill_level
         self.hidden = hidden
         self.gamma = gamma
         # --- opt-in training controls (all default to the original full-batch,
@@ -1359,6 +1421,16 @@ class HierarchicalSoftmaxNN:
         # so it cannot change z18/z24 themselves and therefore cannot change what
         # the cosine losses read. See _SiameseTrunk.
         self.siam_fiim = siam_fiim
+        # siam_years != 'none' reads the INTERMEDIATE AlphaEarth years
+        # (_2019.._2023 columns in aef_columns) as graph nodes alongside the two
+        # endpoints -- the Cayley-Encoder of Ulanovski et al. 2026 (arXiv
+        # 2603.22665) with years in place of LLM layers. 'cayley' | 'fc' |
+        # 'deepset' (no edges) pick the graph (src/year_graph.py); the pooled vector joins the mixer
+        # block and those columns are taken OUT of the flat `rest` block, so the
+        # head sees them through the graph only. Listing the same columns with
+        # siam_years='none' is the flat-concat control. two_tower + aef_siam only.
+        self.siam_years = siam_years
+        self.siam_years_pos = siam_years_pos
         # deep_sup_weight > 0 hangs an auxiliary coarse3 head off EVERY hidden
         # stage of the shared encoder and supervises it through the same three
         # nested levels. Discarded at predict time -- like the state head, it
@@ -1711,11 +1783,16 @@ class HierarchicalSoftmaxNN:
                 aef_siam_crfe=self.siam_crfe, aef_siam_pyramid=self.siam_pyramid,
                 aef_siam_hidden=self.siam_hidden,
                 aef_siam_fiim=self.siam_fiim,
+                aef_siam_years=((self.siam_years, self.siam_years_pos,
+                                 self._aef_siam_mid_years())
+                                if self.siam_years != "none" else None),
                 patch_tensor=self.patch_tensor, patch_augment=self.patch_augment,
                 patch_dim=self.patch_dim,
             )
             return trunk, self.tower_dim
         if self.arch == "siamese":
+            if getattr(self, "siam_years", "none") != "none":
+                raise ValueError("siam_years is wired for two_tower + aef_siam only")
             # d is the packed width [x18 | x24 | extra]; the two endpoint blocks
             # are equal by construction in _prepare, so d_end fixes the split.
             d_end = len(self.siam_columns_18)
@@ -1766,7 +1843,7 @@ class HierarchicalSoftmaxNN:
             return x
         return x + std * torch.randn_like(x)
 
-    def _prepare(self, frame, fit: bool):
+    def _prepare(self, frame, fit: bool, stat_rows=None):
         """Standardised model input: flat matrix, or (n, T, C) sequence for gru."""
         if self.arch == "two_tower":
             # Pack [aef | tess | mask_aef | mask_tess]. Each feature block is
@@ -1787,6 +1864,8 @@ class HierarchicalSoftmaxNN:
 
             def block_stats(X, mask):
                 present = mask.ravel() > 0.5
+                if stat_rows is not None:       # XP9 E2: base rows set the statistics
+                    present = present & stat_rows
                 if present.any():
                     return np.nanmean(X[present], 0), np.nanstd(X[present], 0) + 1e-8
                 return np.zeros(X.shape[1], "float32"), np.ones(X.shape[1], "float32")
@@ -1825,12 +1904,13 @@ class HierarchicalSoftmaxNN:
                   if self.siam_extra_columns
                   else np.zeros((len(frame), 0), "float32"))
             if fit:
-                pooled = np.concatenate([X18, X24], axis=0)
+                sr = slice(None) if stat_rows is None else stat_rows
+                pooled = np.concatenate([X18[sr], X24[sr]], axis=0)
                 self.mu_end = np.nanmean(pooled, 0)
                 self.sd_end = np.nanstd(pooled, 0) + 1e-8
-                self.mu_extra = (np.nanmean(Xe, 0) if Xe.shape[1]
+                self.mu_extra = (np.nanmean(Xe[sr], 0) if Xe.shape[1]
                                  else np.zeros(0, "float32"))
-                self.sd_extra = (np.nanstd(Xe, 0) + 1e-8 if Xe.shape[1]
+                self.sd_extra = (np.nanstd(Xe[sr], 0) + 1e-8 if Xe.shape[1]
                                  else np.ones(0, "float32"))
 
             def norm(X, mu, sd):
@@ -1861,8 +1941,9 @@ class HierarchicalSoftmaxNN:
         # column mean after centring -- the same convention _prepare already
         # uses for an absent tower block.
         if fit:
-            self.mu = np.nanmean(X, 0)
-            self.sd = np.nanstd(X, 0) + 1e-8
+            Xf = X if stat_rows is None else X[stat_rows]
+            self.mu = np.nanmean(Xf, 0)
+            self.sd = np.nanstd(Xf, 0) + 1e-8
         Z = (X - self.mu) / self.sd
         return np.where(np.isfinite(Z), Z, 0.0).astype("float32")
 
@@ -1870,7 +1951,8 @@ class HierarchicalSoftmaxNN:
     def _build_hierarchy(self, y: np.ndarray):
         """Fine/merged/gate class lists and the 0/1 aggregation matrices."""
         self.fine_classes_ = sorted(set(y))
-        merged = [to_merged_label(c) for c in self.fine_classes_]
+        to_middle = MIDDLE_LEVELS[getattr(self, "middle", "vegart")]
+        merged = [to_middle(c) for c in self.fine_classes_]
         self.merged_classes_ = sorted(set(merged))
         gate = ["change" if is_change_label(m) else "stable"
                 for m in self.merged_classes_]
@@ -1883,7 +1965,7 @@ class HierarchicalSoftmaxNN:
 
         m_idx = {c: i for i, c in enumerate(self.merged_classes_)}
         g_idx = {c: i for i, c in enumerate(self.gate_classes_)}
-        fine_to_merged = np.array([m_idx[to_merged_label(c)] for c in self.fine_classes_])
+        fine_to_merged = np.array([m_idx[to_middle(c)] for c in self.fine_classes_])
         merged_to_gate = np.array(
             [g_idx["change" if is_change_label(c) else "stable"]
              for c in self.merged_classes_]
@@ -1967,6 +2049,17 @@ class HierarchicalSoftmaxNN:
         head_modules = self._build_head(rep_dim, n_fine)
         trunk = (self.gru,) if self.arch == "gru" else (self.trunk,)
         self._modules_ = trunk + head_modules
+        self._block_net = None
+        if getattr(self, "block_head_classes", None):
+            self._block_idx = [self.fine_classes_.index(c)
+                               for c in self.block_head_classes
+                               if c in self.fine_classes_]
+            if len(self._block_idx) >= 2:
+                self._block_net = nn.Sequential(
+                    nn.Linear(rep_dim, self.block_hidden), nn.GELU(),
+                    nn.Linear(self.block_hidden, len(self._block_idx)),
+                ).to(self.device)
+                self._modules_ = self._modules_ + (self._block_net,)
 
     def _make_peer(self, in_shape, n_fine: int):
         """The co-teaching partner: same configuration, different initialisation.
@@ -2218,10 +2311,45 @@ class HierarchicalSoftmaxNN:
         to_logits = self.to_head(rep)[:, self._to_idx]
         return from_logits + to_logits + self.fine_bias
 
+    def _compose_block(self, p_fine, rep):
+        """Chain-rule composition: block mass from the fine head, split by the
+        block head. Identity when no block head is configured."""
+        import torch
+
+        if getattr(self, "_block_net", None) is None:
+            return p_fine
+        idx = torch.as_tensor(self._block_idx, device=p_fine.device)
+        mass = p_fine[:, idx].sum(1, keepdim=True)
+        p_fine = p_fine.clone()
+        p_fine[:, idx] = mass * torch.softmax(self._block_net(rep), dim=1)
+        return p_fine
+
+    def _block_loss(self, rep, fine_b):
+        """The block head's loss: block rows only, conditional on the block."""
+        import torch
+
+        local = self._block_local[fine_b]
+        keep = local >= 0
+        if not bool(keep.any()):
+            return rep.sum() * 0.0
+        if getattr(self, "block_detach", False):
+            rep = rep.detach()
+        p = torch.softmax(self._block_net(rep[keep]), dim=1)
+        return level_loss(p, local[keep], self.loss, self._block_w, self.gamma)
+
     def _levels(self, p_fine, fine_t, merged_t, gate_t,
                 w_fine, w_merged, w_gate, wf, wm, wg, extras: bool = True,
-                per_sample: bool = False):
+                per_sample: bool = False, fine_known=None, merged_known=None,
+                row_w=None):
         """Weighted sum of the fine/merged/gate losses for one batch of probs.
+
+        ``row_w`` (float per row) and ``merged_known`` (0/1 per row) are the
+        label-policy hooks (``fit(sample_weight=, known=)``). With either set,
+        every level is taken per row, multiplied by its row weight and by the
+        mask of the levels that row is known at, and divided by the batch's
+        total row weight -- so all-ones weights are the plain mean, and a masked
+        row contributes nothing at the masked level without inflating the
+        others. With neither set this is the path it always was, bit for bit.
 
         ``extras=False`` drops the terms that are properties of the *objective*
         rather than of the three levels -- the endpoint marginals and the Dice
@@ -2248,8 +2376,32 @@ class HierarchicalSoftmaxNN:
         # the noise on, at the configured loss.
         coarse = dict(rob) if self.robust_levels == "all" else dict(
             rob, robust="none")
-        loss = (wf * level_loss(p_fine_obs, fine_t, self.loss, w_fine, self.gamma,
-                                **rob)
+        if (row_w is not None or merged_known is not None) and not per_sample:
+            n = p_fine.shape[0]
+            w = row_w if row_w is not None else p_fine.new_ones(n)
+            wf_row = w if fine_known is None else w * fine_known
+            wm_row = w if merged_known is None else w * merged_known
+            denom = w.sum().clamp_min(1e-12)
+            per = lambda p, t, lw, kw: level_loss(  # noqa: E731
+                p, t, self.loss, lw, self.gamma, **dict(kw, reduce=False))
+            loss = (wf * (per(p_fine_obs, fine_t, w_fine, rob) * wf_row).sum() / denom
+                    + wm * (per(p_merged, merged_t, w_merged, coarse) * wm_row).sum() / denom
+                    + wg * (per(p_gate, gate_t, w_gate, coarse) * w).sum() / denom)
+            if not extras:
+                return loss
+            if self.dice_weight > 0:
+                loss = loss + self.dice_weight * self._dice_loss(
+                    p_fine, p_gate, fine_t, gate_t, w_fine_row=wf_row, w_gate_row=w)
+            return loss
+        if fine_known is None:
+            l_fine = level_loss(p_fine_obs, fine_t, self.loss, w_fine, self.gamma, **rob)
+        else:
+            # per row, zeroed where the coarse3 class is unknown, and averaged
+            # over the whole batch so a known row weighs what it always did
+            l_fine = level_loss(p_fine_obs, fine_t, self.loss, w_fine, self.gamma,
+                                **dict(rob, reduce=False)) * fine_known
+            l_fine = l_fine if per_sample else l_fine.mean()
+        loss = (wf * l_fine
                 + wm * level_loss(p_merged, merged_t, self.loss, w_merged,
                                   self.gamma, **coarse)
                 + wg * level_loss(p_gate, gate_t, self.loss, w_gate, self.gamma,
@@ -2362,7 +2514,8 @@ class HierarchicalSoftmaxNN:
 
         return mask, score_idx, cal_idx, q
 
-    def _dice_loss(self, p_fine, p_gate, fine_t, gate_t):
+    def _dice_loss(self, p_fine, p_gate, fine_t, gate_t, w_fine_row=None,
+                   w_gate_row=None):
         """Soft-Dice over the change class, or macro over the coarse3 classes.
 
         The hybrid half of Zhang et al.'s "deep supervision and hybrid loss":
@@ -2378,6 +2531,12 @@ class HierarchicalSoftmaxNN:
         the 46-plot transition contributes as much as the 4,200-plot stable one,
         and unlike focal loss that weighting is on the overlap rather than on
         the per-sample gradient.
+
+        ``w_fine_row`` / ``w_gate_row`` (label policies) make the memberships
+        weighted: a row counts with its weight in both the overlap and the
+        sizes, and a row whose fine class is unknown (weight 0 at that level)
+        is out of the fine-level overlap entirely -- its placeholder class
+        would otherwise be counted as truth. None is the unweighted statistic.
         """
         import torch
 
@@ -2388,9 +2547,17 @@ class HierarchicalSoftmaxNN:
             change_idx = 1 - self._stable_gate_idx
             p = p_gate[:, change_idx]
             y = (gate_t != self._stable_gate_idx).to(p.dtype)
+            if w_gate_row is not None:
+                return 1.0 - ((2.0 * (p * y * w_gate_row).sum() + eps)
+                              / ((p * w_gate_row).sum() + (y * w_gate_row).sum() + eps))
             return 1.0 - (2.0 * (p * y).sum() + eps) / (p.sum() + y.sum() + eps)
         onehot = torch.zeros_like(p_fine)
         onehot.scatter_(1, fine_t[:, None], 1.0)
+        if w_fine_row is not None:
+            w = w_fine_row[:, None]
+            inter = (p_fine * onehot * w).sum(0)
+            denom = (p_fine * w).sum(0) + (onehot * w).sum(0)
+            return (1.0 - (2.0 * inter + eps) / (denom + eps)).mean()
         inter = (p_fine * onehot).sum(0)
         denom = p_fine.sum(0) + onehot.sum(0)
         return (1.0 - (2.0 * inter + eps) / (denom + eps)).mean()
@@ -2409,7 +2576,7 @@ class HierarchicalSoftmaxNN:
             "-- arch must be 'siamese', or 'two_tower' with aef_siam=True")
 
     def _deep_sup_loss(self, fine_t, merged_t, gate_t,
-                       w_fine, w_merged, w_gate, wf, wm, wg):
+                       w_fine, w_merged, w_gate, wf, wm, wg, **policy):
         """The three-level loss, repeated at every hidden stage of the encoder.
 
         Each stage's pair is combined the way the head combines the final one --
@@ -2426,8 +2593,10 @@ class HierarchicalSoftmaxNN:
         for head, (h18, h24) in zip(self.deep_heads, self._siam_stages()):
             d = h24 - h18
             p = torch.softmax(head(torch.cat([h18, h24, d, d.abs()], dim=1)), dim=1)
+            # ``policy`` = the label-policy row weights and level masks, applied
+            # to every auxiliary head exactly as to the main one
             term = self._levels(p, fine_t, merged_t, gate_t, w_fine, w_merged,
-                                w_gate, wf, wm, wg, extras=False)
+                                w_gate, wf, wm, wg, extras=False, **policy)
             total = term if total is None else total + term
         return total / max(len(self.deep_heads), 1)
 
@@ -2446,7 +2615,37 @@ class HierarchicalSoftmaxNN:
                       + level_loss(p_to, to_t, self.loss, self._w_to, self.gamma))
 
     def fit(self, frame, y, unlabelled_frame=None, soft_merged=None,
-            state_frame=None):
+            state_frame=None, fine_known=None, sample_weight=None, known=None,
+            base_stats=None, base_bn=True):
+        """Train on ``frame``/``y`` (coarse3 labels); see the class docstring.
+
+        ``base_stats`` (opt-in, XP9 E2): a boolean per row marking the *base*
+        rows. Only they set the input standardisation and the BatchNorm running
+        statistics -- hard-negative rows still carry gradient but no longer shift
+        what the network treats as the data's mean and scale. None is the
+        unchanged path, bit for bit. ``base_bn=False`` keeps the BatchNorm
+        statistics as they were and applies the mask to the standardisation only;
+        ``base_bn='masked'`` makes every training-mode BatchNorm normalise the
+        whole batch by the base rows' batch statistics (train and eval then agree);
+        True recalibrates only the running statistics, after each step.
+
+        ``fine_known`` (bool per row, default all True) marks rows whose coarse3
+        class is unknown -- a merged2-only label such as an external built-up
+        onset pool, which knows ``Vegetation -> Artificial`` but not whether the
+        land was Cropland or Nature. Such a row carries a placeholder fine class
+        inside the right merged group (so its merged and gate targets are
+        exact) and is masked out of the **fine** term only.
+
+        ``sample_weight`` (float per row) and ``known`` (int per row: 2 = fine
+        class known, 1 = merged level only, 0 = gate only) are the label-policy
+        hooks (``src/build_label_policies.py``): a row's loss is scaled by its
+        weight at every level it is known at -- the main three-level loss, every
+        deep-supervision head and the Dice term -- and the levels it is not
+        known at see it not at all. The placeholder ``y`` of a partial row must
+        still sit inside the right group of every level it IS known at. Leave
+        both None for the unweighted path, bit for bit. Not combined with
+        ``fine_known``.
+        """
         import torch
         import torch.nn as nn
 
@@ -2454,7 +2653,15 @@ class HierarchicalSoftmaxNN:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         if self.arch == "gru":
             self.year_columns = TemporalTransitionNN._year_columns(self.columns)
-        Xs = self._prepare(frame, fit=True)
+        base_rows = None
+        bn_rows = None
+        masked_bn = False
+        if base_stats is not None:
+            base_rows = np.asarray(base_stats, dtype=bool)
+            assert base_rows.shape == y.shape and base_rows.any(), "bad base_stats mask"
+            bn_rows = base_rows if base_bn is True else None
+            masked_bn = base_bn == "masked"
+        Xs = self._prepare(frame, fit=True, stat_rows=base_rows)
 
         fine_to_merged, merged_to_gate = self._build_hierarchy(y)
         f_code = {c: i for i, c in enumerate(self.fine_classes_)}
@@ -2558,12 +2765,75 @@ class HierarchicalSoftmaxNN:
                                 device=self.device)
         w_gate = torch.tensor(class_weights(gate_t, n_gate, coarse_mode),
                               device=self.device)
+        self._fine_known = None
+        if fine_known is not None and not np.all(fine_known):
+            fine_known = np.asarray(fine_known, dtype=bool)
+            assert fine_known.shape == fine_t.shape, "fine_known must align with y"
+            # Wired into the plain batch path only. Each of these reads fine_t
+            # somewhere else (a class prior, a second loss, a peer network), and a
+            # placeholder fine class would leak into it.
+            clash = {"weighted fine loss": weight_mode != "none",
+                     "mixup_alpha": self.mixup_alpha > 0, "noise_rate": self.noise_rate > 0,
+                     "endpoint_weight": self.endpoint_weight > 0,
+                     "deep_sup_weight": self.deep_sup_weight > 0,
+                     "dice_weight": self.dice_weight > 0,
+                     "set_ce_weight": self.set_ce_weight > 0,
+                     "elr_weight": self.elr_weight > 0, "coteach": self.coteach not in (None, False, "off"),
+                     "crt_epochs": getattr(self, "crt_epochs", 0) > 0,
+                     "block head": getattr(self, "_block_net", None) is not None}
+            bad = [k for k, v in clash.items() if v]
+            if bad:
+                raise NotImplementedError(f"fine_known is not wired into: {bad}")
+            self._fine_known = torch.tensor(fine_known, device=self.device)
+
+        # Label-policy row weights and level masks. Any non-trivial value sends
+        # every loss term through the weighted path of `_levels`; all-ones
+        # weights with every level known are the plain path and stay on it.
+        self._policy = None
+        if sample_weight is not None or known is not None:
+            if fine_known is not None:
+                raise ValueError("pass `known`, not `fine_known`, with label policies")
+            sw = (np.ones(len(y)) if sample_weight is None
+                  else np.asarray(sample_weight, dtype="float64"))
+            kn = (np.full(len(y), 2) if known is None else np.asarray(known, dtype=int))
+            assert sw.shape == kn.shape == fine_t.shape, "weights/known must align with y"
+            assert (sw >= 0).all() and sw.sum() > 0 and set(np.unique(kn)) <= {0, 1, 2}
+            if not (np.all(sw == 1.0) and np.all(kn == 2)):
+                clash = {"weighted fine loss": weight_mode != "none",
+                         "mixup_alpha": self.mixup_alpha > 0,
+                         "noise_rate": self.noise_rate > 0,
+                         "endpoint_weight": self.endpoint_weight > 0,
+                         "set_ce_weight": self.set_ce_weight > 0,
+                         "elr_weight": self.elr_weight > 0,
+                         "coteach": self.coteach not in (None, False, "off"),
+                         "crt_epochs": getattr(self, "crt_epochs", 0) > 0,
+                         "block head": getattr(self, "_block_net", None) is not None,
+                         "siam_state_weight": self.siam_state_weight > 0,
+                         "distillation": self.distill_weight > 0 and soft_merged is not None,
+                         "early_stop": bool(self.early_stop),
+                         "minibatch / sampler": (self.batch_size is not None
+                                                 or self.sampler == "gh")}
+                bad = [k for k, v in clash.items() if v]
+                if bad:
+                    raise NotImplementedError(f"label policies are not wired into: {bad}")
+                dev = dict(device=self.device, dtype=torch.float32)
+                self._policy = dict(row_w=torch.tensor(sw, **dev),
+                                    fine_known=torch.tensor(kn >= 2, **dev),
+                                    merged_known=torch.tensor(kn >= 1, **dev))
 
         Xt = torch.tensor(Xs, device=self.device)
         fine_tt = torch.tensor(fine_t, device=self.device, dtype=torch.long)
         merged_tt = torch.tensor(merged_t, device=self.device, dtype=torch.long)
         gate_tt = torch.tensor(gate_t, device=self.device, dtype=torch.long)
         wg, wm, wf = self.level_weights
+        if getattr(self, "_block_net", None) is not None:
+            local = np.full(n_fine, -1, dtype="int64")
+            local[self._block_idx] = np.arange(len(self._block_idx))
+            self._block_local = torch.tensor(local, device=self.device)
+            in_block = local[fine_t][local[fine_t] >= 0]
+            self._block_w = torch.tensor(
+                class_weights(in_block, len(self._block_idx), weight_mode),
+                device=self.device)
 
         # Teacher posteriors, aligned to this fit's merged class order by NAME (a
         # teacher trained on a different subset may not carry every class) and
@@ -2571,7 +2841,10 @@ class HierarchicalSoftmaxNN:
         # masked out rather than dropped, so the hard-label loss still sees them.
         self._soft = self._soft_mask = None
         if self.distill_weight > 0 and soft_merged is not None:
-            q = pd.DataFrame(soft_merged).reindex(columns=self.merged_classes_)
+            level_classes = (self.fine_classes_
+                             if getattr(self, "distill_level", "merged") == "fine"
+                             else self.merged_classes_)
+            q = pd.DataFrame(soft_merged).reindex(columns=level_classes)
             q = q.to_numpy("float64")
             keep = np.isfinite(q).all(1) & (np.nansum(q, 1) > 0)
             q = np.where(np.isfinite(q), q, 0.0)
@@ -2695,6 +2968,8 @@ class HierarchicalSoftmaxNN:
             it = torch.as_tensor(np.asarray(idx), device=self.device, dtype=torch.long)
             fb, mb, gb = fine_tt[it], merged_tt[it], gate_tt[it]
             Xb = Xt[it]
+            if masked_bn:
+                self._bn_mask = base_tt[it]
             if self.mixup_alpha > 0 and len(idx) > 1:
                 lam = float(rng.beta(self.mixup_alpha, self.mixup_alpha))
                 order = torch.randperm(len(idx), device=self.device)
@@ -2708,8 +2983,18 @@ class HierarchicalSoftmaxNN:
                                                     w_gate, wf, wm, wg))
             rep = net._inject(net._encode(net._inject(Xb, "input")), "rep")
             p_fine = torch.softmax(net._fine_logits(rep), dim=1)
-            loss = net._levels(p_fine, fb, mb, gb, w_fine, w_merged, w_gate,
-                               wf, wm, wg)
+            policy = ({} if self._policy is None
+                      else {k: v[it] for k, v in self._policy.items()})
+            if policy:
+                loss = net._levels(p_fine, fb, mb, gb, w_fine, w_merged, w_gate,
+                                   wf, wm, wg, **policy)
+            else:
+                loss = net._levels(p_fine, fb, mb, gb, w_fine, w_merged, w_gate,
+                                   wf, wm, wg,
+                                   fine_known=None if self._fine_known is None
+                                   else self._fine_known[it])
+            if getattr(net, "_block_net", None) is not None:
+                loss = loss + net.block_weight * net._block_loss(rep, fb)
             if self.elr_weight > 0:
                 loss = loss + self.elr_weight * net._elr_loss(p_fine, it)
             if self.deep_sup_weight > 0:
@@ -2718,7 +3003,7 @@ class HierarchicalSoftmaxNN:
                 # (the unlabelled Barlow pass and the external state pass both
                 # overwrite them).
                 loss = loss + self.deep_sup_weight * self._deep_sup_loss(
-                    fb, mb, gb, w_fine, w_merged, w_gate, wf, wm, wg)
+                    fb, mb, gb, w_fine, w_merged, w_gate, wf, wm, wg, **policy)
             if self.align_weight > 0 and self.arch == "two_tower":
                 loss = loss + self.align_weight * net._align_loss()
             if (self.arch in ("siamese", "two_tower")
@@ -2733,7 +3018,8 @@ class HierarchicalSoftmaxNN:
                     # overwrite them -- same constraint as _deep_sup_loss.
                     loss = loss + self.siam_mssm_weight * net._siam_mssm_loss(stable)
                 if self.siam_cos_weight > 0:
-                    loss = loss + self.siam_cos_weight * net._siam_cos_loss(stable)
+                    loss = loss + self.siam_cos_weight * net._siam_cos_loss(
+                        stable, row_w=policy.get("row_w"))
                 if self.siam_barlow_weight > 0:
                     loss = loss + self.siam_barlow_weight * net._siam_barlow_loss(stable)
                 if self._Xu_siam is not None:
@@ -2772,8 +3058,9 @@ class HierarchicalSoftmaxNN:
             if self._soft is not None:
                 # Soft cross-entropy at the merged2 level, averaged over the rows
                 # the teacher actually scored.
-                p_merged = p_fine @ self._M
-                ce = -(self._soft[it] * torch.log(p_merged.clamp_min(1e-8))).sum(1)
+                p_lvl = (p_fine if getattr(self, "distill_level", "merged") == "fine"
+                         else p_fine @ self._M)
+                ce = -(self._soft[it] * torch.log(p_lvl.clamp_min(1e-8))).sum(1)
                 keep = self._soft_mask[it]
                 loss = loss + self.distill_weight * (
                     (ce * keep).sum() / keep.sum().clamp_min(1.0))
@@ -2859,6 +3146,10 @@ class HierarchicalSoftmaxNN:
         if self.siam_state_pretrain > 0:
             self._pretrain_state(Xs, fine_t, tr_idx)
 
+        self._bn_mask = None
+        if masked_bn:
+            base_tt = torch.as_tensor(base_rows, device=self.device)
+            self._install_masked_bn()
         best_f1, best_snap, since_best = -1.0, None, 0
         for _epoch in range(self.epochs):
             self._epoch = _epoch
@@ -2886,7 +3177,11 @@ class HierarchicalSoftmaxNN:
                     coteach_step(chunk, _epoch)
                     continue
                 optimiser.zero_grad()
-                loss = batch_loss(chunk)
+                if bn_rows is None:
+                    loss = batch_loss(chunk)
+                else:
+                    with self._frozen_bn_stats():       # full batch: no running update
+                        loss = batch_loss(chunk)
                 if self.arch == "moe" and self.moe_aux > 0 and \
                         getattr(self.trunk, "last_importance", None) is not None:
                     imp = self.trunk.last_importance
@@ -2905,6 +3200,13 @@ class HierarchicalSoftmaxNN:
                     self._noise_scale = grad_ema[0] / (grad_ref[0] + 1e-12)
                 optimiser.step()
                 schedule.step()
+                if bn_rows is not None:
+                    # the running statistics eval() will use come from the base
+                    # rows alone, in the same train-mode regime (dropout on)
+                    with torch.no_grad():
+                        bi = torch.as_tensor(np.flatnonzero(bn_rows), device=self.device,
+                                             dtype=torch.long)
+                        self._encode(self._inject(Xt[bi], "input"))
             if val_idx is not None:
                 for module in self._modules_:
                     module.eval()
@@ -2920,6 +3222,8 @@ class HierarchicalSoftmaxNN:
                     since_best += 1
                     if since_best >= self.patience:
                         break
+        if masked_bn:
+            self._remove_masked_bn()
         if best_snap is not None:
             restore(best_snap)
         if peer is not None:
@@ -3070,6 +3374,28 @@ class HierarchicalSoftmaxNN:
                 "aef_siam needs matching _2018/_2024 columns for every band; "
                 f"got {len(i18)} and {len(i24)}")
         return i18, i24, rest
+
+    def _aef_siam_mid_years(self):
+        """Index blocks into ``aef_columns`` for each year strictly between the
+        endpoints, in year order, each in the endpoints' band order -- so node
+        *k* position *i* is the same measurement as ``x18[i]``. Raises when a
+        year does not carry every band, for the same reason as the permutation.
+        """
+        cols = self.aef_columns
+        stem = lambda i: cols[i].rsplit("_", 1)[0]  # noqa: E731
+        i18, _, _ = self._aef_siam_permutation()
+        want = [stem(i) for i in i18]
+        years = sorted({c.rsplit("_", 1)[1] for c in cols
+                        if c.rsplit("_", 1)[-1].isdigit()} - {"2018", "2024"})
+        blocks = []
+        for y in years:
+            blk = sorted((i for i, c in enumerate(cols) if c.endswith(f"_{y}")), key=stem)
+            if [stem(i) for i in blk] != want:
+                raise ValueError(f"siam_years: year {y} does not carry every endpoint band")
+            blocks.append(blk)
+        if not blocks:
+            raise ValueError("siam_years set but aef_columns hold no intermediate years")
+        return blocks
 
     def _siam_pair(self):
         """The last endpoint embedding pair, wherever the siamese encoder sits.
@@ -3344,6 +3670,48 @@ class HierarchicalSoftmaxNN:
             terms.append(F.cross_entropy(self.state_head(z), self._y_state[sub]))
         return sum(terms) / max(len(terms), 1)
 
+    def _install_masked_bn(self):
+        """Training-mode BatchNorm over the base rows of the batch only (XP9 E2).
+
+        Every ``BatchNorm1d`` of the trunk gets an instance ``forward`` that, while
+        ``self._bn_mask`` is set and the input has that many rows (or twice as
+        many: the two endpoints stacked), takes mean/variance from the masked rows
+        and applies them to all of them. Any other pass (state pool, unlabelled
+        pixels) falls through to the stock layer."""
+        import torch
+        import torch.nn as nn
+
+        owner = self
+        for mod in self.trunk.modules():
+            if not isinstance(mod, nn.BatchNorm1d):
+                continue
+            stock = mod.forward
+
+            def fwd(x, mod=mod, stock=stock):
+                m = owner._bn_mask
+                if not (mod.training and m is not None and x.shape[0] in (len(m), 2 * len(m))):
+                    return stock(x)
+                mm = m if x.shape[0] == len(m) else torch.cat([m, m])
+                xb = x[mm]
+                mean, var = xb.mean(0), xb.var(0, unbiased=False)
+                if mod.momentum:
+                    with torch.no_grad():
+                        mod.running_mean.mul_(1 - mod.momentum).add_(mod.momentum * mean)
+                        n = xb.shape[0]
+                        mod.running_var.mul_(1 - mod.momentum).add_(
+                            mod.momentum * var * n / max(n - 1, 1))
+                return ((x - mean) / torch.sqrt(var + mod.eps)) * mod.weight + mod.bias
+
+            mod.forward = fwd
+
+    def _remove_masked_bn(self):
+        import torch.nn as nn
+
+        self._bn_mask = None
+        for mod in self.trunk.modules():
+            if isinstance(mod, nn.BatchNorm1d) and "forward" in mod.__dict__:
+                del mod.forward
+
     @contextlib.contextmanager
     def _frozen_bn_stats(self):
         """Forward through the trunk without updating BatchNorm running stats.
@@ -3367,7 +3735,7 @@ class HierarchicalSoftmaxNN:
             for module, momentum in saved:
                 module.momentum = momentum
 
-    def _siam_cos_loss(self, stable):
+    def _siam_cos_loss(self, stable, row_w=None):
         """Gate-supervised cosine between the two endpoint embeddings.
 
         A stable plot is one piece of ground measured twice, so its 2018 and
@@ -3391,9 +3759,10 @@ class HierarchicalSoftmaxNN:
         z18, z24 = self._siam_pair()
         return self._pair_margin_term(
             z18, z24, stable, metric="cos", margin=self.siam_cos_margin,
-            stable_margin=self.siam_cos_stable_margin)
+            stable_margin=self.siam_cos_stable_margin, row_w=row_w)
 
-    def _pair_margin_term(self, a, b, stable, *, metric, margin, stable_margin):
+    def _pair_margin_term(self, a, b, stable, *, metric, margin, stable_margin,
+                          row_w=None):
         """One scale's contrastive term: pull stable pairs together, push change apart.
 
         Factored out of ``_siam_cos_loss`` so the multi-scale term applies the
@@ -3430,6 +3799,13 @@ class HierarchicalSoftmaxNN:
             if change.any():
                 terms.append(torch.clamp(margin - d[change],
                                          min=0.0).pow(2).mean())
+        elif row_w is not None:
+            # label-policy weights: each group's mean becomes a weighted mean
+            for grp, val in ((stable, torch.clamp(1.0 - cos - stable_margin, min=0.0)),
+                             (change, torch.clamp(cos - margin, min=0.0))):
+                wg = row_w[grp]
+                if grp.any() and float(wg.sum()) > 0:
+                    terms.append((val[grp] * wg).sum() / wg.sum())
         else:
             if stable.any():
                 terms.append(torch.clamp(1.0 - cos[stable] - stable_margin,
@@ -3537,8 +3913,9 @@ class HierarchicalSoftmaxNN:
         with torch.no_grad():
             # The fine head is the clean posterior (T is a training-time
             # correction, not applied at inference).
-            p_fine = torch.softmax(self._fine_logits(self._encode(
-                torch.tensor(Xs, device=self.device))), dim=1)
+            rep = self._encode(torch.tensor(Xs, device=self.device))
+            p_fine = self._compose_block(
+                torch.softmax(self._fine_logits(rep), dim=1), rep)
             p_merged = p_fine @ self._M
         return p_fine.cpu().numpy(), p_merged.cpu().numpy()
 
@@ -3618,7 +3995,8 @@ class HierarchicalSoftmaxNN:
             # g_a is 1 (present) and, for `additive` with a non-maskable
             # AlphaEarth tower, hard-wired to 1. gated_mean then divides by
             # max(1 + 0, 1) = 1. Either way the fused rep is r_a untouched.
-            p_fine = torch.softmax(self._fine_logits(rep), dim=1)
+            p_fine = self._compose_block(
+                torch.softmax(self._fine_logits(rep), dim=1), rep)
             p_merged = p_fine @ self._M
         return p_fine.cpu().numpy(), p_merged.cpu().numpy()
 
@@ -3911,6 +4289,7 @@ class _TwoTowerTrunk:
                 aef_siam_dim: int = 128, aef_siam_combine: str = "conc",
                 aef_siam_crfe: str = "none", aef_siam_pyramid: bool = False,
                 aef_siam_fiim: str = "none", aef_siam_hidden=(512, 256),
+                aef_siam_years=None,
                 patch_tensor=None, patch_augment: bool = True,
                 patch_dim: int = 64):
         import torch
@@ -3951,14 +4330,23 @@ class _TwoTowerTrunk:
                 # any column order works and there is nothing to get wrong.
                 if aef_siam_perm is not None:
                     i18, i24, rest = aef_siam_perm
+                    mid, years = [], None
+                    if aef_siam_years is not None:
+                        # Intermediate years go LAST, year by year, each block
+                        # in the endpoints' band order, and leave `rest`.
+                        kind, pos, mid = aef_siam_years
+                        flat = {i for blk in mid for i in blk}
+                        rest = [i for i in rest if i not in flat]
+                        years = (kind, pos, len(mid))
                     self.aef_tower = _SiameseTrunk(
                         d_end=len(i18), d_extra=len(rest), out_dim=out_dim,
                         siam_dim=aef_siam_dim, dropout=dropout,
                         combine=aef_siam_combine, crfe=aef_siam_crfe,
                         pyramid=aef_siam_pyramid, fiim=aef_siam_fiim,
-                        hidden=aef_siam_hidden,
-                        reorder=torch.tensor(list(i18) + list(i24) + list(rest),
-                                             dtype=torch.long))
+                        hidden=aef_siam_hidden, years=years,
+                        reorder=torch.tensor(
+                            list(i18) + list(i24) + list(rest)
+                            + [i for blk in mid for i in blk], dtype=torch.long))
                 else:
                     self.aef_tower = tower(d_aef, dropout)
                 if patch_tensor is None:
@@ -4147,10 +4535,15 @@ class _SiameseTrunk:
     def __new__(cls, d_end: int, d_extra: int, out_dim: int, siam_dim: int,
                 dropout: float, combine: str = "conc", year_adapter: str = "none",
                 reorder=None, crfe: str = "none", pyramid: bool = False,
-                fiim: str = "none", hidden=(512, 256)):
+                fiim: str = "none", hidden=(512, 256), years=None):
         import torch
         import torch.nn as nn
         import torch.nn.functional as F
+        # years = (kind, pos, n_mid): the packed input then ends with n_mid
+        # intermediate-year blocks of d_end columns, AFTER the d_extra block.
+        # They are read only as nodes of a year graph (src/year_graph.py) whose
+        # pooled vector of YEAR_DIM joins the mixer block.
+        YEAR_DIM = 64
 
         if combine not in ("diff", "conc"):
             raise ValueError(f"Unknown siamese combine: {combine}")
@@ -4164,6 +4557,8 @@ class _SiameseTrunk:
         d_comb = (2 if combine == "diff" else 4) * siam_dim + 1
         if crfe in ("sum", "full", "rand", "randattn"):
             d_comb += siam_dim
+        if years is not None:
+            d_comb += YEAR_DIM
 
         class _Net(nn.Module):
             def __init__(self):
@@ -4251,6 +4646,15 @@ class _SiameseTrunk:
                     self.fiim_gate = nn.Linear(2 * siam_dim, siam_dim)
                     nn.init.zeros_(self.fiim_gate.weight)
                     nn.init.zeros_(self.fiim_gate.bias)
+                self.years = years
+                if years is not None:
+                    from year_graph import YearGraphEncoder
+                    kind, pos, n_mid = years
+                    # Nodes: 2018, the n_mid middle years, 2024 -- in time order,
+                    # so a position embedding (pos=True) means "this year".
+                    self.year_graph = YearGraphEncoder(
+                        d_end, n_mid + 2, out_dim=YEAR_DIM, pos=pos,
+                        kind={"deepset": "none"}.get(kind, kind))
 
             def _run_enc(self, x):
                 """``enc`` run stage by stage: (z, [h1, h2]).
@@ -4342,7 +4746,15 @@ class _SiameseTrunk:
                     # from the flat trunk. That is the precedent for testing it.
                     parts.append(z18 + z24)
                 if self.d_extra:
-                    parts.append(x[:, 2 * self.d_end:])
+                    parts.append(x[:, 2 * self.d_end:2 * self.d_end + self.d_extra])
+                if self.years is not None:
+                    # Raw standardised blocks (before any year adapter): the
+                    # graph is a separate reader of the series, not of f.
+                    mid = x[:, 2 * self.d_end + self.d_extra:].reshape(
+                        n, self.years[2], self.d_end)
+                    nodes = torch.cat([x[:, None, :self.d_end], mid,
+                                       x[:, None, self.d_end:2 * self.d_end]], dim=1)
+                    parts.append(self.year_graph(nodes))
                 self.last_z18, self.last_z24 = z18, z24
                 block = torch.cat(parts, dim=1)
                 if self.crfe in ("attn", "full", "randattn"):

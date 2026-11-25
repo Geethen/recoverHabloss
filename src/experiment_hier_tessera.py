@@ -119,7 +119,7 @@ def attach_tessera(frame: pd.DataFrame, tess_path: Path):
     cols = ["PLOTID", *te18, *te24, "_eff18", "_eff24", "_effboth"]
     frame = frame.merge(tess[cols], on="PLOTID", how="left")
     for f in ("_eff18", "_eff24", "_effboth"):
-        frame[f] = frame[f].fillna(False)
+        frame[f] = frame[f].fillna(False).astype(bool)
 
     tediff = [c.replace("_2018", "_diff") for c in te18]
     diff = frame[te24].to_numpy("float32") - frame[te18].to_numpy("float32")
