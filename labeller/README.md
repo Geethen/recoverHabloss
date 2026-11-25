@@ -1,0 +1,283 @@
+# labeller — steps 1 to 3
+
+A fast labelling front end on AlphaEarth embeddings. It streams 256 px AlphaEarth GeoZarr tiles from
+source.coop and runs tiny ONNX models (similarity / k-means clusters / click classifier) in the
+browser, on WebGPU when there is one and on the CPU (WebAssembly) when not. On top of that it
+adds the deployed labelling app's labelling panel: click a pixel, call its 2018 and 2024 class, save.
+
+Step 1 is deliberately small: no server, no imagery. Labels live in the browser (localStorage) and
+leave as a CSV. **Step 2** adds the deployed app's layer controls (imagery basemaps, Esri Wayback with
+the 2018/2024 swipe, Earth Engine layers), `V` / `B` for the 2018 / 2024 imagery, Google Earth and Wayback
+links, a picker for the nine-class W1ac25 maps on disk, a polygon tool, and two more exports. The sections
+below marked *step 2* are the new ones; "What came from where (step 2)" says which `app/` function each
+feature was ported from.
+
+## Setup and run
+
+```bash
+labeller/setup.sh          # npm install into ~/.cache/labeller-node (CIFS has no symlinks); ~620 MB
+cd labeller && npm run dev # http://localhost:5180/
+npm run typecheck          # tsc --noEmit
+npm run build              # vite build -> labeller/dist
+```
+
+`node_modules` is outside the repo, resolved by one plugin in `vite.config.mjs` and by `paths` in
+`tsconfig.json` (the approach of `errapp/web/vite.config.mjs`). Override with
+`LABELLER_NODE_MODULES`; the port with `LABELLER_PORT`.
+
+Tests (geo pixi env): `tests/test_labeller_cell.py` (TS cell vs `src/label_cell.py`, in node via
+esbuild) and `tests/test_labeller_web.py` (Chromium with WebGPU off; needs `npm run build` first and
+the network; about 3-6 minutes, software GL). Step 2: `tests/test_labeller_step2.py` (node: the data
+middleware, qml vs rasterio, the mesh, error types, polygon cells vs shapely, the cells CSV through
+`build_hard_negatives.sample_cells`, the links vs `app.js`) and `tests/test_labeller_step2_web.py`
+(Chromium; builds into a temp dir and starts its own `vite preview`, so a running `npm run dev` is not
+touched; needs the network; the Earth Engine test skips, saying why, when the token broker is unreachable).
+
+`setup.sh` now also installs `geotiff` (the nine-class GeoTIFFs) and `proj4` (the exact UTM mesh), both
+listed in `package.json`.
+
+## The labelling unit
+
+The snapped Sentinel-2 10 m pixel: UTM of the MGRS zone (32V and Svalbard exceptions), floored to
+10 m. `src/label/cell.ts` is `app/js/cell.js` with types, logic unchanged. Every click selects the
+cell *and* does what the mode does (similarity query, classifier example). The selected cell is
+outlined in yellow (the exact UTM square projected to lon/lat); saved cells are filled and outlined
+by transition (legend in the panel); a ring marks the selection below zoom 16 where a 10 m square is
+sub-pixel. The cell id is `<epsg>_<x0>_<y0>` and is the `point_id`.
+
+**Two footprints.** The similarity query (and a classifier example) reads the AlphaEarth mosaic
+pixel (EPSG:4326 grid) under the click, while the label is the UTM 10 m cell. They are different
+squares and differ slightly, more so at high latitude. That is expected, not a bug: the model overlay
+is a guide to where to look, the cell is what you label.
+
+## Storage and the CPU fallback
+
+* Labels are in localStorage under `labeller:labels:v1:<expert_id>` (one workspace per labeller, as
+  `LS.key` in `app/js/app.js`). The labeller name is committed on blur/Enter; `expert_id` is
+  `slugExpert(name)` exactly as in the deployed app (`x-ann`, `x-anon` when blank). A failed write
+  (quota, private mode) shows an error toast instead of "Saved"; the label stays in the tab so Export
+  still has it.
+* `seconds_on_point` is the deployed timer (time on the cell minus time the tab was hidden).
+* CSV quoting also quotes a bare `\r`. `toCSV` in `app/js/app.js` does not, so a note containing one
+  would be split on re-import there; not changed in `app/`.
+* Import compares `labelled_at` as dates (ties go to the import), reports added / replaced / skipped as
+  older / rejected (non-finite lon, lat or cell), and reloads the form if the selected cell was
+  replaced.
+* ONNX: WebGPU when there is an adapter. If its session or device then fails, the models fall back
+  to the WebAssembly provider once for the rest of the session and the panel says
+  "CPU (WebGPU failed)"; a session that failed to create is not retried per tile; a device-lost run
+  drops and releases the GPU sessions and recreates them on the CPU.
+
+## Keys (mirror the deployed app; `?` shows them in the app)
+
+| keys | action |
+|---|---|
+| `A` `S` `D` | 2018 class: Nature / Cropland / Artificial |
+| `Z` `X` `C` | 2024 class |
+| `U` unsure, `K` cannot interpret, `M` mixed 10 m square, `G` imagery date gap, `T` change seen endpoints match, `R` flag for review | flags (same tooltips) |
+| `1` `2` `3` | confidence; required to save unless `K` (which needs a reason instead) |
+| `Enter` / `Ctrl+Enter` in the notes box | save the selected cell |
+| `←` `→` | **previous / next patch** of the strip at the bottom (step 3; as the deployed app's ←/→ walk its points) |
+| `Shift`+`←` `→` | previous / next saved label (flies to it and selects it) |
+| `Backspace` | back to the previously selected cell (while drawing a polygon: drop the last vertex) |
+| `V` / `B` | *step 2.* Show the **2018** / **2024** imagery of the active source (below) |
+| `P` | *step 2.* Draw a polygon: click vertices; `Enter` or double-click closes, `Backspace` drops the last vertex, `Esc` cancels |
+| `Delete` | *step 2.* Delete the selected saved label (cell or polygon), after a confirm |
+| Alt+click | *step 2.* Select the 10 m cell under a saved polygon (a plain click there selects the polygon) |
+| hold `Space` | hide the embedding overlay (the patch map and the labels stay) |
+| `Esc` | cancel a polygon being drawn, else blur the focused control (or close help) |
+| `?` | help |
+
+Keys are ignored while typing in text inputs, textareas, selects and contentEditable. Unlike the
+deployed app, radio/checkbox/range inputs are *not* "typing" here: the example's mode selector and
+sliders leave one focused after a click, which would otherwise silence every hotkey until Esc.
+Selects are blurred after a change for the same reason. A radio/checkbox focused with Tab keeps Space
+and the arrows; a focused slider keeps only its navigation keys (arrows, Home, End, PageUp/Down).
+While the help overlay is open only `?` and `Esc` act (as the deployed lightbox). The upstream example
+had **no keyboard bindings** to conflict with; its one modifier binding is shift-click = negative
+example in Classifier mode, kept.
+
+## Layers (step 2)
+
+The **Map controls** card (top, left of the labelling panel) is the deployed app's `#ctrl-right`:
+
+* **Basemap**: the app's list (Esri World Imagery, Esri + place labels, EOX Sentinel-2 cloudless 2017-2025
+  with 2018 and 2024 marked, OpenStreetMap) plus the labeller's own dark map, which stays the default. The
+  checkbox below it shows or hides the AlphaEarth embedding overlay (as does holding Space).
+* **Esri Wayback**: the release list, the *only releases with new imagery here* filter (on by default),
+  the capture-date read-out (two probe waves, dated rows only, band nearest the working zoom; `no dated
+  survey` is an answer, not a failure), the swipe split snapped to 2018 and 2024 in two passes, and the
+  swipe's two date labels in one row at the top (left of x = 396 px here, clear of the Embeddings panel).
+  Turning it on opens the swipe at the two endpoints. With no cell selected it reads the map centre.
+* **Earth Engine**: the app's `EE_PRESETS` / `EE_LAYERS` (Dynamic World, ESRI land cover, WorldCover,
+  Hansen, JRC, GHSL, Open Buildings, terrain), every layer with its end year and a legend. The token comes
+  from the campaign's broker, which is the Apps Script `/exec` URL and submit token in `app/config.js`:
+  the dev and preview servers serve that file at `/app-config.js` at request time, so **nothing of it is
+  copied into `labeller/`** (a test checks). A production `dist/` served by something else has no
+  `/app-config.js`; the card then shows the app's own "Connect Earth Engine" sign-in path (client id box).
+  An overlay is minted around the selected cell (or the loaded patch, or the view) and re-minted when the
+  selection leaves the middle 60% of that box, not on every click.
+* **One source at a time**, exactly `useMapSource`: choosing a basemap turns Wayback and the Earth Engine
+  layer off, turning Wayback on turns the layer off, and so on. Raster layers are added to the labeller's
+  maplibre style under a `deck-floor` sentinel, so every deck.gl layer (embeddings, patch map, cells,
+  polygons) draws above them; the swipe's second map gets the same deck layers except the embeddings.
+
+**`V` / `B`** show the 2018 / 2024 member of the active source: Wayback: one release, swipe off (the swipe
+is a tick box away), snapped by release date at once and then to the release whose *capture* date at the
+point is nearest the target; EOX: the cloudless 2018 / 2024 mosaic; Earth Engine: `dw18`/`dw24` or
+`esri18`/`esri24`; any other source says it has no year pair (a toast). The card's "On screen" line and a
+pill at the top of the map say which year (and, for Wayback, the capture date and its distance from the
+target) is showing.
+
+Saved labels also carry `imagery_a` / `imagery_b` (the capture notes of the imagery on screen, `wbCaptureNote`
+as in `app.js` 1483; `imagery_b` only while the swipe is on). The `?eeProject=`, `?eeAuthMode=`, `?eeClientId=`,
+`?eeTokenUrl=` ... overrides of `app.js` 85-95 work. With a V / B single view on, selecting another cell
+re-snaps THAT year (both passes), never the swipe pair, and the gap warning is measured against that year's
+target. A failed Earth Engine tile is reported in the card (`eeTileError`). The dev and preview servers
+listen on 127.0.0.1 only; `/app-config.js` and `/maps/*` answer GET/HEAD only, send
+`Cross-Origin-Resource-Policy: same-origin`, and refuse anything whose real path leaves `data/inference`.
+
+## The patch picker (step 2)
+
+The **Embeddings** panel starts with *Model map (W1ac25, nine classes)*: choose a patch and a seed block,
+and the map flies to it and draws it. The maps are `data/inference/nature4_*_20261118b_W1ac25_s{0,5}/
+*_nature4_nine.tif` (oslo and xian_slide4 in s0 and s5, cov_p0026 and cov_p0070 in s0), **found by glob**
+by `server/maps.mjs` at every request and served read-only at `/maps/index.json` and
+`/maps/<run>/<file>` (Range supported; a whitelist of the globbed names, so nothing outside the maps and
+their `.qml` is reachable). The hard-negative refits (`H_*_W1ac25`) are not listed.
+
+* **Codes and colours come from the `.qml`** and from nothing else (CLAUDE.md: codes follow the sorted
+  class list, not the palette order). "Change only" means from != to, decided from the *name*.
+* **The raster is drawn exactly**: `src/patchmap/geo.ts` is `errapp/web/src/geo.ts` (proj4, exact UTM
+  cell transforms, a textured mesh of BitmapLayers) generalised from errapp's fixed 1024-cell tile to any
+  w x h in blocks of at most 128 cells. Worst residual against the exact projection on the six maps:
+  0.010 px (errapp measured 0.017).
+* The cell readout shows the map's nine-class class at the selected cell (`Nature -> Nature [code 8]`); for a
+  polygon, the share of its cells in each class.
+
+## Polygons (step 2)
+
+`P`, then click the vertices; `Enter` or a double-click closes, `Backspace` drops the last vertex, `Esc`
+cancels. Only a click adds a vertex (a drag pans). The finished polygon is the **current selection**, and
+the same panel labels it: `A`/`S`/`D` + `Z`/`X`/`C`, flags, confidence, notes, `Enter` saves. A polygon
+label is one row (`point_id` = `poly_...`, lon/lat = centroid); its **cells** are the 10 m cells whose
+centres fall inside it, on the UTM lattice of the zone of its centroid (`src/label/polygon.ts`, errapp's
+`cellsInPixelPolygon` with absolute coordinates; the zone logic is `cell.ts`'s, 32V and Svalbard included).
+A polygon that crosses a zone seam is clipped to the centroid's zone and says so; one over 250,000 cells
+(25 km^2) is refused. Saved polygons are drawn filled by transition; click inside one to select it (Alt+click
+for the cell under it); `Delete` removes the selected label after a confirm; `←`/`→` walk cells and
+polygons together. They live in the same per-expert localStorage as cell labels.
+
+## Step 3
+
+* **Stable only** (from = to, judged by the qml names) next to *Change only*: the two are one setting, ticking one
+  unticks the other, neither shows all.
+* **Patch strip** (bottom of the map): one dot per W1ac25 patch, ported from the deployed app's sample strip
+  (`app/label_app.html` 502, `app.js` 2330-2411, `app.css` 751-771; see the header of `src/ui/patch-strip.tsx`).
+  The dots are numbered and carry the patch name as tooltip; `cur` = the loaded patch; `done` = at least one saved label
+  inside its bounding box (the app's other dot states have no counterpart here and are not drawn). A click loads the
+  patch exactly as the picker does, and the two stay in sync (the seed block remains the picker's choice).
+  **`←` / `→` walk the patches** (as the deployed app's walk its points); **`Shift`+`←`/`→` step the saved labels**.
+  On a focused dot (Tab reaches the strip; one tab stop, roving tabindex) `←` `→` `Home` `End` `Enter` `Space` are the
+  strip's own, as `wireStrip`'s.
+* **The strip's look is the app's**: `#strip` and `#counts` are a full-width row under the map (as `label_app.html` 502-503),
+  with `app.css` 751-776 verbatim (17 px dots, 4 px radius, `--ok` done fill, 2 px `--accent` outline at offset 1 px) and the
+  variables' light and dark values; the dot number shows only while the patch has no label (`paintDot`); `#counts` reads
+  "N patches · M with labels". The computed dot style is the same as the app's (checked against `label_app.html` served
+  with `python -m http.server`).
+* **Max-class probability layer** (patch controls, *Layer*): every map's `*_nine_probs.tif` (9 bands, posterior x 250) is served
+  by the same whitelist and fetched only when the layer or the low-confidence filter is switched on. Band k is class code k:
+  checked from the band descriptions against the qml on load (a mismatch refuses the layer). Each pixel is coloured by
+  max p on a viridis ramp over [1/9, 1] (legend under the control), drawn on the same exact UTM mesh, obeying the opacity
+  slider and the change-only / stable-only filters (judged on the argmax class). *Low confidence only* keeps pixels with max
+  p < t (slider). The selected cell's readout adds the top three classes with their probabilities. Where the first-index
+  argmax of the uint8 posterior differs from the class map (0.001-0.37% of pixels, always an exact tie of two bands) the
+  class map's own pick wins, so argmax(probs) equals the class map everywhere.
+* **Change mode**: next to RGB / Similarity / Clusters / Classifier. Each pixel is coloured by 1 - cosine of its
+  dequantised 2018 and 2024 embeddings (signed square, /127.5^2; -128 nodata masked) through the existing colormap and a
+  threshold. The year selector does not apply and says so.
+* **Features** for Similarity / Clusters / Classifier: *One year* (as before, the default) or *2018 + difference*: 128
+  values per pixel, dequantised e2018 followed by e2024 - e2018, built **inside the ONNX graph** from two int8 tiles, so
+  uploads stay int8. Both need the second year's tile (a second download); the layer is then pinned to 2018.
+  `models/make_models.py` extends the upstream script (`developmentseed/deck.gl-raster` `examples/experimental/
+  onnx-embeddings/models/make_models.py`) with `similarity_diff`, `clusters_diff`, `classifier_diff` and `change`, and
+  gives `clusters` a `bias` input (zeros = the upstream dot product; `-|c|^2/2` = Euclidean assignment). Regenerate with a
+  throwaway venv (not the geo env; `onnx` is not installed there):
+  `python3 -m venv /var/tmp/lab3/venv && /var/tmp/lab3/venv/bin/pip install numpy onnx onnxruntime onnxscript &&
+  /var/tmp/lab3/venv/bin/python labeller/models/make_models.py labeller/public/models` (it checks every graph against
+  NumPy as upstream does).
+* **E-means replaces k-means for fitting the centroids** (the `clusters` graph still only assigns): `src/analysis/emeans.ts`
+  is a port of the NumPy/CPU path of **e-means** (Meta FAIR, `facebookresearch/faiss` `contrib/e_means`, **MIT licence**,
+  Copyright (c) Meta Platforms, Inc. and affiliates; "E-Means: Scaling Laws for Mini-Batch K-Means",
+  https://arxiv.org/abs/2611.09501), with upstream's variable names and file:line citations: the initialisation, the
+  batch and step scaling laws (quality batch for d <= 16), the cosine EMA step schedule, `nepochs` (5, fractional allowed),
+  and the default cost-based cluster revival. It works in both feature spaces (64-d, 128-d). Not ported: the closing
+  handover (upstream's documented alternative without captured assignments is used), mass-based revival, the GPU classes.
+  A *Fit: e-means (default) / k-means* toggle keeps the old spherical k-means to compare. The panel shows the fit time and
+  the final mean squared distance (e-means) or mean 1 - cos (k-means).
+* Tests: `tests/test_labeller_step3.py` (scaling laws vs Python; TS e-means vs faiss `NumpyEmeans` as distributions over 12
+  seeds on recorded Oslo pixels, `tests/data/oslo_aef_sample.npz`; e-means vs k-means; the graphs vs NumPy; needs the venv
+  above plus `tests/step3_ref/ref_emeans.py`'s setup, skips without), `tests/test_labeller_step3_web.py` (stable-only
+  pixels, the strip and its keys, Change and the diff features against NumPy on a recorded tile) and
+  `tests/bench_labeller_step3.py` (the slowdown benchmark).
+
+## Export
+
+`Export CSV` writes `labeller_explore_labels.csv` with the deployed app's `EXPORT_COLS`
+(so `src/label_rounds.py` reads it): `campaign` (`labeller`), `batch_id` (`explore`), `point_id`,
+`lon`, `lat` (cell centre), `class_2018`, `class_2024`, `transition`, `is_change`, `flags` (`|`
+joined), `confidence`, `change_year`, `notes`, `calibration`, `reference`, `channel`, `rank`,
+`score`, `expert_id`, `labeller`, `labelled_at`, `seconds_on_point`, `uninterpretable_reason`,
+`imagery_a`, `imagery_b`, `app_version`, `assigned`, `blind_transition`, `mismatch_reason` — then
+four columns only this app has: `epsg`, `cell_x`, `cell_y`, `year_shown` (calendar year of the
+embedding layer on screen when saved), and, last, **`geometry`** (step 2): the WKT `POLYGON((lon lat, ...))`
+of a polygon label, empty on a cell label. Columns with no meaning here are written empty. `Import CSV`
+restores an export (newer `labelled_at` wins per label), polygons included.
+
+Step 2 adds two more files:
+
+* **Polygons GeoJSON** (`labeller_explore_polygons.geojson`): EPSG:4326 (CRS84), one feature per polygon
+  label, exterior counter-clockwise, with the label's fields and `n_cells`, `area_m2`, `epsg`.
+* **Cells CSV** (`labeller_explore_cells.csv`): one row per labelled 10 m cell (every cell of a polygon, the
+  one cell of a cell label; `cannot interpret` has no class and is left out), in errapp's column set, which
+  is what `src/build_hard_negatives.py --cells` reads (`mark_id, epsg, col, row, x, y, label, error_type`;
+  `label` is the judged `From -> To` name). Where a **patch map is loaded and covers the cell**, `col`/`row`
+  index that map, `model9`/`model9_name` are its nine-class read and `error_type` is the model against the
+  label (`src/error_types.py`, ported to `src/label/errorTypes.ts` and tied to it on all 81 pairs by a
+  test); elsewhere those columns are blank, and a blank `error_type` is kept by `sample_cells` (it is not
+  "correct"). `x`/`y` are UTM cell centres in the label's own zone.
+
+## What came from where
+
+* Upstream: `examples/experimental/onnx-embeddings` of developmentseed/deck.gl-raster at commit
+  `9ac7a491372204ce4b601b19a323267aa77da305`, with the local CPU-fallback patch (WebAssembly
+  execution provider when there is no WebGPU adapter: `src/onnx/runtime.ts`,
+  `src/onnx/model-runner.ts`, and the WebGPU gate removed in `App.tsx`). `src/aef`,
+  `src/analysis`, `src/gpu`, `src/onnx`, `public/models` are the example's.
+* npm 0.10.0 of `@developmentseed/deck.gl-raster` / `deck.gl-zarr` (+ `morecantile`) has every API
+  the example uses, so **nothing is vendored**.
+* `src/shared/` are local copies of the few `deck.gl-raster-examples-shared` components used
+  (Chakra provider/theme, field, tooltip, range slider, colormap preview, deck overlay, loading
+  widget); the DevSeed icons and footer links were dropped.
+* From the deployed app (`app/`): see the table in the report; `src/label/{classes,store,keys}.ts`,
+  `src/label/label.css`, `src/ui/label-panel.tsx`.
+* Models: `public/models/*.onnx`.
+
+## What came from where (step 2)
+
+| feature | source |
+|---|---|
+| card markup, Wayback card, Earth Engine card | `app/label_app.html` 116-130, 167-213, 245-301 (`src/layers/card.ts`; pixel inspector omitted) |
+| card CSS | `app/app.css` 295-479, 827-847, 873-875, 1054-1063, 1104, scoped to `#ctrl-right` (`src/layers/layers.css`) |
+| basemaps, EOX years, anchors | `app.js` 2552-2608, 2637-2638 (`src/layers/imagery.ts`) |
+| `useMapSource` | `app.js` 3055-3076 |
+| Wayback: state, dates, metadata probe, local releases, snapping | `app.js` 3140-3708, `initWayback` 3812-4398 |
+| Earth Engine: broker token, presets, layers, tile errors, legend box | `app.js` 5018-6166, `initEE` 6435-6538 |
+| Google Earth / Wayback links | `app.js` 2915-2980, 3020-3023 (`src/layers/links.ts`, verbatim) |
+| Stable only, the patch strip (`←`/`→`), Change mode, the 2018 + difference features, e-means | step 3 (see above); strip: `app.js` 2330-2411 |
+| `V` / `B`, the "On screen" read-out, the pill, `deck-floor`, polygon tool, patch picker, exports | new, in the app's style |
+
+Not ported (and why): the capture-date prefetch and bake (`wbSeed*`, `wbPrefetch*`: no batch), the chip
+strip and the pixel inspector (they need `s2Chip` and the batch's evidence), the 5 km footprint / 100 m
+scale-box overlays (no batch cell), Space-flicker of the swipe (Space already hides the embedding overlay
+here). `Backspace` stays "back to the previous cell" outside polygon drawing, as in the app.
