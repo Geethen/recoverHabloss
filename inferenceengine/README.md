@@ -38,7 +38,7 @@ $PY -m inferenceengine.bench_fetch
 $PY -m inferenceengine.bench_gpu --aoi oslo_x6 --repeats 3   # GPU step only, data in RAM
 $PY -m inferenceengine.bench_sweep --help                    # throughput/resource sweeps
 
-# tests (131, offline)
+# tests (offline)
 $PY -m pytest tests/test_inferenceengine_*.py -q
 ```
 
@@ -78,13 +78,13 @@ NATURE4_DEF=crib $PY src/extpools_lab.py --map XPc2 -- --seeds 5 --nine --sharpe
     --aois oslo --save-ensemble data/models/nature4_XPc2_s0          # once
 NATURE4_DEF=crib $PY -m inferenceengine --model nature4 \
     --ensemble-dir data/models/nature4_XPc2_s0 --aoi oslo            # exact
-NATURE4_DEF=crib $PY -m inferenceengine --model nature4 --ensemble-dir ... --fp16 \
+NATURE4_DEF=crib $PY -m inferenceengine --model nature4 --ensemble-dir ... \
     --tiles @keys.txt --layout zone --output-dir OUT                 # region run
 ```
 
 Outputs: `*_merged2.tif` is the **four-class** map (codes in `LEVEL` order:
 loss, gain, stable, other -- read the `.qml`), `*_coarse3.tif` the nine-class
-map, `*_change.tif` loss/gain, and with `--sharpen` (default 1.0)
+map, `*_change.tif` loss/gain, and with `--sharpen A` (default off since v14)
 `*_merged2_sharp.tif` / `*_coarse3_sharp.tif`. The stem carries the arm and
 the first 8 hex of the ensemble's payload hash (`nature4_XPc2_3d32d7cb`).
 
@@ -198,8 +198,15 @@ How it works (design checked with agy, code reviewed by agy and codex):
   used first, needed > 15 min for Norway's 23 layers because it re-reads and
   recompresses everything.
 - **Resume.** Strips of 8192 rows are journalled; run the same command again after a
-  crash. Strips stay on local disk if they fit, otherwise they move to the output
+  crash. Each journal records its files' sizes; a strip with a missing or short file
+  is inferred again at the start of the resume, not found out at the final assembly. Strips stay on local disk if they fit, otherwise they move to the output
   folder as each one closes.
+
+- **GPU memory.** A CUDA out-of-memory halves the sub-batch (floor 8192) and repeats the
+  window; `infer.oom_backoffs` in the run record counts them. Checked with a 0.7 GB cap
+  on a 3.7 Mpx box: one halving, 38 four-class px differ (half-precision rounding).
+- **Leave the sea out.** The model runs on everything inside `--region`. For Norway use
+  `data/external/norway_boundary/norway_land500m.gpkg` (land + 500 m, see its README).
 
 Same map as the tile route: identical coverage; class codes differ on 4-8 pixels per
 million (half-precision rounding). Where a pixel centre falls exactly on a source
@@ -216,6 +223,59 @@ Norway (134 tiles, 4.2 Gpx, 22 layers with probabilities), measured 2026-12-11:
 All 22 layers against the tile route: same valid pixels, class codes differ on < 4 per
 million, percentages by at most 1 point (one pixel excepted). RAM ~25 GB. The GPU is
 now the limit (~90 % busy; 2.8 Mpx/s on its own); the network ran at ~150 MB/s.
+
+## 2e. The fast tile engine: `--tiles` for a global run (2026-12-11)
+
+With `--model nature4`, half precision (now its default) and no `--sharpen` (now its
+default too), `--tiles` runs the same code as `country`: `fastnature4`, `cogpack`, no
+pixels outside the boundary. Use it for the global run; use `country` to check a model on
+one region first. The log says `engine: fast`, or `engine: standard (reason)` when an
+option needs the old path: `--sharpen`, `--no-fp16`, `--no-cog`, `--probs` with a codec
+other than zstd, conformal sets that are not LAC, the deployed model.
+
+```bash
+# a country: the boundary file picks the tiles and is the clip
+NATURE4_DEF=crib $PY -m inferenceengine --model nature4 --ensemble-dir ENS --conformal CP.pkl --probs \
+    --tiles norway.gpkg --own-zone --output-dir OUT --mosaic norway --mosaic-crs EPSG:32633
+
+# all land, in chunks of 200 tiles, resumable (run it again to continue)
+NATURE4_DEF=crib inferenceengine/global_run.sh OUT LAND.zip 1 200 -- --model nature4 \
+    --ensemble-dir ENS --conformal CP.pkl --probs --clip LAND.zip --clip-buffer 500 --own-zone
+```
+
+- **`--clip auto|none|FILE`**, `--clip-buffer M`: the model runs only inside these
+  polygons plus M metres (30). `auto` is the `--tiles` boundary file. A tile with nothing
+  inside gets the record `empty_no_overlap`. The clip's hash is part of the resume
+  settings, so clipped and whole tiles cannot be mixed in one output folder.
+- **`--own-zone`**: each tile runs only in its own UTM zone's 6 degrees (+30 m).
+  Neighbouring zones' tiles overlap; without this those pixels are inferred twice.
+- **How** (`fasttiles.py`): windows go pick -> GPU -> collect -> write on separate
+  threads. Failure isolation, records, staging and retries are `run_tiles`' own, unchanged.
+- **Mosaic.** `--mosaic` packs each layer straight into its COG (`cogpack`); GDAL's COG
+  conversion is gone, for sharpened runs too. Layers are joined in as many passes as the
+  free local disk needs.
+- **Found by the Norway run:** the share answers size 0 for about 1 in 5,000 files just
+  renamed. Records now hold the size of the local file, every copy is checked against it,
+  and a resume reruns a tile whose file is short.
+- **Found in review (agy, codex):** a share error while writing a record or a failure log
+  could lose a tile silently or stop the worker; it now fails that tile, which is retried.
+  If the fast forward does not match the fp32 ensemble the run stops (exit 4).
+
+Norway, 134 tiles, 4.2 Gpx, 22 layers, GPU not shared:
+
+| | old `--tiles` | fast `--tiles` | `country` |
+|---|---|---|---|
+| inference | 80-90 min | 31 min (2.24 Mpx/s) | 29.6 min |
+| mosaic / files | 16 min | 7.9 min | 4.7 min |
+| **total** | **~100 min** | **39 min** | **34.5 min** |
+
+Against the verified Norway map: class codes differ on about 4 pixels per million (half
+precision), and 12 of 4.2 billion pixels are nodata that were not before. Those 12 lie
+inside their own zone, where that zone's source tile has no data but the neighbour's has.
+
+All land within 500 m (OSM, 60 S to 84 N): 31,373 tiles to open, ~1,370 Gpx to run (from a
+sample of 300), so about 7 days on this GPU at this rate. Tests:
+`tests/test_inferenceengine_fasttiles.py`.
 
 ## 3. How it works
 
@@ -246,8 +306,8 @@ index + header -> window plan -> fetch (obstore ranges, shared limiter)
   codes return to the host.
 - `writer.py`: `ClassMapWriter`, paletted uint8 + overviews + `.qml`, using the
   deployed writer's palettes, written in place window by window.
-- `download.py`: fetches the AOI patch as raw int8, 64-band pixel-interleaved,
-  north-up, -128 kept; a second run on the same AOI skips the network.
+- `download.py`: fetches the AOI patch as raw int8, 64 bands stored one by one
+  with a predictor (v13), north-up, -128 kept; a second run on the same AOI skips the network.
 - `tiles.py`: the tile-sharded persistent worker (`--tiles`), v6; per-tile
   failure isolation, status records, failure log, staging + publish, v9.
 - `pairing.py`: exact 2018 -> 2024 tile pairing from the index's UTM columns.
@@ -271,6 +331,38 @@ index + header -> window plan -> fetch (obstore ranges, shared limiter)
   ranges, which is what the reader issues.
 
 ## 5. Results
+
+### v13 (2026-12-11): one decode task per block, merged requests in `country`, smaller patches
+
+Came out of a second look at rumi (v7): rumi itself still cannot read the source
+COGs, but three of its habits transfer. No pixel changes in any of them.
+
+- **One decode task per block** (`RangeReader._decode_block`), not one per plane.
+  The 64 hand-offs a block took Python's GIL from the thread feeding the GPU.
+- **`country` merges sparse block rows** as `--tiles` has since v12. The logic is
+  now `engine.RowGroups`, used by both `SharedBlocks` and `country.Blocks`. Only
+  blocks of a window's first zone join a row (a fallback-zone block may never be
+  needed), a planned block that is never read releases its row, and a retried
+  block fetches itself, not the row. `--no-coalesce` turns it off; the run record
+  has `requests`, `coalesced_rows` and `row_failures`.
+- **Download mode** writes band-interleaved with predictor 2 and reads with at
+  most 8 threads instead of `--concurrency`. Patches written before are still
+  read; delete them to get the new layout.
+
+Old against new, alternating, all output rasters identical:
+
+| | old | new |
+|---|---|---|
+| `country`, sparse coast, 115 Mpx, 22 layers | 62.9 / 60.7 / 62.7 s | 58.4 / 56.5 / 59.0 s |
+| `country`, dense inland, 103 Mpx, 22 layers | 43.4 / 44.2 / 45.5 s | 41.9 / 43.6 / 42.5 s |
+| fetch + decode only, oslo_x6, blocks in RAM (median of 6) | 1.32 s | 1.16 s |
+| fetch + decode only, oslo_x6, network (median of 10) | 9.8 s | 10.0 s (tie: runs spread 7.6-12.4) |
+| download mode, oslo_x6: patch on disk | 2.10 GB | 1.24 GB |
+| download mode, oslo_x6: summed read time, warm | 20.9-22.5 s | 7.7-8.4 s |
+
+A warm download-mode run still takes 7-8 s either way: model load and the GPU step
+set it. Streaming the deployed model is bound by the network and does not change.
+Tests: `tests/test_inferenceengine_v13.py`.
 
 ### v12 (2026-12-09): row coalescing -- fewer requests on sparse tiles
 

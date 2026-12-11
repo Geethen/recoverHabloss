@@ -16,9 +16,10 @@ once per output block and every layer is gathered through it:
 * zones fill in priority order, and a later zone only fills pixels every earlier
   one left at nodata -- gdalwarp's "last source wins, nodata never overwrites".
 
-Worker threads own their read handles; each output has one handle behind a lock
-(a GDAL dataset is not thread-safe). Outputs are sparse local GTiffs, converted
-to COGs by the caller.
+Worker threads own their read handles. Each output is a ``cogpack.Raster``: a
+window is compressed once, in its worker thread, into the final file's own tiles
+and overviews, so there is no raster to convert to a COG afterwards (that
+conversion was most of a country mosaic's time) -- ``write`` only copies tiles.
 """
 from __future__ import annotations
 
@@ -30,7 +31,8 @@ from pathlib import Path
 import numba
 import numpy as np
 
-BLOCK = 2048                 # output block: a multiple of the 512 px file tiles
+BLOCK = 2048                 # output block: a multiple of cogpack's 1024 px windows
+STRIP = 8192                 # rows packed in one scratch file: a multiple of BLOCK
 NODE = 64                    # projection lattice
 
 
@@ -48,6 +50,8 @@ class Out:
     scale: float | None = None
     tags: dict | None = None
     predictor: int = 1
+    mean: bool = False           # overviews: mean of the valid pixels, else one of them
+    raster: object = None        # cogpack.Raster, set by join
 
 
 @numba.njit(nogil=True, cache=True)
@@ -130,16 +134,23 @@ def grid_of(bounds, res=10.0):
 
 
 def join(outs: list[Out], zones: list[tuple[dict, int]], epsg: int, T, H: int, W: int,
-         region=None, workers: int = 8) -> dict[str, np.ndarray]:
-    """Write ``outs``. ``zones`` is ``[({layer: vrt}, epsg), ...]`` in PRIORITY
+         region=None, workers: int = 8, finish: bool = True, tmp: Path | None = None) -> dict[str, np.ndarray]:
+    """Write ``outs`` (COGs at their ``path``; with ``finish=False`` only their packed
+    strips, in ``tmp``, for the caller to ``write``). ``zones`` is ``[({layer: vrt}, epsg), ...]`` in PRIORITY
     order (first wins). ``region`` is a shapely geometry in the output CRS (None
     = everything). Returns ``{name: value counts}`` (uint8 outputs)."""
+    from collections import Counter
+
     import rasterio
     import shapely
     from pyproj import Transformer
     from rasterio.features import rasterize
     from rasterio.windows import Window
 
+    from .cogpack import WIN, Raster
+
+    if BLOCK % WIN or STRIP % BLOCK:
+        raise ValueError(f"BLOCK must be a multiple of {WIN} and divide STRIP")
     layers: dict[str, list[Out]] = {}
     for o in outs:
         layers.setdefault(o.layer, []).append(o)
@@ -187,12 +198,22 @@ def join(outs: list[Out], zones: list[tuple[dict, int]], epsg: int, T, H: int, W
             t[z.epsg] = Transformer.from_crs(z.out_epsg, z.epsg, always_xy=True)
         return t[z.epsg]
 
-    dst = {}
+    left_in = Counter(r // STRIP for r, *_ in blocks)
     counts = {o.name: np.zeros(256, np.int64) for o in outs if o.dtype == "uint8"}
     locks = {o.name: threading.Lock() for o in outs}
 
     def block(job):
-        (r, c, h, w), full = job
+        fill(*job)
+        i = job[0][0] // STRIP
+        with olock:
+            left_in[i] -= 1
+            last = not left_in[i]
+        if last:
+            for o in outs:
+                o.raster.close_strip(i)
+
+    def fill(at, full):
+        r, c, h, w = at
         if full:
             mask = np.ones((h, w), np.uint8)
         else:
@@ -229,31 +250,23 @@ def join(outs: list[Out], zones: list[tuple[dict, int]], epsg: int, T, H: int, W
                            for g in range(len(group)))
                 if not left:
                     break
-            win = Window(c, r, w, h)
             for g, o in enumerate(group):
                 if (arr[g] == nd).all():
                     continue                     # stays a hole in the sparse file
                 n = np.bincount(arr[g].ravel(), minlength=256) if o.name in counts else None
-                with locks[o.name]:
-                    dst[o.name].write(arr[g], 1, window=win)
-                    if n is not None:
+                for a in range(0, h, WIN):
+                    for b in range(0, w, WIN):
+                        part = arr[g][a:a + WIN, b:b + WIN]
+                        if (part != nd).any():
+                            o.raster.add(r + a, c + b, part)
+                if n is not None:
+                    with locks[o.name]:
                         counts[o.name] += n
 
     try:
         for o in outs:
-            prof = dict(driver="GTiff", height=H, width=W, count=1, dtype=o.dtype,
-                        crs=f"EPSG:{epsg}", transform=T, nodata=o.nodata, tiled=True,
-                        blockxsize=512, blockysize=512, compress="ZSTD", zstd_level=1,
-                        predictor=o.predictor, SPARSE_OK=True, BIGTIFF="YES")
-            d = dst[o.name] = rasterio.open(o.path, "w", **prof)
-            if o.colormap:
-                d.write_colormap(1, o.colormap)          # before any pixel
-            if o.description:
-                d.set_band_description(1, o.description)
-            if o.scale:
-                d.scales = (o.scale,)
-            if o.tags:
-                d.update_tags(**o.tags)
+            o.raster = Raster(Path(tmp or o.path.parent) / f".{o.path.stem}", STRIP, W, o.dtype, o.nodata,
+                              o.predictor, o.mean)
         with ThreadPoolExecutor(max(1, workers), thread_name_prefix="ie-mosaic") as ex:
             futs = [ex.submit(block, j) for j in zip(blocks, inside)]
             try:
@@ -263,7 +276,26 @@ def join(outs: list[Out], zones: list[tuple[dict, int]], epsg: int, T, H: int, W
                 for f in futs:
                     f.cancel()
                 raise
+        if finish:
+            for o in outs:
+                write(o, o.path, epsg, T, H, W)
+    except BaseException:
+        for o in outs:
+            if o.raster is not None:
+                o.raster.delete()
+        raise
     finally:
-        for d in [*opened, *dst.values()]:
+        for d in opened:
             d.close()
     return counts
+
+
+def write(o: Out, path: Path, epsg: int, T, H: int, W: int):
+    """Assemble ``o``'s packed strips into the COG ``path`` (written front to back,
+    once, so it may be on the share) and drop them."""
+    from .cogpack import assemble
+    o.raster.close()
+    assemble(path, o.raster.strips, STRIP, H, W, dtype=o.dtype, nodata=o.nodata, predictor=o.predictor,
+             mean=o.mean, epsg=epsg, T=T, tmp=o.raster.stem.parent, colormap=o.colormap, tags=o.tags,
+             description=o.description, scale=o.scale)
+    o.raster.delete()

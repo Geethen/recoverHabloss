@@ -40,7 +40,7 @@ class Reader:
 
 
 class Fast:
-    dev, fallbacks = "cpu", 0
+    dev, fallbacks, oom_backoffs = "cpu", 0, 0
 
     def dispatch(self, a, b, probs):
         c = _cls(a, b)
@@ -170,6 +170,76 @@ def test_a_failed_read_is_retried_then_fatal(world, tmp_path, monkeypatch):
     rd = Reader(world[0]); rd.fail = 10**9
     with pytest.raises(OSError):
         _run(world, tmp_path / "b", rd, monkeypatch)
+
+
+def test_a_damaged_strip_is_inferred_again(world, tmp_path, monkeypatch):
+    """Missing, truncated and unreadable strips are redone; sound ones are kept."""
+    work, out = tmp_path / "w", tmp_path / "o"
+    T, H, W, st = _run(world, work, Reader(world[0]), monkeypatch)
+    assert C.drop_damaged(work, out, "n") == []
+    C.finish(SPECS, work, tmp_path / "ref", "n", T, 32633, H, W)
+    for f in work.iterdir():
+        f.unlink()
+    _run(world, work, Reader(world[0]), monkeypatch)
+    js = sorted(work.glob("[0-9]*.json"))
+    cut = work / f"{js[0].stem}_c.pack"
+    for k, damage in enumerate((lambda: cut.write_bytes(cut.read_bytes()[:-1]),
+                                (work / f"{js[1].stem}_p_one.npz").unlink,
+                                lambda: js[2].write_text("{"))):
+        damage()
+        assert C.drop_damaged(work, out, "n") == [int(js[k].stem)]
+        _, _, _, st2 = _run(world, work, Reader(world[0]), monkeypatch)
+        assert 0 < st2["windows"] < st["windows"]
+        assert C.drop_damaged(work, out, "n") == []
+    C.finish(SPECS, work, out, "n", T, 32633, H, W)
+    for k in ("c", "p_one"):
+        with rasterio.open(out / f"n_{k}.tif") as x, rasterio.open(tmp_path / f"ref/n_{k}.tif") as y:
+            assert (x.read(1) == y.read(1)).all()
+
+
+def test_an_assembled_product_needs_no_strip_files(world, tmp_path, monkeypatch):
+    """Killed between two products: the first one's strips are gone on purpose."""
+    work, out = tmp_path / "w", tmp_path / "o"
+    T, H, W, _ = _run(world, work, Reader(world[0]), monkeypatch)
+    C.finish(SPECS[:1], work, out, "n", T, 32633, H, W)
+    assert not list(work.glob("*_c.pack")) and C.drop_damaged(work, out, "n") == []
+    (out / "n_c.tif").unlink()                                       # but not if the product is lost too
+    assert C.drop_damaged(work, out, "n")
+
+
+def test_journals_without_sizes_still_resume(world, tmp_path, monkeypatch):
+    import json
+    work = tmp_path / "w"
+    _run(world, work, Reader(world[0]), monkeypatch)
+    js = sorted(work.glob("[0-9]*.json"))
+    for j in js:
+        d = json.loads(j.read_text()); del d["sizes"]; j.write_text(json.dumps(d))
+    assert C.drop_damaged(work, tmp_path, "n") == []
+    (work / f"{js[0].stem}_c.pack").unlink()
+    assert C.drop_damaged(work, tmp_path, "n") == [int(js[0].stem)]
+
+
+def test_out_of_memory_halves_the_sub_batch_and_retries():
+    import torch
+
+    from inferenceengine.fastnature4 import MIN_SUB_BATCH, with_backoff
+
+    class F:
+        sub_batch, oom_backoffs = 65_536, 0
+    f, seen = F(), []
+
+    def fn(limit):
+        seen.append(f.sub_batch)
+        if f.sub_batch > limit:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return "ok"
+    assert with_backoff(f, fn, 20_000) == "ok"
+    assert seen == [65_536, 32_768, 16_384] and f.oom_backoffs == 2
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        with_backoff(f, fn, 0)
+    assert f.sub_batch == MIN_SUB_BATCH
+    with pytest.raises(ValueError):                                  # nothing else is retried
+        with_backoff(f, lambda: (_ for _ in ()).throw(ValueError("x")))
 
 
 def test_invalid_means_any_band_in_either_year():

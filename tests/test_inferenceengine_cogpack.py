@@ -116,3 +116,35 @@ def test_a_truncated_pack_is_refused(tmp_path):
     with pytest.raises(OSError):
         K.assemble(tmp_path / "x.tif", {0: (p.path, *out)}, 1024, 1024, 2048, dtype="uint8", nodata=255, predictor=1,
                    mean=False, epsg=32633, T=Affine(10, 0, 0, 0, -10, 0), tmp=tmp_path)
+
+
+@pytest.mark.parametrize("H,W", [(8192, 8192), (3000, 5000)])
+def test_several_bands_read_back_like_gdals_own(tmp_path, H, W):
+    """Band-separate, as the tile worker writes percentages: one Raster a band."""
+    bands = [_raster(H, W, "uint8", 255, seed=i) for i in range(3)]
+    bands[1][:] = 255                                         # a band with no tile at all
+    ras = [K.Raster(tmp_path / f"b{i}", 2048, W, "uint8", 255, 2, True) for i in range(3)]
+    for a, ra in zip(bands, ras):
+        for r in range(0, H, K.WIN):
+            for c in range(0, W, K.WIN):
+                w = a[r:r + K.WIN, c:c + K.WIN]
+                if not (w == 255).all():
+                    ra.add(r, c, w)
+            if (r // K.WIN) % 2:
+                ra.close_strip(r // 2048)
+    T = Affine(10, 0, 5000, 0, -10, 7000000)
+    K.assemble(tmp_path / "x.tif", [ra.close() for ra in ras], 2048, H, W, dtype="uint8", nodata=255, predictor=2,
+               mean=True, epsg=32633, T=T, tmp=tmp_path, description=["a", "b", "c"], scale=0.01, tags={"units": "percent"})
+    for ra in ras:
+        ra.delete()
+    assert [f.name for f in tmp_path.iterdir()] == ["x.tif"]
+    with rasterio.open(tmp_path / "x.tif") as d:
+        assert d.tags(ns="IMAGE_STRUCTURE")["LAYOUT"] == "COG" and d.interleaving.value == "BAND"
+        assert d.descriptions == ("a", "b", "c") and d.scales == (0.01,) * 3 and d.nodata == 255
+        assert [c.name for c in d.colorinterp] == ["gray", "undefined", "undefined"]
+        assert len(d.overviews(1)) == K.levels(H, W)
+        np.testing.assert_array_equal(d.read(), np.stack(bands))
+    with rasterio.open(tmp_path / "x.tif", overview_level=0) as d:
+        e = np.full((H + H % 2, W + W % 2), 255, "uint8")
+        e[:H, :W] = bands[2]
+        np.testing.assert_array_equal(d.read(3), K.half(e, 255, True))

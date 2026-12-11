@@ -152,7 +152,7 @@ async def prepare(args):
         bbox = aoi_bbox(aoi)
         tif, _ = paths_for(args, aoi)
         dl = await download_patch(bbox, range_reader(), args.work / "gtiff", aoi,
-                                  prefetch=16, index=lookup())
+                                  prefetch=16, index=lookup(), interleave="pixel")
         rec = rumi_io.convert_patch(tif, args.work / f"rumi_t{args.tile}", aoi,
                                     tile=args.tile)
         planar = {}
@@ -279,7 +279,7 @@ async def e2e(args):
         stem = f"{aoi}_s2off_centre_m3s3_bf"
         ref = LOCAL / "refs" / f"{aoi}_ref"
 
-        async def one(arm, d):
+        async def one(arm, d, aoi=aoi, bbox=bbox, rum=rum, stem=stem):
             if arm == "stream_cache":
                 return await run_stream(bbox, range_reader(), ens, d, stem,
                                         prefetch=args.prefetch, index=lookup())

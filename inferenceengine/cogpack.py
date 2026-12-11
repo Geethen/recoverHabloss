@@ -29,9 +29,13 @@ TILE = 512
 WIN = 2 * TILE
 LEVEL = 6                    # zstd: 8-10 % smaller than 1-3, ~100 MB/s a core
 
-_GHOST = (b"LAYOUT=IFDS_BEFORE_DATA\nBLOCK_ORDER=ROW_MAJOR\nBLOCK_LEADER=SIZE_AS_UINT4\n"
-          b"BLOCK_TRAILER=LAST_4_BYTES_REPEATED\nKNOWN_INCOMPATIBLE_EDITION=NO\n ")
-_GHOST = b"GDAL_STRUCTURAL_METADATA_SIZE=%06d bytes\n" % len(_GHOST) + _GHOST
+
+def _ghost(bands: int) -> bytes:
+    """GDAL's note that the file is a COG, in front of the first IFD."""
+    b = (b"LAYOUT=IFDS_BEFORE_DATA\nBLOCK_ORDER=ROW_MAJOR\nBLOCK_LEADER=SIZE_AS_UINT4\n"
+         b"BLOCK_TRAILER=LAST_4_BYTES_REPEATED\n" + (b"INTERLEAVE=BAND\n" if bands > 1 else b"")
+         + b"KNOWN_INCOMPATIBLE_EDITION=NO\n ")
+    return b"GDAL_STRUCTURAL_METADATA_SIZE=%06d bytes\n" % len(b) + b
 
 
 def levels(H: int, W: int) -> int:
@@ -166,21 +170,25 @@ def _tags(path) -> dict:
         return out
 
 
-def _template(tmp, H, W, dtype, nodata, predictor, epsg, T, colormap, tags, description, scale):
+def _template(tmp, H, W, dtype, nodata, predictor, epsg, T, colormap, tags, descriptions, scale):
     import rasterio
     p = Path(tmp) / f".template.{uuid.uuid4().hex}.tif"
     try:
-        with rasterio.open(p, "w", driver="GTiff", height=H, width=W, count=1, dtype=dtype, nodata=nodata,
+        n = len(descriptions)
+        # several byte bands default to RGB(A); band-separate, as the tiles are
+        many = dict(photometric="MINISBLACK", alpha="NO", interleave="band") if n > 1 else {}
+        with rasterio.open(p, "w", driver="GTiff", height=H, width=W, count=n, dtype=dtype, nodata=nodata,
                            crs=f"EPSG:{epsg}", transform=T, tiled=True, blockxsize=TILE, blockysize=TILE,
-                           compress="ZSTD", predictor=predictor, SPARSE_OK=True, BIGTIFF="YES") as d:
+                           compress="ZSTD", predictor=predictor, SPARSE_OK=True, BIGTIFF="YES", **many) as d:
             if colormap:
                 d.write_colormap(1, colormap)
             if tags:
                 d.update_tags(**tags)
-            if description:
-                d.set_band_description(1, description)
+            for i, text in enumerate(descriptions, 1):
+                if text:
+                    d.set_band_description(i, text)
             if scale:
-                d.scales = (scale,)
+                d.scales = (scale,) * n
         return _tags(p)
     finally:
         p.unlink(missing_ok=True)
@@ -203,15 +211,11 @@ def _ifd(tags: dict, at: int, nxt: bool) -> bytes:
     return struct.pack("<Q", len(tags)) + b"".join(ents) + struct.pack("<Q", end if nxt else 0) + extra
 
 
-def assemble(dst, strips, strip, H, W, *, dtype, nodata, predictor, mean, epsg, T, tmp,
-             colormap=None, tags=None, description=None, scale=None) -> int:
-    """Write the COG ``dst`` from ``strips`` = {i: (pack path, index, array)}.
-    Returns its size. ``dst`` is written front to back, once."""
-    K = levels(H, W)
-    kin = (strip // TILE).bit_length() - 1
+def _layout(strips, strip, H, W, grid, kin, K, dtype, nodata, predictor, mean):
+    """Where one band's tiles are: per level an array (strip + 1, offset, size),
+    plus the encoded tiles of the levels too coarse to tile inside a strip."""
     n = -(-H // strip)
-    grid = [(-(-_dim(H, k) // TILE), -(-_dim(W, k) // TILE)) for k in range(K + 1)]
-    loc = [np.zeros((*g, 3), np.int64) for g in grid]                  # strip + 1, offset, size
+    loc = [np.zeros((*g, 3), np.int64) for g in grid]
     for i, (_, index, _) in strips.items():
         for k in range(min(kin, K) + 1):
             r0 = i * (strip >> k) // TILE
@@ -220,9 +224,9 @@ def assemble(dst, strips, strip, H, W, *, dtype, nodata, predictor, mean, epsg, 
             t[..., 1:] = v
             t[..., 0] = np.where(v[..., 1] > 0, i + 1, 0)
     coarse = {}
-    if K > kin:
+    if K > kin and strips:
         step = strip >> (kin + 1)
-        wide = next(iter(strips.values()))[2].shape[1] if strips else step
+        wide = next(iter(strips.values()))[2].shape[1]
         side = 2 ** max(0, int(np.ceil(np.log2(max(n * step, wide) / TILE)))) * TILE
         a = np.full((side, side), nodata, dtype)
         for i, (_, _, arr) in strips.items():
@@ -239,19 +243,33 @@ def assemble(dst, strips, strip, H, W, *, dtype, nodata, predictor, mean, epsg, 
                         loc[k][r, c] = -1, 0, len(b)
             if k < K:
                 a = half(a, nodata, mean)
+    return loc, coarse
 
-    main = _template(tmp, H, W, dtype, nodata, predictor, epsg, T, colormap, tags, description, scale)
+
+def assemble(dst, strips, strip, H, W, *, dtype, nodata, predictor, mean, epsg, T, tmp,
+             colormap=None, tags=None, description=None, scale=None) -> int:
+    """Write the COG ``dst`` from ``strips`` = {i: (pack path, index, array)}, or a
+    list of such dicts for a band-separate raster of several bands (``description``
+    is then a list too). Returns its size. ``dst`` is written front to back, once."""
+    bands = strips if isinstance(strips, list) else [strips]
+    texts = description if isinstance(description, list) else [description] * len(bands)
+    B, K, kin = len(bands), levels(H, W), (strip // TILE).bit_length() - 1
+    grid = [(-(-_dim(H, k) // TILE), -(-_dim(W, k) // TILE)) for k in range(K + 1)]
+    plan = [_layout(b, strip, H, W, grid, kin, K, dtype, nodata, predictor, mean) for b in bands]
+
+    main = _template(tmp, H, W, dtype, nodata, predictor, epsg, T, colormap, tags, texts, scale)
     ifds = []
     for k in range(K + 1):
         t = {g: v for g, v in main.items() if k == 0 or g in (
             256, 257, 258, 259, 262, 277, 284, 317, 320, 322, 323, 338, 339, 42113)}
-        nt = grid[k][0] * grid[k][1]
+        nt = grid[k][0] * grid[k][1] * B
         t[256], t[257] = ((4, 1, struct.pack("<I", _dim(x, k))) for x in (W, H))
         if k:
             t[254] = 4, 1, struct.pack("<I", 1)
         t[324], t[325] = (16, nt, b"\0" * (8 * nt)), (4, nt, b"\0" * (4 * nt))
         ifds.append(t)
-    start = 16 + len(_GHOST)
+    ghost = _ghost(B)
+    start = 16 + len(ghost)
     start += -start % 16
 
     def header():
@@ -262,7 +280,7 @@ def assemble(dst, strips, strip, H, W, *, dtype, nodata, predictor, mean, epsg, 
         return out, at
     _, at = header()
     for k in range(K, -1, -1):                                         # coarsest first, as GDAL does
-        size = loc[k][..., 2].reshape(-1)
+        size = np.concatenate([loc[k][..., 2].reshape(-1) for loc, _ in plan])    # band after band
         full = np.where(size > 0, size + 8, 0)                         # leader and trailer
         off = at + np.concatenate([[0], np.cumsum(full)[:-1]]) + 4
         at += int(full.sum())
@@ -270,7 +288,7 @@ def assemble(dst, strips, strip, H, W, *, dtype, nodata, predictor, mean, epsg, 
         ifds[k][325] = 4, len(size), size.astype("<u4").tobytes()
     head, _ = header()
     with open(dst, "wb", buffering=8 << 20) as f:
-        f.write((b"II\x2b\x00\x08\x00\x00\x00" + struct.pack("<Q", start) + _GHOST).ljust(start, b"\0"))
+        f.write((b"II\x2b\x00\x08\x00\x00\x00" + struct.pack("<Q", start) + ghost).ljust(start, b"\0"))
         f.write(head)
 
         def put(b):
@@ -278,29 +296,72 @@ def assemble(dst, strips, strip, H, W, *, dtype, nodata, predictor, mean, epsg, 
             f.write(b)
             f.write(b[-4:])
         for k in range(K, -1, -1):
-            if k > kin:
-                for r in range(grid[k][0]):
-                    for c in range(grid[k][1]):
-                        if (k, r, c) in coarse:
-                            put(coarse[k, r, c])
-                continue
-            rows = (strip >> k) // TILE
-            for i in sorted(strips):
-                L = loc[k][i * rows:(i + 1) * rows].reshape(-1, 3)
-                L = L[L[:, 2] > 0]
-                if not len(L):
+            for st, (loc, coarse) in zip(bands, plan):
+                if k > kin:
+                    for key in sorted(x for x in coarse if x[0] == k):
+                        put(coarse[key])
                     continue
-                with open(strips[i][0], "rb") as p:
-                    lo, hi = int(L[:, 1].min()), int((L[:, 1] + L[:, 2]).max())
-                    p.seek(lo)
-                    buf = p.read(hi - lo)
-                if len(buf) != hi - lo:
-                    raise OSError(f"{strips[i][0]} is truncated")
-                for _, o, s in L.tolist():
-                    put(buf[o - lo:o - lo + s])
+                rows = (strip >> k) // TILE
+                for i in sorted(st):
+                    L = loc[k][i * rows:(i + 1) * rows].reshape(-1, 3)
+                    L = L[L[:, 2] > 0]
+                    if not len(L):
+                        continue
+                    with open(st[i][0], "rb") as p:
+                        lo, hi = int(L[:, 1].min()), int((L[:, 1] + L[:, 2]).max())
+                        p.seek(lo)
+                        buf = p.read(hi - lo)
+                    if len(buf) != hi - lo:
+                        raise OSError(f"{st[i][0]} is truncated")
+                    for _, o, n in L.tolist():
+                        put(buf[o - lo:o - lo + n])
         f.flush()
         os.fsync(f.fileno())
         size = f.tell()
     if size != at or os.path.getsize(dst) != at:
         raise OSError(f"{dst}: wrote {size} bytes, expected {at}")
     return at
+
+
+class Raster:
+    """One band of a raster of any height, as a row of packs: ``add`` windows from
+    any thread, ``close_strip(i)`` once nothing more lands in strip ``i``, then
+    ``assemble(..., raster.strips, ...)``. Strips never touched stay nodata."""
+
+    def __init__(self, stem, strip, W, dtype, nodata, predictor, mean):
+        self.stem, self.strip = Path(stem), strip
+        self.args = W, dtype, nodata, predictor, mean
+        self.packs, self.strips, self.lock, self.dead = {}, {}, threading.Lock(), False
+
+    def add(self, r, c, a):
+        i = r // self.strip
+        with self.lock:
+            if self.dead:
+                raise RuntimeError(f"{self.stem.name}: aborted")
+            p = self.packs.get(i)
+            if p is None:
+                p = self.packs[i] = Pack(self.stem.with_name(f"{self.stem.name}.{i:04d}.pack"), self.strip, *self.args)
+        p.add(r - i * self.strip, c, a)
+
+    def close_strip(self, i):
+        with self.lock:
+            p = self.packs.pop(i, None)
+        if p is not None:
+            self.strips[i] = (p.path, *p.close())
+
+    def close(self):
+        for i in sorted(self.packs):
+            self.close_strip(i)
+        return self.strips
+
+    def delete(self):
+        """Drop the pack files (after ``assemble``, or to give up)."""
+        with self.lock:
+            self.dead = True
+            packs, self.packs = self.packs, {}
+        for p in packs.values():
+            p.abort()
+            p.path.unlink(missing_ok=True)
+        for path, *_ in self.strips.values():
+            path.unlink(missing_ok=True)
+        self.strips = {}

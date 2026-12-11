@@ -143,8 +143,8 @@ async def run_tile_worker(args):
         failed_keys,
         is_region_file,
         list_tiles,
+        load_polygons,
         partition,
-        read_region,
         region_tiles,
         run_tiles,
         status_report,
@@ -158,6 +158,9 @@ async def run_tile_worker(args):
     pairs = TilePairs(index_path)
     config = {"recipe": MODEL["suffix"], "seeds": args.seeds, "years": [2018, 2024],
               "fp16": bool(args.fp16), "tf32": bool(args.tf32), "probs": args.probs}
+    clip = _clip(args)
+    if clip is not None:
+        config.update(clip.identity())
     if MODEL["kind"] == "nature4":
         # the persisted ensemble IS the model: its own seeds and payload hash,
         # and the sharpen alpha (changes the *_sharp pixels), decide "done"
@@ -175,8 +178,8 @@ async def run_tile_worker(args):
     elif src.startswith("@"):
         keys = _read_keys(Path(src[1:]))
     elif is_region_file(src):
-        region = read_region(src, args.region_layer)
-        keys = region_tiles(index_path, region)
+        wide = args.clip_buffer if clip is not None and args.clip_buffer > 30 else 0.0
+        keys = region_tiles(index_path, load_polygons(src, args.region_layer), buffer_m=wide)
         log.info("--tiles %s: %d tiles intersect the region", src, len(keys))
     else:
         keys = await list_tiles(aoi_bbox(src), lookup)
@@ -198,6 +201,11 @@ async def run_tile_worker(args):
     ens = await asyncio.to_thread(
         _load_ensemble, args.seeds, args.sub_batch, args.tf32, bool(args.probs),
         args.fp16, not args.allow_model_fit)
+    from .fasttiles import why_not
+    slow = why_not(ens, args.probs, not args.no_cog)
+    log.info("engine: %s", f"standard ({slow})" if slow else "fast")
+    if slow and clip is not None:
+        raise SystemExit(f"--clip/--own-zone need the fast engine, but: {slow}")
     prov = worker_provenance(ens, index_path, args.shard_part, config)
     reader = make_reader(args.reader, args.concurrency, args.layout_cache,
                          args.block_cache, coalesce=not args.no_coalesce)
@@ -235,7 +243,7 @@ async def run_tile_worker(args):
                 prob_compress=args.probs, cog=not args.no_cog,
                 resume=not args.no_resume or attempt > 1,
                 pairs=pairs, staging_dir=staging, layout=args.layout, config=config,
-                provenance=prov, failure_log=flog, attempt=attempt,
+                provenance=prov, failure_log=flog, attempt=attempt, fast=not slow, clip=clip,
                 max_consecutive_failures=args.max_consecutive_failures)
         except CircuitOpen as exc:
             log.error("circuit open: %s", exc)
@@ -274,8 +282,10 @@ async def run_tile_worker(args):
                          "heads": reader.heads, "layout_stale": reader.layout_stale,
                          "source_changed": reader.source_changed,
                          "transport": getattr(reader, "transport", None)}
-    rec["model_recoveries"] = {"oom_backoffs": ens.oom_backoffs,
-                               "fp16_fallbacks": ens.fp16_fallbacks}
+    lean = getattr(ens, "_lean", None)
+    rec["engine"] = "standard" if slow else "fast"
+    rec["model_recoveries"] = {"oom_backoffs": ens.oom_backoffs + getattr(lean, "oom_backoffs", 0),
+                               "fp16_fallbacks": ens.fp16_fallbacks + getattr(lean, "fallbacks", 0)}
     part = (args.shard_part or "all").replace("/", "of")
     wdir = out / "_workers"
     wdir.mkdir(parents=True, exist_ok=True)
@@ -291,6 +301,33 @@ async def run_tile_worker(args):
             log.error("--mosaic skipped: %d tile(s) still failed; run --retry-failed, "
                       "then --mosaic-only", len(todo))
     return code
+
+
+def _clip(args):
+    """The ``fasttiles.Clip`` these options ask for, or None. ``--clip auto``: the
+    --tiles boundary file, when the options allow the fast engine (decided from the
+    options alone, so --status and --mosaic-only compare the same config)."""
+    from .tiles import is_region_file
+    plain = MODEL["kind"] == "nature4" and args.fp16 and not MODEL["sharpen"] \
+        and args.probs in (None, "zstd") and not args.no_cog
+    path = args.clip
+    if path == "auto":
+        path = args.tiles if plain and args.tiles and is_region_file(args.tiles) else None
+        if args.retry_failed and not path:
+            ran = [json.loads(f.read_text()) for f in sorted((args.output_dir / "_workers").glob("worker_*.json"))[-1:]]
+            if ran and ((ran[0].get("provenance") or {}).get("config") or {}).get("clip"):
+                raise SystemExit("--retry-failed: this run was clipped to a boundary; give the same "
+                                 "--tiles FILE or --clip FILE (or --clip none)")
+    elif path in ("none", ""):
+        path = None
+    if path is None and not args.own_zone:
+        return None
+    if not plain:
+        raise SystemExit("--clip/--own-zone need the fast engine: --model nature4 with fp16, "
+                         "no --sharpen, no --no-cog, --probs zstd or none")
+    from .fasttiles import Clip
+    return Clip(path, args.region_layer if path == args.tiles else None, pad=args.clip_buffer,
+                own_zone=args.own_zone)
 
 
 def _mosaic(args, keys, log, config):
@@ -377,7 +414,7 @@ async def run(args):
                 dl = await download_patch(bbox, reader, args.patch_dir, stem,
                                           prefetch=args.prefetch, index=lookup)
                 paths = {int(y): Path(p) for y, p in dl["paths"].items()}
-                rec = await run_stream(bbox, LocalReader(args.concurrency), ens_task, out,
+                rec = await run_stream(bbox, LocalReader(), ens_task, out,
                                        f"{stem}_{MODEL['suffix']}",
                                        prefetch=args.prefetch, index=_LocalIndex(paths),
                                        prob_compress=args.probs, cog=not args.no_cog)
@@ -433,8 +470,9 @@ def main():
                    help="deployed = s2off_centre_m3s3_bf; nature4 = an infer_nature4 ensemble "
                         "persisted with --save-ensemble (needs --ensemble-dir)")
     p.add_argument("--ensemble-dir", type=Path, default=None)
-    p.add_argument("--sharpen", type=float, default=1.0,
-                   help="nature4 only: stable-only unsharp decode alpha (0 = off)")
+    p.add_argument("--sharpen", type=float, default=0.0,
+                   help="nature4 only: stable-only unsharp decode alpha (default 0 = off; it "
+                        "also turns the fast --tiles engine off)")
     p.add_argument("--reader", choices=["ranges", "async_tiff", "gdal"], default="ranges")
     # Defaults from the oslo_x6 sweep (16.8 Mpx, 50 blocks): 16 x 128 won both
     # repeats, 11.4/11.9 s streaming vs 16.1/16.1 s at 8 x 64, for 4.0 vs 3.9 GB
@@ -464,9 +502,10 @@ def main():
     p.add_argument("--tf32", action="store_true",
                    help="APPROXIMATE: TF32 matmuls in the towers. Not the deployed "
                         "map; read against the seed self-IoU floor")
-    p.add_argument("--fp16", action="store_true",
-                   help="APPROXIMATE: BatchNorm folded, fp16 GEMMs (3.7x GPU, "
-                        "change-IoU 0.9996 on oslo_x6). Not the deployed map")
+    p.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=None,
+                   help="half-precision forward. Default: on for --model nature4 (< 4 class "
+                        "codes per million differ from fp32), off for the deployed model "
+                        "(change-IoU 0.9996 on oslo_x6: approximate, not the deployed map)")
     p.add_argument("--no-cog", action="store_true",
                    help="write plain tiled GTiffs with appended overviews (the v10 "
                         "layout) instead of Cloud-Optimised GeoTIFFs. Not a resume "
@@ -514,6 +553,16 @@ def main():
                         "run; default: aef_loader's cached download)")
     g.add_argument("--region-layer", default=None,
                    help="layer of a multi-layer --tiles boundary file")
+    g.add_argument("--clip", default="auto", metavar="FILE",
+                   help="nature4 fast engine: run the model only inside these polygons (+30 m). "
+                        "'auto' (default): the --tiles boundary file; 'none': whole tiles. For a "
+                        "global run, pass land polygons and --clip-buffer 500")
+    g.add_argument("--clip-buffer", type=float, default=30.0, metavar="M",
+                   help="metres added around --clip (default 30: a later exact cut loses nothing). "
+                        "500 with OSM land polygons keeps the shoreline")
+    g.add_argument("--own-zone", action="store_true",
+                   help="nature4 fast engine: run each tile only in the 6 degrees of its own UTM "
+                        "zone (+30 m), so zone overlaps are not inferred twice. For a global run")
     g.add_argument("--mosaic", default=None, metavar="NAME",
                    help="after the run, join its tiles into one Cloud-Optimised GeoTIFF per "
                         "product (NAME_4class.tif, NAME_9class.tif, ...; mosaic.py), "
@@ -536,6 +585,8 @@ def main():
                    help="download mode's local patches. Keep OFF /data (CIFS): a large "
                         "file rewritten at the same path there has gone permanently EIO")
     args = p.parse_args()
+    if args.fp16 is None:
+        args.fp16 = args.model == "nature4"
     if args.model == "nature4":
         if not args.ensemble_dir:
             raise SystemExit("--model nature4 needs --ensemble-dir (infer_nature4.py --save-ensemble)")

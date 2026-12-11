@@ -47,6 +47,7 @@ import numpy as np
 
 from .blockmosaic import NODE, _index, grid_of
 from .cogpack import WIN, Pack, assemble
+from .engine import RowGroups
 from .grid import SourceTile
 
 log = logging.getLogger("inferenceengine.country")
@@ -131,11 +132,19 @@ class Zone:
         return (gy - b if t.e > 0 else d - 1 - gy), gx - a
 
 
-class Blocks:
-    """Decoded source blocks, each read once and dropped after its last window."""
+def _sure(planned) -> set:
+    """Blocks of some window's FIRST zone: read unless the window turns out empty.
+    Those that only back up another zone may never be, so no row fetch carries them."""
+    return {(t.path, bx, by) for _, _, cand in planned for b in cand[0][1].values() for t, bx, by in b}
 
-    def __init__(self, reader, uses: Counter):
-        self.reader, self.uses, self.live = reader, uses, {}
+
+class Blocks(RowGroups):
+    """Decoded source blocks, each read once and dropped after its last window.
+    ``grouped``: blocks whose sparse rows are fetched as merged ranges."""
+
+    def __init__(self, reader, uses: Counter, grouped=()):
+        super().__init__(reader, grouped)
+        self.uses, self.live = uses, {}
         self.fetched = self.peak = 0
 
     async def get(self, t, bx, by):
@@ -143,7 +152,7 @@ class Blocks:
         task = self.live.get(k)
         if task is None or (task.done() and not task.cancelled() and task.exception()):
             self.fetched += 1
-            task = self.live[k] = asyncio.ensure_future(self.reader.read_block(t, bx, by))
+            task = self.live[k] = asyncio.ensure_future(self._read_planned(t, bx, by))
             task.add_done_callback(lambda f: f.cancelled() or f.exception())
             self.peak = max(self.peak, len(self.live))
         return await asyncio.shield(task)
@@ -153,6 +162,7 @@ class Blocks:
             self.uses[k] -= 1
             if self.uses[k] <= 0:
                 self.live.pop(k, None)
+                self._settle(*k)            # planned but never read: free its row
 
 
 # --------------------------------------------------------------------- output
@@ -192,7 +202,11 @@ class Strip:
         def one(item):
             n, p = item
             index, arr = p.close()
-            np.savez(self.tmp / f"{self.i:04d}_{n}.npz", arr=arr, **{f"i{k}": x for k, x in enumerate(index)})
+            with open(self.tmp / f"{self.i:04d}_{n}.npz", "wb") as f:
+                np.savez(f, arr=arr, **{f"i{k}": x for k, x in enumerate(index)})
+                f.flush()
+                os.fsync(f.fileno())
+            size = {e: (self.tmp / f"{self.i:04d}_{n}.{e}").stat().st_size for e in ("pack", "npz")}
             if self.tmp != self.folder:                   # strips kept on the output drive
                 for ext in ("pack", "npz"):
                     f = self.tmp / f"{self.i:04d}_{n}.{ext}"
@@ -200,9 +214,10 @@ class Strip:
                     shutil.copyfile(f, part)
                     os.replace(part, self.folder / f.name)
                     f.unlink()
-        list(pool.map(one, self.packs.items()))
+            return n, size
+        sizes = dict(pool.map(one, self.packs.items()))
         write_json_atomic(self.folder / f"{self.i:04d}.json",
-                          {"layers": sorted(self.packs), "counts": {k: v.tolist() for k, v in self.counts.items()}})
+                          {"layers": sorted(self.packs), "sizes": sizes, "counts": {k: v.tolist() for k, v in self.counts.items()}})
         self.packs = {}
 
     def abort(self):
@@ -246,6 +261,39 @@ def layer_specs(fast, ens, probs: bool) -> list[dict]:
                 out.append({**base, "predictor": 2, "name": f"{stack}_{_slug(c)}", "key": key, "row": i,
                             "stack": stack, "description": c, "scale": 0.01, "tags": {"units": "percent"}})
     return out
+
+
+def drop_damaged(folder: Path, dest: Path, name) -> list[int]:
+    """Un-journal every strip with a missing or short file, so it is inferred again
+    now instead of failing the assembly at the end. Returns their numbers.
+
+    A product already assembled needs no strip files (``finish`` deletes them).
+    Journals from before sizes were recorded are checked for presence only."""
+    built = {p.stem[5:] for p in folder.glob("done_*.json") if (dest / f"{name}_{p.stem[5:]}.tif").exists()}
+    bad = []
+    for j in sorted(folder.glob("[0-9]*.json")):
+        try:
+            d = json.loads(j.read_text())
+            want = {(n, e): d.get("sizes", {}).get(n, {}).get(e)
+                    for n in d["layers"] if n not in built for e in ("pack", "npz")}
+        except (ValueError, KeyError):
+            why = "unreadable journal"
+        else:
+            why = None
+            for (n, e), size in want.items():
+                try:
+                    got = (folder / f"{j.stem}_{n}.{e}").stat().st_size
+                except FileNotFoundError:
+                    why = f"{n}.{e} is missing"
+                    break
+                if got != size if size is not None else e == "npz" and not got:
+                    why = f"{n}.{e} has {got} bytes, expected {size or 'more'}"
+                    break
+        if why:
+            log.warning("strip %d is damaged (%s): it will be inferred again", int(j.stem), why)
+            j.unlink()
+            bad.append(int(j.stem))
+    return bad
 
 
 def finish(specs, folder: Path, dest: Path, name, T, epsg, H, W, jobs=4, tmp: Path | None = None) -> list[dict]:
@@ -446,30 +494,39 @@ class Gpu:
         return t
 
     def dispatch(self, a, b):
-        import torch
+        from .fastnature4 import with_backoff
         t0 = time.perf_counter()
-        dev = self.fast.dev
         with self.lock:
-            q18, q24 = a.to(dev, non_blocking=True), b.to(dev, non_blocking=True)
-            out, ok = self.fast.dispatch(q18, q24, self.probs)
-            host = {k: torch.empty(v.shape, dtype=v.dtype, pin_memory=True) for k, v in out.items()}
-            for k, v in out.items():
-                host[k].copy_(v, non_blocking=True)
-            okh = torch.empty((), dtype=torch.bool, pin_memory=True)
-            okh.copy_(ok, non_blocking=True)
-            ev = torch.cuda.Event()
-            ev.record()
+            res = with_backoff(self.fast, self._dispatch, a, b)
         self.busy += time.perf_counter() - t0
+        return res
+
+    def _dispatch(self, a, b):
+        import torch
+        dev = self.fast.dev
+        q18, q24 = a.to(dev, non_blocking=True), b.to(dev, non_blocking=True)
+        out, ok = self.fast.dispatch(q18, q24, self.probs)
+        host = {k: torch.empty(v.shape, dtype=v.dtype, pin_memory=True) for k, v in out.items()}
+        for k, v in out.items():
+            host[k].copy_(v, non_blocking=True)
+        okh = torch.empty((), dtype=torch.bool, pin_memory=True)
+        okh.copy_(ok, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
         return host, okh, ev
 
     def collect(self, res, a, b):
+        from .fastnature4 import with_backoff
         host, ok, ev = res
         ev.synchronize()
         if not bool(ok):
             with self.lock:
-                host = {k: v.cpu() for k, v in self.fast.slow(a.to(self.fast.dev), b.to(self.fast.dev),
-                                                              self.probs).items()}
+                host = with_backoff(self.fast, self._slow, a, b)
         return {k: v.numpy() for k, v in host.items()}
+
+    def _slow(self, a, b):
+        dev = self.fast.dev
+        return {k: v.cpu() for k, v in self.fast.slow(a.to(dev), b.to(dev), self.probs).items()}
 
 
 async def infer(planned, uses, specs, reader, fast, region, zones, T, epsg, H, W, folder: Path, probs,
@@ -486,7 +543,7 @@ async def infer(planned, uses, specs, reader, fast, region, zones, T, epsg, H, W
                 uses.update({(t.path, bx, by) for b in bl.values() for t, bx, by in b})
         log.info("resuming: %d of %d strips are finished", len(done & set(n_of)), len(n_of))
     strips = {i: Strip(i, specs, W, folder, n, tmp) for i, n in n_of.items() if i not in done}
-    blocks = Blocks(reader, uses)
+    blocks = Blocks(reader, uses, _sure(todo))
     cpu = ThreadPoolExecutor(6, thread_name_prefix="ie-prep")
     disp = ThreadPoolExecutor(1, thread_name_prefix="ie-gpu")
     coll = ThreadPoolExecutor(4, thread_name_prefix="ie-collect")
@@ -571,16 +628,32 @@ async def infer(planned, uses, specs, reader, fast, region, zones, T, epsg, H, W
     el = time.perf_counter() - t0
     return {"seconds": round(el, 1), "windows": len(todo), "pixels": stat["px"],
             "mpx_s": round(stat["px"] / el / 1e6, 2), "blocks_fetched": blocks.fetched, "blocks_peak": blocks.peak,
-            "network_gb": round(getattr(reader, "bytes", 0) / 1e9, 1), "dispatch_s": round(gpu.busy, 1),
-            "fp32_fallbacks": fast.fallbacks}
+            "network_gb": round(getattr(reader, "bytes", 0) / 1e9, 1),
+            "requests": getattr(reader, "requests", 0), "coalesced_rows": getattr(reader, "coalesced_rows", 0),
+            "row_failures": blocks.row_failures, "dispatch_s": round(gpu.busy, 1),
+            "fp32_fallbacks": fast.fallbacks, "oom_backoffs": fast.oom_backoffs}
 
 
-async def source_tiles(region_file, layer, reader, index_path, bbox=None):
-    """``{epsg: {year: [SourceTile]}}`` for the tiles touching the region."""
+def align_grid(T, H, W, zone: Zone, block=WIN, tile=STRIP):
+    """Grow the grid outward onto the source lattice: windows become whole source
+    blocks and strips whole tile rows, so no block is needed by two of either."""
+    x0, y0 = next(iter(zone.ext.values()))[:2]
+    left, top = round(T.c / 10), round(T.f / 10)
+    west = x0 + (left - x0) // block * block
+    north = y0 + -(-(top - y0) // tile) * tile
+    east = x0 + -(-(left + W - x0) // block) * block
+    south = y0 + (top - H - y0) // block * block
+    return type(T)(10.0, 0, west * 10.0, 0, -10.0, north * 10.0), north - south, east - west
+
+
+async def source_tiles(region_file, layer, reader, index_path, bbox=None, keys=None):
+    """``{epsg: {year: [SourceTile]}}`` for the tiles touching the region, or for
+    the 2018 ``keys`` given."""
     from .pairing import TilePairs
     from .tiles import read_region, region_tiles
     pairs = TilePairs(index_path)
-    keys = region_tiles(index_path, bbox if bbox is not None else read_region(region_file, layer))
+    if keys is None:
+        keys = region_tiles(index_path, bbox if bbox is not None else read_region(region_file, layer))
     out: dict = {}
 
     async def one(k):
@@ -602,7 +675,7 @@ async def source_tiles(region_file, layer, reader, index_path, bbox=None):
 async def run(args) -> dict:
     import torch
 
-    from .__main__ import LOCAL_CACHE, make_reader
+    from .__main__ import make_reader
     from .lookup import TileLookup
     from .mosaic import _check_crs, _region
     from .nature4 import load_nature4
@@ -617,16 +690,24 @@ async def run(args) -> dict:
         from .fastnature4 import FastNature4
         return ens, FastNature4(ens, sub_batch=args.sub_batch)
     loading = asyncio.ensure_future(asyncio.to_thread(load))
-    reader = make_reader("ranges", args.concurrency, LOCAL_CACHE / "cog_layout", None)
-    index = await TileLookup(None)._index_file()
-    src = await source_tiles(args.region, args.region_layer, reader, index)
+    reader = make_reader("ranges", args.concurrency, args.layout_cache, None,
+                         coalesce=not args.no_coalesce)
+    index = args.index or await TileLookup(None)._index_file()
+    src = await source_tiles(args.region, args.region_layer, reader, index,
+                             keys=args.tiles.read_text().split() if args.tiles else None)
+    if not src:
+        raise SystemExit(f"no source tiles with both years for {args.region}")
     n = {e: len(z[YEARS[0]]) for e, z in src.items()}
     epsg = int(args.crs.upper().replace("EPSG:", "")) if args.crs else max(n, key=n.get)
     _check_crs(epsg)
-    region = _region(Path(args.region), args.region_layer, epsg, 5.0)
+    region = _region(Path(args.region), args.region_layer, epsg, args.simplify)
     T, H, W = grid_of(region.bounds)
     # priority: the zone that owns the CRS, then mosaic.py's order
     zones = [Zone(e, src[e], epsg) for e in sorted(src, key=lambda e: (e != epsg, -e))]
+    if args.align:
+        if len(zones) > 1 or not zones[0].same:
+            raise SystemExit("--align: the source tiles must all be in the output's UTM zone")
+        T, H, W = align_grid(T, H, W, zones[0])
     planned, uses = await asyncio.to_thread(plan, region, zones, T, H, W)
     log.info("%d tiles in %s -> EPSG:%d %d x %d; %d windows, up to %d source blocks (%.0f s)",
              sum(n.values()), n, epsg, W, H, len(planned), len(uses), time.perf_counter() - t0)
@@ -658,6 +739,7 @@ async def run(args) -> dict:
             break
     pool.shutdown()
     del prep
+    drop_damaged(folder, args.output_dir, args.name)
     stats = await infer(planned, uses, specs, reader, fast, region, zones, T, epsg, H, W, folder, args.probs,
                         prefetch=args.prefetch, writers=args.writers, tmp=tmp)
     t1 = time.perf_counter()
@@ -679,6 +761,13 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--region", required=True, help="boundary file (.gpkg/.geojson/.shp/.fgb/.parquet)")
     p.add_argument("--region-layer", default=None)
+    p.add_argument("--tiles", type=Path, default=None,
+                   help="file of 2018 tile keys to read, instead of every tile touching the region")
+    p.add_argument("--simplify", type=float, default=5.0, help="metres the boundary is simplified by (0: exact)")
+    p.add_argument("--align", action="store_true", help="put the output grid on the source tiles' block lattice")
+    p.add_argument("--index", type=Path, default=None, help="pinned AlphaEarth index (default: the shared copy)")
+    p.add_argument("--layout-cache", default=str(Path.home() / ".cache" / "inferenceengine" / "cog_layout"),
+                   help="COG header cache, ~100 KB a tile ('' = none)")
     p.add_argument("--crs", default=None, help="EPSG:xxxx (default: the UTM zone with the most tiles)")
     p.add_argument("--ensemble-dir", type=Path, required=True)
     p.add_argument("--conformal", type=Path, default=None, help="LAC sets (src/conformal_pyconf.py deploy)")
@@ -689,6 +778,8 @@ def main(argv=None):
                    help="LOCAL disk for work files; strips too when they fit, else those move to the output folder")
     p.add_argument("--prefetch", type=int, default=24)
     p.add_argument("--concurrency", type=int, default=128)
+    p.add_argument("--no-coalesce", action="store_true",
+                   help="one request per block plane, also on sparse block rows. Changes no pixel")
     p.add_argument("--sub-batch", type=int, default=65_536)
     p.add_argument("--writers", type=int, default=5)
     p.add_argument("--jobs", type=int, default=4, help="products converted to COG at once")

@@ -13,8 +13,12 @@ Built from a loaded ``Nature4Ensemble`` and checked against it on real pixels
 """
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 
+log = logging.getLogger("inferenceengine.fastnature4")
+MIN_SUB_BATCH = 8192
 PAD = 8          # GEMM widths are padded to a multiple of this (the mixer's is 577)
 
 
@@ -46,6 +50,23 @@ def lac_thresholds(entry) -> np.ndarray:
         inc = included(mid)
         hi, lo = np.where(inc, mid, hi), np.where(inc, lo, mid)
     return np.where(always, 0.0, np.where(ever, hi, np.inf))
+
+
+def with_backoff(fast, fn, *args):
+    """``fn(*args)``; a CUDA out-of-memory halves ``fast.sub_batch`` and runs it
+    again, down to ``MIN_SUB_BATCH``. The smaller size is kept for later windows."""
+    import torch
+    while True:
+        try:
+            return fn(*args)
+        except torch.cuda.OutOfMemoryError:
+            if fast.sub_batch <= MIN_SUB_BATCH:
+                raise
+        # outside the handler: the traceback keeps the failed forward's tensors alive
+        fast.sub_batch = max(fast.sub_batch // 2, MIN_SUB_BATCH)
+        fast.oom_backoffs += 1
+        log.warning("CUDA out of memory: sub-batch -> %d", fast.sub_batch)
+        torch.cuda.empty_cache()
 
 
 class FastNature4:
@@ -98,7 +119,7 @@ class FastNature4:
             t = torch.tensor(lac_thresholds(e), dtype=torch.float32, device=dev)
             bit = (1 << torch.arange(len(t), device=dev)).to(torch.int32)
             self.cp.append((e["tag"], e["level"], t, bit))
-        self.fallbacks = 0
+        self.fallbacks = self.oom_backoffs = 0
 
     # ------------------------------------------------------------- networks
     @staticmethod
@@ -191,8 +212,7 @@ class FastNature4:
     def slow(self, q18, q24, probs=False, margin=False):
         """The same products from the fp32 ensemble (a half-precision overflow)."""
         import torch
-        self.fallbacks += 1
-        E, sb, outs = self.ens, 16_384, []
+        E, sb, outs = self.ens, min(16_384, self.sub_batch), []
         torch.cuda.empty_cache()
         ac, pr = E.autocast, E.probs
         E.autocast, E.probs = None, True
@@ -203,6 +223,7 @@ class FastNature4:
                     outs.append(self._products(r[3], r[4], probs, margin))
         finally:
             E.autocast, E.probs = ac, pr
+        self.fallbacks += 1
         return {k: torch.cat([o[k] for o in outs], -1) for k in outs[0]}
 
     def run(self, q18, q24, probs=False, margin=False):

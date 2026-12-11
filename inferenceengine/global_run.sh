@@ -4,11 +4,18 @@
 #   inferenceengine/global_run.sh OUT [TILES] [JOBS] [CHUNK] [-- extra worker args]
 #
 #   OUT    output root (records, rasters in OUT/<zone>/, OUT/_run/ for the driver)
-#   TILES  'all' (default), a CITY_AOIS name, 'w,s,e,n', or @FILE of 2018 keys
-#   JOBS   concurrent workers on this host (default 2: the 12 GB vGPU slice
-#          OOMs at 4 with the default --sub-batch)
+#   TILES  'all' (default), a CITY_AOIS name, 'w,s,e,n', a boundary file, or
+#          @FILE of 2018 keys
+#   JOBS   concurrent workers on this host (default 1: one nature4 worker keeps
+#          the GPU busy by itself; the deployed model gained a little from 2)
 #   CHUNK  tiles per job (default 25: ~10 min of work, so the ~5 s model load
 #          is ~1 % and a lost job costs little)
+#
+# The nature4 map of all land, every layer (README 2e):
+#   NATURE4_DEF=crib inferenceengine/global_run.sh OUT LAND.shp.zip 1 200 -- \
+#     --model nature4 --ensemble-dir ENS --conformal CP.pkl --probs \
+#     --clip LAND.shp.zip --clip-buffer 500 --own-zone
+# (keep --clip: a chunk is a key list, so the worker cannot see the land file itself.)
 #
 # Why chunks of whole tiles: a tile is exactly 64 blocks per year, each used
 # whole (1.0x fetch). Cutting INSIDE a tile refetched straddling blocks
@@ -30,12 +37,12 @@ set -euo pipefail
 PY=${PY:-/home/geethen.singh/.pixi/envs/geo/bin/python}
 OUT=${1:?usage: global_run.sh OUT [TILES] [JOBS] [CHUNK] [-- worker args]}
 TILES=${2:-all}
-JOBS=${3:-2}
+JOBS=${3:-1}
 CHUNK=${4:-25}
 shift $(( $# < 4 ? $# : 4 ))
 [[ "${1:-}" == "--" ]] && shift
 EXTRA=("$@")
-TIMEOUT=${TIMEOUT:-5400}          # s per job: 25 tiles at ~25 s is ~10 min
+TIMEOUT=${TIMEOUT:-$(( CHUNK * 120 > 5400 ? CHUNK * 120 : 5400 ))}   # s per job: a full tile takes ~30 s
 HALT=${HALT:-soon,fail=5%}        # stop launching once 5 % of jobs failed for good
 
 RUN="$OUT/_run"
@@ -53,7 +60,7 @@ IDX="$RUN/aef_index.parquet"
 
 # 2. Freeze the key list and the chunks (sorted, de-duplicated by the worker).
 if [[ ! -s "$RUN/keys.txt" ]]; then
-  "$PY" -m inferenceengine --tiles "$TILES" --list-tiles --index "$IDX" > "$RUN/.keys.part"
+  "$PY" -m inferenceengine --tiles "$TILES" --list-tiles --index "$IDX" ${EXTRA[*]:-} > "$RUN/.keys.part"
   mv "$RUN/.keys.part" "$RUN/keys.txt"
 fi
 if ! compgen -G "$RUN/chunks/c_*" > /dev/null; then

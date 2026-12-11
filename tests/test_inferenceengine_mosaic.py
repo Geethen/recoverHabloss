@@ -244,3 +244,10 @@ def test_clip_to_boundary(built, tmp_path):
     with rasterio.open(out / "mosaic" / "clip_9class_unsharpened.tif") as ds:
         a = ds.read(1)
         assert abs(ds.transform.c - X0) < 1 and a.shape[1] <= W // 2 + 1
+
+
+def test_batches_fit_the_scratch_disk():
+    from inferenceengine.mosaic import batches
+    assert batches("abcd", lambda _: 1, 10) == [list("abcd")]
+    assert batches("abcd", lambda _: 4, 10) == [["a", "b"], ["c", "d"]]
+    assert batches("ab", lambda _: 99, 10) == [["a"], ["b"]]          # never stuck

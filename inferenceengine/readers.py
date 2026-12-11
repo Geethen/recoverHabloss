@@ -442,41 +442,49 @@ class RangeReader(AsyncTiffReader):
         r = await obstore.get_async(self.store, key, options=opts)
         return await r.bytes_async()
 
-    async def _read_block_once(self, tile, bx, by, off, ln, tx, ty, nb, use_cache=True,
-                               etag: str = "", planes: dict | None = None):
-        import imagecodecs
-        b = tile.block
-        out = np.empty((nb, b, b), np.int8)
-        loop = asyncio.get_running_loop()
-        idx = [band * tx * ty + by * tx + bx for band in range(nb)]
-        lens = [int(ln[i]) for i in idx]
+    def _decode_block(self, bufs, b: int) -> np.ndarray:
+        """All of a block's planes, decoded in ONE pool task (``bufs``: one
+        compressed body per band, empty = sparse).
 
-        def dec(buf, band):
-            t = time.perf_counter()
+        This was one task per plane. Each hand-off takes the GIL from the thread
+        that feeds the GPU, 64 times a block: 100 windows of ``country`` with the
+        blocks in RAM ran 42.4-43.1 s that way and 39.4-39.8 s this way. The
+        idea is rumi's (one native call per read); blocks still run in parallel.
+        """
+        import imagecodecs
+        t = time.perf_counter()
+        out = np.empty((len(bufs), b, b), np.int8)
+        for band, buf in enumerate(bufs):
             if len(buf) == 0:
                 # TIFF sparse block (byte count 0): no data written, i.e. nodata
                 out[band].fill(NODATA)
-            else:
-                got = imagecodecs.zstd_decode(buf, out=out[band].reshape(-1).view(np.uint8))
-                if len(got) != b * b:
-                    raise ValueError(f"plane {band} decoded to {len(got)} of {b * b} bytes")
-            dt = time.perf_counter() - t
-            with self._ctr_lock:
-                self.decode_s += dt
-                self.decoded_bytes += b * b
+                continue
+            got = imagecodecs.zstd_decode(buf, out=out[band].reshape(-1).view(np.uint8))
+            if len(got) != b * b:
+                raise ValueError(f"plane {band} decoded to {len(got)} of {b * b} bytes")
+        dt = time.perf_counter() - t
+        with self._ctr_lock:
+            self.decode_s += dt
+            self.decoded_bytes += out.size
+        return out
+
+    async def _read_block_once(self, tile, bx, by, off, ln, tx, ty, nb, use_cache=True,
+                               etag: str = "", planes: dict | None = None):
+        b = tile.block
+        loop = asyncio.get_running_loop()
+        idx = [band * tx * ty + by * tx + bx for band in range(nb)]
+        lens = [int(ln[i]) for i in idx]
 
         cfile = (self.block_cache / f"{self._cache_file_stem(tile.path, etag)}_{bx}_{by}.zst64"
                  if self.block_cache else None)
         if cfile is not None and use_cache:
             data = await loop.run_in_executor(self.pool, _read_if_size, cfile, sum(lens))
             if data is not None:
-                mv, pos = memoryview(data), 0
-                futs = []
-                for band, n in enumerate(lens):
-                    futs.append(loop.run_in_executor(self.pool, dec, mv[pos:pos + n], band))
-                    pos += n
+                mv, ends = memoryview(data), np.cumsum([0, *lens]).tolist()
                 try:
-                    await asyncio.gather(*futs)
+                    out = await loop.run_in_executor(
+                        self.pool, self._decode_block,
+                        [mv[p:q] for p, q in zip(ends, ends[1:])], b)
                 except Exception as exc:                # noqa: BLE001
                     # right size, wrong bytes: drop it and fall through to the network
                     log.warning("block cache %s corrupt (%r): removed", cfile.name, exc)
@@ -488,15 +496,10 @@ class RangeReader(AsyncTiffReader):
                     return out
             self.cache_misses += 1
 
-        bufs: list = [None] * nb
-
         async def plane(band):
-            i = idx[band]
-            n = int(ln[i])
+            i, n = idx[band], lens[band]
             if n == 0:
-                bufs[band] = b""
-                await loop.run_in_executor(self.pool, dec, b"", band)
-                return
+                return b""
             buf = planes.get(i) if planes is not None else None
             if buf is None:
                 async with self.sem:
@@ -505,12 +508,11 @@ class RangeReader(AsyncTiffReader):
                 self.bytes += len(buf)
             if len(buf) != n:
                 raise IOError(f"plane {band}: short read {len(buf)} of {n} bytes")
-            if cfile is not None:
-                bufs[band] = buf
-            await loop.run_in_executor(self.pool, dec, buf, band)
+            return buf
 
-        await asyncio.gather(*(plane(k) for k in range(nb)))
-        if cfile is not None:
+        bufs = await asyncio.gather(*(plane(k) for k in range(nb)))
+        out = await loop.run_in_executor(self.pool, self._decode_block, bufs, b)
+        if cfile is not None:           # only bytes that decoded are cached
             await loop.run_in_executor(self.pool, _write_atomic, cfile, bufs)
         return out
 
@@ -635,9 +637,15 @@ class GdalReader:
 
 
 class LocalReader(GdalReader):
-    """GdalReader on local files (``download.py`` output); paths are used as-is."""
+    """GdalReader on local files (``download.py`` output); paths are used as-is.
+
+    Its threads decode, they do not wait on a network: more than the cores only
+    adds switching (oslo_x6 fp16: 2.75-2.85 s at 128 threads, 2.30 s at 8)."""
 
     name = "local"
+
+    def __init__(self, max_concurrency: int | None = None):
+        super().__init__(max_concurrency or min(8, os.cpu_count() or 8))
 
     def _key(self, path: str) -> str:
         return path

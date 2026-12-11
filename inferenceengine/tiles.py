@@ -63,6 +63,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+import numpy as np
+
 from .engine import YEARS, SharedBlocks, Stats, WriteBehind, gpu_sink, stream_items
 from .grid import SourceTile, n_blocks, plan_windows
 
@@ -73,7 +75,7 @@ TERMINAL = ("ok", "empty_all_nodata", "empty_no_overlap", "empty_no_2024")
 # Settings that change pixels. A record made under different values is not
 # "done" for this run. (sub_batch, prefetch, concurrency change no pixel.)
 CONFIG_KEYS = ("recipe", "seeds", "years", "fp16", "tf32", "probs", "sharpen", "model_sha256",
-               "conformal")
+               "conformal", "clip", "own_zone")
 
 
 class NoPartner(RuntimeError):
@@ -133,7 +135,8 @@ async def list_tiles(bbox, index, year: int = YEARS[0]) -> list[str]:
     return sorted({h.path for h in hits})
 
 
-VECTOR_SUFFIXES = {".gpkg", ".geojson", ".json", ".shp", ".fgb", ".parquet", ".geoparquet"}
+VECTOR_SUFFIXES = {".gpkg", ".geojson", ".json", ".shp", ".fgb", ".parquet", ".geoparquet",
+                   ".zip"}         # a zipped shapefile, as OSM land comes
 
 
 def is_region_file(src: str) -> bool:
@@ -142,22 +145,24 @@ def is_region_file(src: str) -> bool:
     return Path(src).suffix.lower() in VECTOR_SUFFIXES
 
 
-def load_region(path, layer: str | None = None, crs=4326):
-    """Union of every polygon of a vector file in ``crs``, made valid.
-
-    Shared by tile selection and the mosaic cutline, so both read the same
-    region. Refuses a missing file, no CRS, no features, null or non-polygon
-    geometry (a multi-layer file read on the wrong layer)."""
+def _read_polygons(path, layer: str | None = None):
+    """The polygon features of a vector file. Refuses a missing file, no CRS, no
+    features, null or non-polygon geometry (a multi-layer file read on the wrong layer)."""
     import geopandas as gpd
-    from shapely import make_valid
-    from shapely.geometry import MultiPolygon, Polygon
     p = Path(path)
     if not p.exists():
         raise SystemExit(f"{p}: boundary file not found")
     if p.suffix.lower() in {".parquet", ".geoparquet"}:
         g = gpd.read_parquet(p)
     else:
-        g = gpd.read_file(p, layer=layer) if layer else gpd.read_file(p)
+        src = p
+        if p.suffix.lower() == ".zip":
+            import zipfile
+            shp = next((n for n in zipfile.ZipFile(p).namelist() if n.endswith(".shp")), None)
+            if shp is None:
+                raise SystemExit(f"{p}: no .shp inside")
+            src = f"/vsizip/{p.resolve()}/{shp}"
+        g = gpd.read_file(src, layer=layer) if layer else gpd.read_file(src)
     where = f"{p}{':' + layer if layer else ''}"
     if g.crs is None:
         raise SystemExit(f"{where}: no CRS")
@@ -168,6 +173,28 @@ def load_region(path, layer: str | None = None, crs=4326):
     if not set(types) <= {"Polygon", "MultiPolygon"}:
         raise SystemExit(f"{where}: needs polygons, found {types} "
                          "(a file with several layers? pass --region-layer)")
+    return g
+
+
+def load_polygons(path, layer: str | None = None, crs=4326):
+    """Every single polygon of a vector file in ``crs``, valid and NOT unioned: a
+    global land layer is searched per tile, its union would take minutes."""
+    import shapely
+    g = _read_polygons(path, layer)
+    if g.crs.is_projected:                               # its straight edges bend in lon/lat
+        g = g.set_geometry(g.geometry.segmentize(2000))
+    g = shapely.get_parts(shapely.make_valid(g.to_crs(crs).geometry.to_numpy()))
+    g = shapely.get_parts(g)                             # a collection's multipolygons
+    return g[shapely.get_type_id(g) == 3]
+
+
+def load_region(path, layer: str | None = None, crs=4326):
+    """Union of every polygon of a vector file in ``crs``, made valid.
+
+    Shared by tile selection and the mosaic cutline, so both read the same region."""
+    from shapely import make_valid
+    from shapely.geometry import MultiPolygon, Polygon
+    g = _read_polygons(path, layer)
     geom = make_valid(g.to_crs(crs).geometry.make_valid().union_all())
     if not isinstance(geom, (Polygon, MultiPolygon)):        # GeometryCollection
         geom = MultiPolygon([q for part in getattr(geom, "geoms", [geom])
@@ -181,8 +208,9 @@ def read_region(path, layer: str | None = None):
     return load_region(path, layer, 4326)
 
 
-def region_tiles(index_path, region, year: int = YEARS[0]) -> list[str]:
-    """2018 tile keys whose footprint intersects ``region`` (lon/lat polygon).
+def region_tiles(index_path, region, year: int = YEARS[0], buffer_m: float = 0.0) -> list[str]:
+    """2018 tile keys whose footprint intersects ``region`` (lon/lat polygon, or an
+    array of them: ``load_polygons``), or may lie within ``buffer_m`` of it.
 
     A bbox lists every tile it touches; for a country that is mostly its
     neighbours and the sea (Norway: 349 tiles in the bbox, 134 on the country)."""
@@ -191,7 +219,12 @@ def region_tiles(index_path, region, year: int = YEARS[0]) -> list[str]:
     idx = idx[idx["year"] == year]
     if idx.crs is not None and idx.crs.to_epsg() not in (4326, None):
         idx = idx.to_crs(4326)
-    cand = idx.iloc[idx.sindex.query(region, predicate="intersects")]
+    # metres to degrees of longitude at 85 N: too many tiles near the equator, none
+    # missing anywhere (the clip drops the extra ones)
+    deg = buffer_m / 111e3 * 12
+    hit = idx.sindex.query(region, **(dict(predicate="dwithin", distance=deg) if deg else
+                                      dict(predicate="intersects")))
+    cand = idx.iloc[np.unique(hit if hit.ndim == 1 else hit[1])]
     return sorted(set(cand["path"]))
 
 
@@ -229,8 +262,10 @@ def read_record(path: Path) -> dict | None:
 
 def config_diff(rec: dict, config: dict) -> dict:
     have = rec.get("config") or {}
-    return {k: (have.get(k), config[k]) for k in CONFIG_KEYS
-            if k in config and _norm(have.get(k)) != _norm(config[k])}
+    # a tile cut to a clip is not a whole tile, though this run does not say "clip"
+    ask = {**dict.fromkeys(("clip", "own_zone")), **config} if config else {}
+    return {k: (have.get(k), ask[k]) for k in CONFIG_KEYS
+            if k in ask and _norm(have.get(k)) != _norm(ask[k])}
 
 
 def _norm(v):
@@ -311,13 +346,17 @@ def tile_state(out_dir: Path, key: str, config: dict, layout: str = "flat",
     if rec["status"] in ("ok", "empty_all_nodata"):
         # an empty tile written by v11+ has paths {} and is done as it stands;
         # older records list their (empty) rasters and are checked like ok ones
-        for p in (rec.get("paths") or {}).values():
-            if listing is not None and listing.listed(p) and listing.size(p):
+        sizes = rec.get("sizes") or {}
+        for name, p in (rec.get("paths") or {}).items():
+            want = sizes.get(name)                   # v14+: a cut-off file is not done
+            if listing is not None and listing.listed(p) and listing.size(p) \
+                    and want in (None, listing.size(p)):
                 continue                             # trust a positive
             # a miss, a zero size or an unlisted directory: ask the file system
             # (the listing is not atomic, and "record visible => rasters visible")
             try:
-                if Path(p).stat().st_size == 0:
+                size = Path(p).stat().st_size
+                if size == 0 or want not in (None, size):
                     return "todo", rec
             except OSError:
                 return "todo", rec
@@ -348,6 +387,17 @@ def write_json_atomic(path: Path, obj) -> None:
     os.replace(tmp, path)
 
 
+def _arrived(path: Path, size: int, tries: int = 8):
+    """Raise unless ``path`` has ``size`` bytes. The share answers 0 for about one in
+    5,000 files just renamed (measured 2026-12-11) and the true size a moment later."""
+    for k in range(tries):
+        got = path.stat().st_size
+        if got == size:
+            return
+        time.sleep(0.25 * 2 ** min(k, 4))
+    raise OSError(f"{path}: {got} bytes on the output drive, {size} written")
+
+
 def publish(files, dest: Path) -> dict[str, str]:
     """Copy finished files into ``dest``: unique temp name, then rename.
 
@@ -362,10 +412,13 @@ def publish(files, dest: Path) -> dict[str, str]:
             continue
         final = dest / f.name
         tmp = dest / f".{f.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part"
-        shutil.copyfile(f, tmp)
-        if final.exists():
-            final.unlink()
-        os.replace(tmp, final)
+        try:
+            shutil.copyfile(f, tmp)
+            final.unlink(missing_ok=True)
+            os.replace(tmp, final)
+            _arrived(final, f.stat().st_size)
+        finally:
+            tmp.unlink(missing_ok=True)      # a failed copy must not fill the share
         out[f.name] = str(final)
     return out
 
@@ -478,6 +531,7 @@ class _Shard:
         self.etags = None               # {year: [ETag, ...]}, set at plan time
         self.failed = None
         self.finalised = False
+        self.region = None              # fast path: the part to run (None = all)
         self.t0 = time.perf_counter()
         self.t_plan = 0.0
         self.t_gpu = 0.0
@@ -516,10 +570,16 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
                     layout: str = "flat", config: dict | None = None,
                     provenance: dict | None = None, failure_log: FailureLog | None = None,
                     max_consecutive_failures: int = 0, attempt: int = 1,
-                    stall_warn_s: float = 300.0, cog: bool = True) -> dict:
+                    stall_warn_s: float = 300.0, cog: bool = True,
+                    fast: bool = False, clip=None) -> dict:
     """Stream every tile in ``keys`` through one pipeline. Returns a summary
     with ``failed`` (keys that failed this pass) -- failures do not raise,
-    except ``CircuitOpen`` after ``max_consecutive_failures`` in a row."""
+    except ``CircuitOpen`` after ``max_consecutive_failures`` in a row.
+
+    ``fast``: the ``fasttiles`` path (the caller asked ``fasttiles.why_not``).
+    ``clip``: a ``fasttiles.Clip``, fast path only."""
+    if clip is not None and not fast:
+        raise ValueError("clip needs the fast path")
     out_dir.mkdir(parents=True, exist_ok=True)
     config = dict(config or {})
     flog = failure_log or FailureLog(out_dir, (provenance or {}).get("shard_part"))
@@ -592,22 +652,33 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
             failed.append(key)
             if max_consecutive_failures and tally["consecutive"] >= max_consecutive_failures:
                 circuit["open"] = True
-        flog.add(key=key, stem=tile_stem(key), stage=stage, attempt=attempt,
-                 window=None if window is None else [window.row0, window.col0,
-                                                     window.height, window.width],
-                 exc_type=type(exc).__name__, exc=str(exc)[:2000],
-                 traceback="".join(traceback.format_exception(exc))[-8000:])
         log.error("tile %s FAILED at %s: %r", tile_stem(key), stage, exc)
+        try:
+            flog.add(key=key, stem=tile_stem(key), stage=stage, attempt=attempt,
+                     window=None if window is None else [window.row0, window.col0,
+                                                         window.height, window.width],
+                     exc_type=type(exc).__name__, exc=str(exc)[:2000],
+                     traceback="".join(traceback.format_exception(exc))[-8000:])
+        except OSError as err:                  # the share again: the tile is still failed
+            log.error("could not write the failure log: %r", err)
         if sh is not None:
             def cleanup(sh=sh):
                 if sh.stage != sh.dest:
                     shutil.rmtree(sh.stage, ignore_errors=True)
                 _forget(sh)
+                shards.pop(sh.idx, None)        # its queued windows are skipped
             if sh.writer is not None:
                 behind.abort_async(sh.writer, then=cleanup)
             else:
                 cleanup()
         progress()
+
+    def nothing(key, status, **extra):
+        """Record a tile with nothing to run; a share error fails that tile alone."""
+        try:
+            terminal(key, base_record(key, status, **extra), True)
+        except OSError as exc:
+            fail(key, exc, "close")
 
     def _etags(sources):
         f = getattr(reader, "source_etags", None)
@@ -633,12 +704,15 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
             missing = [p.name for p in sh.writer.files() if not Path(p).exists()]
             if missing:
                 raise RuntimeError(f"{sh.stem}: writer left no {missing}")
+        # from the files as written, not from the share (see _arrived)
+        sizes = {Path(p).name: Path(p).stat().st_size for p in sh.writer.files() if Path(p).exists()}
         if sh.stage != sh.dest:
             paths = publish(sh.writer.files(), sh.dest)
             shutil.rmtree(sh.stage, ignore_errors=True)
         else:
             paths = {Path(p).name: str(p) for p in sh.writer.files() if Path(p).exists()}
         ens = held.get("ens")
+        lean = held.get("fast")
         rec = base_record(
             sh.key, "ok" if valid else "empty_all_nodata",
             sources=sh.sources, source_etags=sh.etags,
@@ -650,21 +724,27 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
                     # copy to the share
                     "t_close": time.perf_counter() - sh.t_close_start,
                     "t_shard": time.perf_counter() - sh.t0},
-            recoveries={"oom_backoffs": getattr(ens, "oom_backoffs", 0),
-                        "fp16_fallbacks": getattr(ens, "fp16_fallbacks", 0),
+            engine="fast" if lean is not None else "standard",
+            recoveries={"oom_backoffs": getattr(ens, "oom_backoffs", 0) + getattr(lean, "oom_backoffs", 0),
+                        "fp16_fallbacks": getattr(ens, "fp16_fallbacks", 0) + getattr(lean, "fallbacks", 0),
                         "block_retries": getattr(reader, "block_retries", 0),
                         "cache_corrupt": getattr(reader, "cache_corrupt", 0)},
-            counts=counts, paths=paths)
-        with lock:
-            if sh.failed is not None:
-                return
-            sh.finalised = True
-        terminal(sh.key, rec, empty=not valid)
+            counts=counts, paths=paths, sizes=sizes)
+        terminal(sh.key, rec, empty=not valid)      # raises -> the tile fails and is retried
+        sh.finalised = True
         shards.pop(sh.idx, None)
         _forget(sh)
         log.info("done %s: %.1f Mpx (%.0f%% valid), %d blocks, %.1f s", sh.stem,
                  sh.npix / 1e6, 100 * valid / max(sh.npix, 1), sh.blocks,
                  rec["timing"]["t_shard"])
+
+    async def plan(key):
+        stem, gb, windows, tiles = await plan_tile(key, reader, index, pairs)
+        region = None
+        if clip is not None and windows:
+            region = await asyncio.to_thread(clip.tile, gb, tile_zone(key))
+            windows = clip.windows(windows, region, gb)
+        return stem, gb, windows, tiles, region
 
     async def items():
         # plan up to `plan_ahead` tiles concurrently, consume in order
@@ -675,7 +755,7 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
             nxt = next(it, None)
             if nxt is not None:
                 pending.append((nxt, time.perf_counter(),
-                                asyncio.ensure_future(plan_tile(nxt[1], reader, index, pairs))))
+                                asyncio.ensure_future(plan(nxt[1]))))
         try:
             for _ in range(plan_ahead):
                 launch()
@@ -683,19 +763,19 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
                 (i, key), t_start, task = pending.pop(0)
                 launch()
                 try:
-                    stem, gb, windows, tiles = await task
+                    stem, gb, windows, tiles, region = await task
                 except asyncio.CancelledError:
                     raise
                 except NoPartner as exc:
-                    terminal(key, base_record(key, "empty_no_2024", reason=str(exc)), True)
+                    nothing(key, "empty_no_2024", reason=str(exc))
                     continue
                 except Exception as exc:                # noqa: BLE001
                     fail(key, exc, "plan")
                     continue
                 if not windows:
                     srcs = {y: [t.path for t in ts] for y, ts in tiles.items()}
-                    terminal(key, base_record(key, "empty_no_overlap", sources=srcs,
-                                              source_etags=_etags(srcs)), True)
+                    why = {} if region is None else {"reason": "outside the clip or its own zone"}
+                    nothing(key, "empty_no_overlap", sources=srcs, source_etags=_etags(srcs), **why)
                     continue
                 dest = tile_dir(out_dir, key, layout)
                 stage = (Path(staging_dir) / f"{stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
@@ -703,6 +783,7 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
                 sh = shards[i] = _Shard(i, key, stem, gb, windows, tiles, dest, stage)
                 sh.etags = _etags(sh.sources)   # pinned at describe, before any read
                 sh.t_plan = time.perf_counter() - t_start
+                sh.region = region
                 shared = SharedBlocks(reader, windows)
                 for w in windows:
                     if sh.failed is not None or circuit["open"]:
@@ -723,6 +804,10 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
             else ensemble
         import torch
         held["ens"] = ens
+        if ens.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        if fast:
+            return await asyncio.to_thread(make_fast, ens)
         router = _Router(ens, prob_compress, tags_for, cog)
         router.shards = shards        # shared dict, filled by the planner
         base = gpu_sink(ens, router, stats, pin, behind,
@@ -745,12 +830,56 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
                     sh.stage.mkdir(parents=True, exist_ok=True)
                 behind.close_async(sh.writer, overviews, then=lambda sh=sh: finalise(sh),
                                    on_error=lambda exc, sh=sh: fail(sh, exc, "close"))
-        if ens.device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats()
         return sink
+
+    def make_fast(ens):
+        from .fastnature4 import FastNature4
+        from .fasttiles import FastSink, TileWriter, tile_specs
+        lean = getattr(ens, "_lean", None)
+        if lean is None:                         # kept for the retry passes
+            lean = ens._lean = FastNature4(ens)
+        held["fast"] = lean
+        specs = tile_specs(lean, ens, bool(prob_compress))
+        closing = threading.Lock()
+
+        def writer_of(w):
+            sh = shards[w.shard]
+            with lock:                           # fail() decides under the same lock
+                if sh.failed is not None:
+                    raise RuntimeError(f"{sh.stem}: already failed")
+                if sh.writer is None:
+                    sh.writer = TileWriter(sh.stage, f"{sh.stem}_{STEM_SUFFIX}", sh.geobox, specs,
+                                           tags_for(sh), getattr(ens, "cp", None) or ())
+                return sh.writer
+
+        def on_done(w, seconds):
+            last_activity["t"] = time.perf_counter()
+            sh = shards.get(w.shard)
+            if sh is None:
+                return
+            with lock:
+                stats.t_gpu += seconds
+                sh.t_gpu += seconds
+                sh.done += 1
+                if sh.done < sh.n or sh.failed is not None:
+                    return
+            sh.t_close_start = time.perf_counter()
+            writer = writer_of(w)                # a tile without one valid pixel has none yet
+            with closing:
+                behind.close_async(writer, overviews, then=lambda: finalise(sh),
+                                   on_error=lambda exc: fail(sh, exc, "close"))
+
+        def region_of(w):
+            sh = shards[w.shard]
+            return sh.region, sh.geobox.transform
+        held["sink"] = FastSink(lean, writer_of, region_of, bool(prob_compress), on_done,
+                                on_window_error, skip)
+        return held["sink"]
 
     def on_window_error(w, exc, stage):
         sh = shards.get(w.shard)
+        if isinstance(exc, SystemExit):          # the fast forward is wrong, not the tile
+            circuit.update(open=True, why=str(exc))
         if sh is not None:
             fail(sh, exc, stage, w)
 
@@ -763,20 +892,27 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
             await asyncio.sleep(min(60.0, stall_warn_s))
             idle = time.perf_counter() - last_activity["t"]
             if idle > stall_warn_s:
-                live = [s.stem for s in shards.values() if s.failed is None]
+                live = [s.stem for s in list(shards.values()) if s.failed is None]
                 log.warning("no window finished for %.0f s; in flight: %s", idle, live[:4])
 
     if staging_dir:
         Path(staging_dir).mkdir(parents=True, exist_ok=True)
     log.info("pass %d: %d tiles to run, %d already done (%d listed)", attempt, len(todo),
              skipped, len(keys))
+    fetch = None
+    if fast:
+        from .fasttiles import fetch_blocks as fetch
     dog = asyncio.ensure_future(watchdog())
     try:
         await stream_items(items(), reader, make_sink(), prefetch, stats,
-                           skip=skip, on_window_error=on_window_error)
+                           skip=skip, on_window_error=on_window_error, fetch=fetch)
+        if "sink" in held:
+            await asyncio.to_thread(held["sink"].drain)
         await asyncio.to_thread(behind.drain)
     finally:
         dog.cancel()
+        if "sink" in held:
+            await asyncio.to_thread(held["sink"].shutdown)
         await asyncio.to_thread(behind.shutdown)
         # anything still open (a crash, the circuit) must not be left half-written
         for sh in list(shards.values()):
@@ -795,6 +931,8 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
                "shards_empty": tally["empty"], "shards_failed": len(failed),
                "failed": sorted(set(failed)), "failure_log": str(flog.path),
                "stats": stats.as_dict(), "network_mb": getattr(reader, "bytes", 0) / 1e6}
+    if circuit.get("why"):
+        raise CircuitOpen(circuit["why"])
     if circuit["open"]:
         raise CircuitOpen(f"{max_consecutive_failures} consecutive tile failures; "
                           f"last: {failed[-1] if failed else '?'} (see {flog.path})")

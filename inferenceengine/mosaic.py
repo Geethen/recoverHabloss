@@ -336,6 +336,19 @@ def build_mosaic(out_dir: Path, name: str, *, suffix: str | None = None,
             shutil.rmtree(work, ignore_errors=True)
 
 
+def batches(items, cost, room: float) -> list[list]:
+    """``items`` in order, cut so that each part costs at most ``room`` (or is one item)."""
+    out, used = [], 0.0
+    for it in items:
+        c = cost(it)
+        if not out or used + c > room:
+            out.append([])
+            used = 0.0
+        out[-1].append(it)
+        used += c
+    return out
+
+
 def _build(out_dir, name, dest, work, suffix, zones, n_tiles, epsg, clip, clip_layer, bbox,
            simplify_m, jobs, stats, t0) -> dict:
     import os
@@ -343,7 +356,7 @@ def _build(out_dir, name, dest, work, suffix, zones, n_tiles, epsg, clip, clip_l
 
     import rasterio
 
-    from .blockmosaic import Out, grid_of, join
+    from .blockmosaic import Out, grid_of, join, write
     bases_all = [b for bs in zones.values() for b in bs]
     # conformal layers (``--conformal``): whatever the first tile carries, and
     # then every tile must carry it like any other layer
@@ -438,32 +451,24 @@ def _build(out_dir, name, dest, work, suffix, zones, n_tiles, epsg, clip, clip_l
             tags = {k: v for k, v in d.tags().items()
                     if re.fullmatch(r"bit\d+|units|cp_(level|method|alpha)", k)}
             return Out(name=out_name, layer=lay, band=band[1] if band else 1,
-                       path=work / f"{name}_{out_name}.scratch.tif",
+                       path=work / f"{name}_{out_name}.tif", mean=lay in PROB_LAYERS,
                        nodata=CP_MASK_NODATA if lay.endswith("_mask") else NODATA,
                        dtype=d.dtypes[0], colormap=d.colormap(1) if is_class else None,
                        description=band[2] if band else None,
                        scale=0.01 if band else None, tags=tags, predictor=1 if is_class else 2)
 
     def finish(o: Out, counts) -> dict:
-        from rasterio.shutil import copy as rio_copy
         dst = dest / f"{name}_{o.name}.tif"
-        local = work / dst.name
         t = time.perf_counter()
-        prob = o.layer in PROB_LAYERS
-        rio_copy(o.path, local, driver="COG", BLOCKSIZE=512, BIGTIFF="YES", NUM_THREADS="ALL_CPUS",
-                 PREDICTOR="NO" if o.predictor == 1 else "STANDARD", OVERVIEW_RESAMPLING="AVERAGE" if prob else "NEAREST",
-                 **(dict(COMPRESS="ZSTD", LEVEL=9) if prob else dict(COMPRESS="DEFLATE", LEVEL=6)))
-        o.path.unlink()
         # unique temp beside the target, then rename (tiles.publish's rule:
         # never write a large file at its final name on the share)
         part = dest / f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part"
         try:
-            shutil.copyfile(local, part)
+            write(o, part, epsg, T, H, W)
             dst.unlink(missing_ok=True)
             os.replace(part, dst)
         finally:
             part.unlink(missing_ok=True)
-            local.unlink(missing_ok=True)
         qml_src = Path(f"{zones[order[-1]][0]}_{o.layer}.qml")
         if qml_src.exists():                       # a conformal *_mask has no palette
             shutil.copyfile(qml_src, dst.with_suffix(".qml"))
@@ -476,10 +481,11 @@ def _build(out_dir, name, dest, work, suffix, zones, n_tiles, epsg, clip, clip_l
         log.info("  %s (%.0f MB, %.0f s)", dst.name, rec["bytes"] / 2**20, rec["seconds"])
         return rec
 
-    # one streaming pass per group: the probability stacks apart, so at most one
-    # of them is on local disk as scratch
-    groups = [[p for p in products if p[1] not in PROB_LAYERS],
-              *[[p for p in products if p[1] == lay] for lay in prob_layers]]
+    # one streaming pass over every layer, or several when their packed strips
+    # (about as large as the tiles' own files) would not fit on the local disk
+    n_of = Counter(lay for _, lay in products)
+    size = {lay: sum(Path(f"{b}_{lay}.tif").stat().st_size for b in bases_all) / n for lay, n in n_of.items()}
+    groups = batches(products, lambda p: 1.3 * size[p[1]], 0.7 * shutil.disk_usage(work).free)
     recs = []
     # a VRT keeps its tiles open in one pool per process: the default 100 would
     # reopen headers on every block (layers x neighbouring tiles x threads)
@@ -488,7 +494,7 @@ def _build(out_dir, name, dest, work, suffix, zones, n_tiles, epsg, clip, clip_l
         for g in groups:
             t = time.perf_counter()
             outs = [spec(p) for p in g]
-            counts = join(outs, sources, epsg, T, H, W, region, workers=os.cpu_count() or 4)
+            counts = join(outs, sources, epsg, T, H, W, region, workers=os.cpu_count() or 4, finish=False, tmp=work)
             log.info("  joined %d layers in %.0f s", len(outs), time.perf_counter() - t)
             with ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
                 recs += list(ex.map(lambda o, counts=counts: finish(o, counts), outs))
@@ -520,7 +526,7 @@ def main(argv=None):
     p.add_argument("--clip-layer", default=None)
     p.add_argument("--simplify-m", type=float, default=5.0,
                    help="simplify the cutline by this many metres (half a pixel by default)")
-    p.add_argument("--jobs", type=int, default=2, help="products converted to COG at once")
+    p.add_argument("--jobs", type=int, default=2, help="products written at once")
     p.add_argument("--no-stats", action="store_true")
     p.add_argument("--keep-work", action="store_true", help="keep the zone VRTs and seam patches")
     a = p.parse_args(argv)

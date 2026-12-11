@@ -93,36 +93,25 @@ async def resolve(bbox, reader, index=None, resolution=10.0, years=YEARS):
     return geobox, tiles, windows
 
 
-class SharedBlocks:
-    """Fetch each source block once per run, however many windows use it.
+class RowGroups:
+    """Planned blocks of one (object, block row), fetched together once.
 
-    Windows are cut on every year's block grid, so when the years' grids
-    disagree a block of one year is split across several windows. The plan
-    says exactly how many, so each block is a shared task with a reference
-    count: fetched on first use, dropped after its last. A block used by one
-    window (the aligned case, every block on Oslo) bypasses the table. Memory:
-    a shared block lives from its first window to its last, so the worst case
-    is one block row of a tile per year (8 x 64 MB) beyond the prefetch bound.
+    With a reader that has ``row_group`` (``RangeReader``), a sparse row's planes
+    come as merged ranges and each block decodes its planes from them. The row's
+    compressed bytes live until the last of its blocks is read or dropped (at
+    most ``COALESCE_ROW_MAX``; dense rows are declined by the reader and keep
+    the per-plane path). A failed row fetch is not an error: its blocks fall
+    back to their own reads, which raise as before if the source is really
+    broken.
 
-    **Row groups.** With a reader that has ``row_group`` (``RangeReader``), the
-    planned blocks of one (object, block row) are fetched together as merged
-    ranges, once, and each block decodes its planes from them. The row's
-    compressed bytes live until its last planned use (at most
-    ``COALESCE_ROW_MAX``; dense rows are declined by the reader and keep the
-    per-plane path). A failed row fetch is not an error: its blocks fall back
-    to their own reads, which raise as before if the source is really broken.
+    ``keys``: the ``(path, bx, by)`` expected to be read. A block outside them
+    is read on its own.
     """
 
-    def __init__(self, reader, windows):
-        from collections import Counter
+    def __init__(self, reader, keys):
         self.reader = reader
-        self.uses = Counter(self.key(br) for w in windows
-                            for rs in w.reads.values() for br in rs)
-        self.total = dict(self.uses)    # planned uses; never decremented
-        self.live: dict = {}
-        self.fetches = 0
         self.row_bxs: dict = {}         # (path, by) -> sorted planned bx
-        for (path, bx, by) in self.total:
+        for (path, bx, by) in keys:
             self.row_bxs.setdefault((path, by), set()).add(bx)
         self.row_bxs = {k: sorted(v) for k, v in self.row_bxs.items()}
         # blocks of the row not yet read: ``_read`` runs once per block, however
@@ -131,16 +120,30 @@ class SharedBlocks:
         self.row_live: dict = {}
         self.row_failures = 0
         self.grouped = hasattr(reader, "row_group")
+        self._settled: set = set()      # planned blocks already read or dropped
 
-    async def _planes(self, br):
-        """The row group holding ``br``'s planes, or None (per-plane reads)."""
-        rk = (br.tile.path, br.by)
-        if not self.grouped or len(self.row_bxs.get(rk, ())) < 2:
+    def _settle(self, path, bx, by):
+        """``(path, bx, by)`` needs its row no more (idempotent)."""
+        rk, k = (path, by), (path, bx, by)
+        if bx not in self.row_bxs.get(rk, ()) or k in self._settled:
+            return
+        self._settled.add(k)
+        self.row_uses[rk] -= 1
+        if self.row_uses[rk] <= 0:
+            self.row_live.pop(rk, None)
+
+    async def _planes(self, tile, bx, by):
+        """The row group holding this block's planes, or None (per-plane reads)."""
+        rk = (tile.path, by)
+        bxs = self.row_bxs.get(rk, ())
+        # a second read of a block is a retry: its own planes, not the row again
+        if not self.grouped or len(bxs) < 2 or bx not in bxs \
+                or (tile.path, bx, by) in self._settled:
             return None
         task = self.row_live.get(rk)
         if task is None:
             task = self.row_live[rk] = asyncio.ensure_future(
-                self.reader.row_group(br.tile, br.by, self.row_bxs[rk]))
+                self.reader.row_group(tile, by, bxs))
             # every waiter may be cancelled first (a failed shard): retrieve
             # the exception anyway, so asyncio does not report it as lost
             task.add_done_callback(lambda t: t.cancelled() or t.exception())
@@ -153,21 +156,43 @@ class SharedBlocks:
                 task._ie_logged = True
                 self.row_failures += 1
                 log.warning("row group %s row %d failed (%r): per-plane reads",
-                            br.tile.path, br.by, exc)
+                            tile.path, by, exc)
             return None
 
-    async def _read(self, br):
-        rk = (br.tile.path, br.by)
+    async def _read_planned(self, tile, bx, by):
         try:
-            planes = await self._planes(br)
+            planes = await self._planes(tile, bx, by)
             if planes is None:
-                return await self.reader.read_block(br.tile, br.bx, br.by)
-            return await self.reader.read_block(br.tile, br.bx, br.by, planes=planes)
+                return await self.reader.read_block(tile, bx, by)
+            return await self.reader.read_block(tile, bx, by, planes=planes)
         finally:
-            if rk in self.row_uses:
-                self.row_uses[rk] -= 1
-                if self.row_uses[rk] <= 0:
-                    self.row_live.pop(rk, None)
+            self._settle(tile.path, bx, by)
+
+
+class SharedBlocks(RowGroups):
+    """Fetch each source block once per run, however many windows use it.
+
+    Windows are cut on every year's block grid, so when the years' grids
+    disagree a block of one year is split across several windows. The plan
+    says exactly how many, so each block is a shared task with a reference
+    count: fetched on first use, dropped after its last. A block used by one
+    window (the aligned case, every block on Oslo) bypasses the table. Memory:
+    a shared block lives from its first window to its last, so the worst case
+    is one block row of a tile per year (8 x 64 MB) beyond the prefetch bound.
+    Sparse block rows are fetched as one (``RowGroups``).
+    """
+
+    def __init__(self, reader, windows):
+        from collections import Counter
+        self.uses = Counter(self.key(br) for w in windows
+                            for rs in w.reads.values() for br in rs)
+        self.total = dict(self.uses)    # planned uses; never decremented
+        self.live: dict = {}
+        self.fetches = 0
+        super().__init__(reader, self.total)
+
+    async def _read(self, br):
+        return await self._read_planned(br.tile, br.bx, br.by)
 
     @staticmethod
     def key(br):
@@ -239,7 +264,7 @@ async def stream(windows, reader, sink, prefetch: int = 4, stats: Stats | None =
 
 
 async def stream_items(items, reader, sink, prefetch: int = 4, stats: Stats | None = None,
-                       skip=None, on_window_error=None):
+                       skip=None, on_window_error=None, fetch=None):
     """``stream`` over an async iterator of ``(window, SharedBlocks)``.
 
     The source may be lazy -- the tile worker plans shard i+1 while shard i
@@ -250,13 +275,15 @@ async def stream_items(items, reader, sink, prefetch: int = 4, stats: Stats | No
     a window whose fetch or sink raises is reported there and the stream goes
     on; without it the error propagates (the AOI path). ``skip(w)`` -> True
     drops a queued window unprocessed and cancels its fetch (a shard that has
-    already failed)."""
+    already failed). ``fetch(reader, w, shared)`` replaces ``fetch_window``; what
+    it returns goes to the sink as it is."""
     stats = stats or Stats()
     q: asyncio.Queue = asyncio.Queue(maxsize=max(prefetch, 1))
+    fetch = fetch or fetch_window
 
     async def timed(w, shared):
         t = time.perf_counter()
-        arrs = await fetch_window(reader, w, shared)
+        arrs = await fetch(reader, w, shared)
         stats.extra.setdefault("t_first_window_ready", time.perf_counter() - T_PROC0)
         return arrs, time.perf_counter() - t
 
@@ -421,9 +448,13 @@ class WriteBehind:
         def job():
             try:
                 writer.abort()
+            except Exception as exc:                    # noqa: BLE001
+                # the tile has failed already; its leftovers must not fail others
+                log.warning("cleaning up a failed tile: %r", exc)
             finally:
                 if then is not None:
                     then()
+        self.futs = [f for f in self.futs if not f.done() or f.exception()]
         self.futs.append(self.pool.submit(job))
 
     def drain(self):

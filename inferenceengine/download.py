@@ -1,8 +1,10 @@
 """Download-first mode: fetch the AOI patch to local int8 GeoTIFFs, then infer.
 
 The patch is written on the AOI grid, north-up, still **raw int8** with the
--128 sentinel (dequantisation stays on the GPU), 64 bands, pixel-interleaved so
-one local block read returns all 64 bands. A second run on the same AOI skips
+-128 sentinel (dequantisation stays on the GPU), 64 bands, each band stored on
+its own with a horizontal predictor: 41 % smaller than the pixel-interleaved
+layout used before 2026-12-11 and twice as fast to read (README, v7 and v13).
+Patches written before still work; delete them to get the new layout. A second run on the same AOI skips
 the network entirely, which is the case this mode exists for: iterating on a
 model over a fixed study area.
 """
@@ -25,8 +27,9 @@ def patch_paths(cache_dir: Path, stem: str) -> dict[int, Path]:
 
 
 async def download_patch(bbox, reader, cache_dir: Path, stem: str, prefetch: int = 4,
-                         block: int = 512, index=None) -> dict:
-    """Write ``patch_paths``; returns timing. Re-uses existing files."""
+                         block: int = 512, index=None, interleave: str = "band") -> dict:
+    """Write ``patch_paths``; returns timing. Re-uses existing files, of either
+    ``interleave`` ("pixel" is the old layout, kept for ``bench_rumi``)."""
     paths = patch_paths(cache_dir, stem)
     if all(p.exists() for p in paths.values()):
         return {"t_download": 0.0, "cached": True, "paths": {y: str(p) for y, p in paths.items()}}
@@ -36,8 +39,9 @@ async def download_patch(bbox, reader, cache_dir: Path, stem: str, prefetch: int
     prof = dict(driver="GTiff", height=geobox.shape.y, width=geobox.shape.x, count=64,
                 dtype="int8", crs=RioCRS.from_epsg(geobox.crs.epsg),
                 transform=geobox.transform, nodata=NODATA, tiled=True,
-                blockxsize=block, blockysize=block, interleave="pixel",
-                compress="zstd", zstd_level=1, BIGTIFF="IF_SAFER")
+                blockxsize=block, blockysize=block, interleave=interleave,
+                compress="zstd", zstd_level=1, BIGTIFF="IF_SAFER",
+                predictor=2 if interleave == "band" else 1)
     tmp = {y: p.with_suffix(".part.tif") for y, p in paths.items()}
     dst = {y: rasterio.open(p, "w", **prof) for y, p in tmp.items()}
     sem = asyncio.Semaphore(prefetch)

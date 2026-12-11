@@ -36,7 +36,7 @@ def zones(tmp_path_factory):
     return d, out, (ex, ey)
 
 
-@pytest.mark.parametrize("block", [512, 2048])
+@pytest.mark.parametrize("block", [1024, 2048])
 def test_join_equals_exact_gdalwarp(zones, tmp_path, monkeypatch, block):
     monkeypatch.setattr(B, "BLOCK", block)
     d, f, (x, y) = zones
