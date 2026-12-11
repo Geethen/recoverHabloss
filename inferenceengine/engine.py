@@ -19,19 +19,22 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import time
 
 T_PROC0 = time.perf_counter()   # module import ~ process start; for first-window timing
-from dataclasses import dataclass, field, asdict
-from pathlib import Path
+from dataclasses import asdict, dataclass, field  # noqa: E402
+from pathlib import Path  # noqa: E402
 
-import numpy as np
+import numpy as np  # noqa: E402
 
-from .grid import Window, n_blocks, plan_windows
-from .model import REPO  # noqa: F401
-from .readers import NODATA as RAW_NODATA
+from .grid import Window, n_blocks, plan_windows  # noqa: E402
+from .model import REPO  # noqa: E402, F401
+from .readers import NODATA as RAW_NODATA  # noqa: E402
+from .readers import SourceChangedError  # noqa: E402
 
 YEARS = (2018, 2024)
+log = logging.getLogger("inferenceengine")
 
 
 @dataclass
@@ -100,6 +103,14 @@ class SharedBlocks:
     window (the aligned case, every block on Oslo) bypasses the table. Memory:
     a shared block lives from its first window to its last, so the worst case
     is one block row of a tile per year (8 x 64 MB) beyond the prefetch bound.
+
+    **Row groups.** With a reader that has ``row_group`` (``RangeReader``), the
+    planned blocks of one (object, block row) are fetched together as merged
+    ranges, once, and each block decodes its planes from them. The row's
+    compressed bytes live until its last planned use (at most
+    ``COALESCE_ROW_MAX``; dense rows are declined by the reader and keep the
+    per-plane path). A failed row fetch is not an error: its blocks fall back
+    to their own reads, which raise as before if the source is really broken.
     """
 
     def __init__(self, reader, windows):
@@ -110,6 +121,53 @@ class SharedBlocks:
         self.total = dict(self.uses)    # planned uses; never decremented
         self.live: dict = {}
         self.fetches = 0
+        self.row_bxs: dict = {}         # (path, by) -> sorted planned bx
+        for (path, bx, by) in self.total:
+            self.row_bxs.setdefault((path, by), set()).add(bx)
+        self.row_bxs = {k: sorted(v) for k, v in self.row_bxs.items()}
+        # blocks of the row not yet read: ``_read`` runs once per block, however
+        # many windows share it, so this (not window uses) frees the row
+        self.row_uses = {k: len(v) for k, v in self.row_bxs.items()}
+        self.row_live: dict = {}
+        self.row_failures = 0
+        self.grouped = hasattr(reader, "row_group")
+
+    async def _planes(self, br):
+        """The row group holding ``br``'s planes, or None (per-plane reads)."""
+        rk = (br.tile.path, br.by)
+        if not self.grouped or len(self.row_bxs.get(rk, ())) < 2:
+            return None
+        task = self.row_live.get(rk)
+        if task is None:
+            task = self.row_live[rk] = asyncio.ensure_future(
+                self.reader.row_group(br.tile, br.by, self.row_bxs[rk]))
+            # every waiter may be cancelled first (a failed shard): retrieve
+            # the exception anyway, so asyncio does not report it as lost
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        try:
+            return await asyncio.shield(task)
+        except (asyncio.CancelledError, SourceChangedError):
+            raise                       # a republished object fails the tile
+        except Exception as exc:                        # noqa: BLE001
+            if not getattr(task, "_ie_logged", False):
+                task._ie_logged = True
+                self.row_failures += 1
+                log.warning("row group %s row %d failed (%r): per-plane reads",
+                            br.tile.path, br.by, exc)
+            return None
+
+    async def _read(self, br):
+        rk = (br.tile.path, br.by)
+        try:
+            planes = await self._planes(br)
+            if planes is None:
+                return await self.reader.read_block(br.tile, br.bx, br.by)
+            return await self.reader.read_block(br.tile, br.bx, br.by, planes=planes)
+        finally:
+            if rk in self.row_uses:
+                self.row_uses[rk] -= 1
+                if self.row_uses[rk] <= 0:
+                    self.row_live.pop(rk, None)
 
     @staticmethod
     def key(br):
@@ -123,12 +181,12 @@ class SharedBlocks:
             # (found by tests/test_inferenceengine_engine.py, mismatched grids).
             if self.total.get(k, 0) <= 1:
                 self.fetches += 1
-                return await self.reader.read_block(br.tile, br.bx, br.by)
+                return await self._read(br)
             task = self.live.get(k)
             if task is None:
                 self.fetches += 1
-                task = self.live[k] = asyncio.ensure_future(
-                    self.reader.read_block(br.tile, br.bx, br.by))
+                task = self.live[k] = asyncio.ensure_future(self._read(br))
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())
             # shield: one cancelled window must not cancel a block others await
             return await asyncio.shield(task)
         finally:
@@ -294,8 +352,8 @@ class WriteBehind:
     """
 
     def __init__(self, stats: Stats, depth: int = 2, close_depth: int = 4):
-        from concurrent.futures import ThreadPoolExecutor
         import threading
+        from concurrent.futures import ThreadPoolExecutor
         self.stats = stats
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="ie-write")
         self.closer = ThreadPoolExecutor(2, thread_name_prefix="ie-close")
@@ -418,7 +476,8 @@ def gpu_sink(ensemble, writer, stats: Stats, pin: bool = True,
 
 async def run_stream(bbox, reader, ensemble, out_dir: Path, stem: str,
                      prefetch: int = 4, pin: bool = True, overviews: bool = True,
-                     index=None, prob_compress: str | None = None) -> dict:
+                     index=None, prob_compress: str | None = None,
+                     cog: bool = True) -> dict:
     """End-to-end streaming map for one AOI. Returns the run record.
 
     ``ensemble`` may be a ``DeployedEnsemble`` or an awaitable of one (e.g. a
@@ -443,11 +502,16 @@ async def run_stream(bbox, reader, ensemble, out_dir: Path, stem: str,
     async def make_sink():
         ens = await ensemble if inspect.isawaitable(ensemble) else ensemble
         import torch
+
         from .writer import ClassMapWriter
         held["ens"] = ens
-        held["writer"] = ClassMapWriter(out_dir, stem, geobox, ens.merged_classes,
-                                        ens.fine_classes, prob_compress=prob_compress,
-                                        group=ens.group)
+        if hasattr(ens, "make_writer"):           # a backend with its own layers (nature4)
+            held["writer"] = ens.make_writer(out_dir, stem, geobox, prob_compress=prob_compress,
+                                             cog=cog)
+        else:
+            held["writer"] = ClassMapWriter(out_dir, stem, geobox, ens.merged_classes,
+                                            ens.fine_classes, prob_compress=prob_compress,
+                                            group=ens.group, cog=cog)
         if ens.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats()
         return gpu_sink(ens, held["writer"], stats, pin, behind)
@@ -462,13 +526,22 @@ async def run_stream(bbox, reader, ensemble, out_dir: Path, stem: str,
         await asyncio.to_thread(behind.shutdown)
         if "writer" in held:
             # never finalise (colormap, overviews, .qml) a half-written raster
-            held["writer"].close(overviews) if ok else held["writer"].abort()
+            if ok:
+                try:
+                    held["writer"].close(overviews)
+                except BaseException:
+                    held["writer"].abort()
+                    raise
+            else:
+                held["writer"].abort()
     stats.t_wall = time.perf_counter() - t0
     ens, writer = held["ens"], held["writer"]
     if ens.device.type == "cuda":
         import torch
         stats.peak_gpu_mb = torch.cuda.max_memory_allocated() / 2**20
     rec = {"stem": stem, "reader": reader.name, "prefetch": prefetch,
+           # every source object this AOI read, at the version it was read at
+           "source_etags": dict(getattr(reader, "_etag", {})),
            "geobox": [geobox.shape.y, geobox.shape.x], "epsg": geobox.crs.epsg,
            "stats": stats.as_dict(), "counts": writer.summary(),
            "paths": {k: str(p) for k, p in writer.paths.items()}}

@@ -12,12 +12,17 @@ import numpy as np
 import pytest
 import rasterio
 import torch
+from test_inferenceengine_tiles import (  # noqa: E402
+    KEYS,
+    FakeEns,
+    build_world,
+    expected_merged,
+    make_ens,
+    run,
+)
 
 from inferenceengine import tiles as T
 from inferenceengine.engine import Stats, WriteBehind
-
-from test_inferenceengine_tiles import (KEYS, SIZE, FakeEns, build_world,  # noqa: E402
-                                        expected_merged, make_ens, run)
 
 
 def stem(i):
@@ -247,6 +252,7 @@ def test_publish_replaces_existing_file(tmp_path):
 
 def test_tile_pairs_exact_fallback_and_unpaired(tmp_path):
     import pandas as pd
+
     from inferenceengine.pairing import TilePairs
     rows = []
     def add(path, year, crs, w, s):
@@ -317,6 +323,7 @@ def test_writebehind_close_error_surfaces_on_next_close_async():
 def _range_reader(tmp_path, monkeypatch, blob_fn, nb=3, blk=1024, cache=False):
     import imagecodecs
     import obstore
+
     from inferenceengine.grid import SourceTile
     from inferenceengine.readers import RangeReader
     rng = np.random.default_rng(1)
@@ -330,11 +337,12 @@ def _range_reader(tmp_path, monkeypatch, blob_fn, nb=3, blk=1024, cache=False):
     async def fake_get_range(store, path, start, length):
         calls.append(start)
         return blob_fn(blob, start, length, len(calls))
-    monkeypatch.setattr(obstore, "get_range_async", fake_get_range)
+    monkeypatch.setattr(obstore, "get_async", _as_get_async(fake_get_range))
     monkeypatch.setattr("inferenceengine.readers.asyncio.sleep", _nosleep)
     rd = RangeReader(block_cache=(tmp_path / "bc") if cache else None)
     key = "tiles/fake.tiff"
     rd._layout[key] = (offs, lens, 1, 1, nb, True)
+    rd._etag[key] = '"v1"'
     tile = SourceTile(key, 2024, 32632, blk, blk, blk, 10.0, 0.0, -10.0, 0.0)
     return rd, tile, planes, calls
 
@@ -409,3 +417,19 @@ def test_oom_halves_sub_batch_and_retries():
     with pytest.warns(UserWarning, match="sub_batch"):
         e(q, q)
     assert e.sub_batch == 1 << 14 and e.oom_backoffs == 2 and n["calls"] == 3
+
+
+def _as_get_async(fake_get_range):
+    """Adapt a ``(store, path, start, length) -> bytes`` stub to the reader's
+    conditional ``obstore.get_async(store, path, options={"range": (a, b), ...})``."""
+    class _R:
+        def __init__(self, b):
+            self._b = b
+
+        async def bytes_async(self):
+            return self._b
+
+    async def get_async(store, path, options=None):
+        a, b = options["range"]
+        return _R(await fake_get_range(store, path, a, b - a))
+    return get_async

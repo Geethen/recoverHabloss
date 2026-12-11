@@ -30,9 +30,15 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
+#: src/ modules whose arithmetic the engine serves (deployed: infer_s2; the
+#: nature4 backend: the ensemble, its composition and the model classes)
+SERVING_SRC = ("infer_s2.py", "infer_nature4.py", "model_zoo.py", "nature4_lab.py",
+               "nature4_crib.py", "nature_dir_lab.py", "twotower_lab.py")
+
+
 def code_sha256() -> str:
     """One hash over the serving code, file names included, in sorted order."""
-    files = sorted((REPO / "inferenceengine").glob("*.py")) + [REPO / "src" / "infer_s2.py"]
+    files = sorted((REPO / "inferenceengine").glob("*.py")) + [REPO / "src" / f for f in SERVING_SRC]
     h = hashlib.sha256()
     for f in files:
         h.update(f.relative_to(REPO).as_posix().encode() + b"\0")
@@ -78,7 +84,7 @@ def worker_provenance(ens=None, index_path: Path | None = None, part: str | None
         "code_sha256": code_sha256(),
         "git_head": _git("rev-parse", "HEAD"),
         "git_dirty": bool(_git("status", "--porcelain", "--", "inferenceengine",
-                               "src/infer_s2.py")),
+                               *[f"src/{f}" for f in SERVING_SRC])),
         "versions": versions(),
         "host": socket.gethostname(),
         "pid": os.getpid(),
@@ -95,6 +101,10 @@ def worker_provenance(ens=None, index_path: Path | None = None, part: str | None
         cf = getattr(ens, "cache_file", None)
         p["model"] = {"recipe": getattr(ens, "recipe", None),
                       "members": len(getattr(ens, "members", ())),
+                      "manifest": ({k: ens.manifest.get(k) for k in
+                                    ("model", "arm", "seeds", "members", "classwise_weights", "sha256")}
+                                   if getattr(ens, "manifest", None) else None),
+                      "sharpen": getattr(ens, "sharpen", None),
                       "cache_file": cf,
                       "cache_sha256": sha256_file(Path(cf)) if cf else None,
                       "device": str(getattr(ens, "device", "")),
@@ -112,12 +122,15 @@ def _gpu_name(ens) -> str | None:
     return None
 
 
-def raster_tags(prov: dict, sources: dict) -> dict:
-    """Short form for GDAL metadata on each output raster."""
+def raster_tags(prov: dict, sources: dict, etags: dict | None = None) -> dict:
+    """Short form for GDAL metadata on each output raster. ``etags`` (parallel
+    to ``sources``) pins the exact version of each source object read."""
     m = prov.get("model") or {}
     cfg = prov.get("config") or {}
     return {"IE_RECIPE": m.get("recipe"), "IE_MODEL_SHA256": m.get("cache_sha256"),
             "IE_CODE_SHA256": prov.get("code_sha256"), "IE_GIT_HEAD": prov.get("git_head"),
             "IE_PRECISION": "fp16" if cfg.get("fp16") else ("tf32" if cfg.get("tf32") else "fp32"),
             "IE_YEARS": ",".join(str(y) for y in cfg.get("years", ())),
-            **{f"IE_SRC_{y}": ",".join(v) for y, v in sources.items()}}
+            **{f"IE_SRC_{y}": ",".join(v) for y, v in sources.items()},
+            **{f"IE_ETAG_{y}": ",".join(e or "" for e in v)
+               for y, v in (etags or {}).items()}}

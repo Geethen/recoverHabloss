@@ -24,6 +24,8 @@ mapping from the ``.qml``, never from palette order.
 """
 from __future__ import annotations
 
+import os
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -31,18 +33,45 @@ import rasterio
 from rasterio.crs import CRS as RioCRS
 from rasterio.enums import Resampling
 
+import infer_s2 as _I  # noqa: E402
+from infer_cities import CLASS_COLORS  # noqa: E402
+from infer_twotower import MERGED_COLORS, NODATA, _write_qml  # noqa: E402
+
 from .model import REPO  # noqa: F401  (puts src/ on sys.path)
 
-import infer_s2 as _I                                   # noqa: E402
-from infer_cities import CLASS_COLORS                   # noqa: E402
-from infer_twotower import MERGED_COLORS, NODATA, _write_qml  # noqa: E402
+COG_LEVELS = [2, 4, 8, 16, 32]
+PLAIN_LEVELS = [2, 4, 8, 16]
+CLASS_PREDICTOR = "NO"       # palette indices: no predictor is 7-16% smaller than STANDARD (README v11)
+
+
+def _fit_levels(levels, h, w):
+    """Overview factors usable on an ``h`` x ``w`` raster: GDAL refuses two
+    levels that both collapse to 1x1, so keep at most one such level. Sizes
+    that already worked keep every level."""
+    out, seen_1x1 = [], False
+    for f in levels:
+        one = -(-h // f) <= 1 and -(-w // f) <= 1
+        if one and seen_1x1:
+            break
+        seen_1x1 |= one
+        out.append(f)
+    return out
 
 
 class ClassMapWriter:
     def __init__(self, out_dir: Path, stem: str, geobox, merged_classes, fine_classes,
-                 prob_compress: str | None = None, group=None, tags: dict | None = None):
+                 prob_compress: str | None = None, group=None, tags: dict | None = None,
+                 cog: bool = True, skip_empty: bool = False):
         out_dir.mkdir(parents=True, exist_ok=True)
         self.geobox = geobox
+        # cog: windows are written to a scratch GTiff beside the final path and
+        # ``close`` converts it (overviews first) to a true COG at the final
+        # name; cog=False keeps the v10 layout (plain tiled GTiff + appended
+        # overviews). skip_empty: a writer that ends with no valid pixel
+        # publishes nothing (tile worker; an AOI run keeps its files).
+        self.cog = bool(cog)
+        self.skip_empty = bool(skip_empty)
+        self.empty = False
         # Provenance written into every raster, so a file separated from its
         # run record still says what made it (GDAL metadata, ``gdalinfo``).
         self.tags = {k: str(v) for k, v in (tags or {}).items()}
@@ -58,7 +87,15 @@ class ClassMapWriter:
                     crs=RioCRS.from_epsg(geobox.crs.epsg), transform=geobox.transform,
                     nodata=NODATA, compress="deflate", predictor=1, tiled=True,
                     blockxsize=256, blockysize=256, BIGTIFF="IF_SAFER")
-        self.ds = {k: rasterio.open(p, "w", **prof) for k, p in self.paths.items()}
+        # scratch/temp names are unique per writer (two workers on one output
+        # directory must not share them), as tiles.publish does for its temps
+        self._uid = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        self._tmps: list[Path] = []
+        self.scratch = {k: (p.with_name(f"{p.stem}.{self._uid}.scratch.tif") if self.cog else p)
+                        for k, p in self.paths.items()}
+        self.ds = {k: rasterio.open(self.scratch[k], "w", **prof) for k in self.paths}
+        for k in self.ds:
+            self.set_palette(k)
         self.counts = {k: np.zeros(len(v[0]), np.int64) for k, v in self.layers.items()}
         self.prob = None
         if prob_compress:
@@ -75,12 +112,30 @@ class ClassMapWriter:
             pp = {**prof, **codec, "count": len(fine_classes), "nodata": 255,
                   "blockxsize": 512, "blockysize": 512, "interleave": "band",
                   "NUM_THREADS": "ALL_CPUS"}
-            self.prob = rasterio.open(self.paths["coarse3_prob"], "w", **pp)
+            self.scratch["coarse3_prob"] = (self.paths["coarse3_prob"].with_name(
+                f'{self.paths["coarse3_prob"].stem}.{self._uid}.scratch.tif') if self.cog
+                else self.paths["coarse3_prob"])
+            self._prob_codec = c
+            self.prob = rasterio.open(self.scratch["coarse3_prob"], "w", **pp)
             for i, cname in enumerate(fine_classes, 1):
                 self.prob.set_band_description(i, cname)
             self.prob.scales = [0.01] * len(fine_classes)
             self.prob.update_tags(units="percent", nodata="255",
                                   merged2="derived in *_merged2_prob.vrt as group sums")
+
+    def set_palette(self, k: str):
+        """Palette of class layer ``k``, set while its file is still empty.
+
+        libtiff fixes PhotometricInterpretation once the first strip/tile is
+        written, so a colormap set at ``close`` printed ``ERROR 1: Cannot
+        modify tag "PhotometricInterpretation" while writing`` once per layer
+        per tile (harmless: GDAL rewrote the directory, the palette was kept).
+        A subclass that changes ``self.layers[k]`` calls this again before
+        writing any pixel."""
+        classes, colors = self.layers[k]
+        cmap = {i: (*colors.get(c, (120, 120, 120)), 255) for i, c in enumerate(classes)}
+        cmap[NODATA] = (0, 0, 0, 0)
+        self.ds[k].write_colormap(1, cmap)
 
     def write(self, window, merged, fine, change, valid, probs=None):
         """``(h*w,)`` uint8 arrays for one window (host numpy); ``probs`` is
@@ -104,49 +159,91 @@ class ClassMapWriter:
         return out
 
     def abort(self):
-        """Close every handle without finalising and delete what was written.
-        Safe to call twice and after a failed ``close``."""
+        """Close every handle without finalising and delete what was written
+        (scratch files included). Safe to call twice and after a failed ``close``."""
         for ds in [*self.ds.values(), self.prob]:
             try:
                 if ds is not None and not ds.closed:
                     ds.close()
             except Exception:                           # noqa: BLE001
                 pass
-        for f in self.files():
-            for g in (f, Path(f"{f}.ovr"), Path(f"{f}.aux.xml")):
-                g.unlink(missing_ok=True)
+        self._unlink_all()
         self.closed = True
 
+    def _unlink_all(self):
+        for f in [*self.files(), *self.scratch.values(), *self._tmps]:
+            for g in (f, Path(f"{f}.ovr"), Path(f"{f}.aux.xml")):
+                g.unlink(missing_ok=True)
+
+    def _overviews(self, scratch: Path, resampling: Resampling):
+        """Overviews on the scratch file (which IS the final file when not cog)."""
+        with rasterio.Env(GDAL_NUM_THREADS="ALL_CPUS"), rasterio.open(scratch, "r+") as d:
+            levels = _fit_levels(COG_LEVELS if self.cog else PLAIN_LEVELS,
+                                 d.height, d.width)
+            if levels:
+                d.build_overviews(levels, resampling)
+            d.update_tags(ns="rio_overview", resampling=resampling.name)
+
+    def _to_cog(self, scratch: Path, final: Path, options: dict):
+        from rasterio.shutil import copy as rio_copy
+        tmp = final.with_name(f".{final.name}.{self._uid}.cogtmp")
+        self._tmps.append(tmp)
+        try:
+            with rasterio.Env(GDAL_NUM_THREADS="ALL_CPUS"):
+                rio_copy(scratch, tmp, driver="COG", **options)
+            # never rename onto an existing name (not guaranteed on SMB)
+            final.unlink(missing_ok=True)
+            os.replace(tmp, final)
+        finally:
+            tmp.unlink(missing_ok=True)
+        scratch.unlink(missing_ok=True)
+
     def close(self, overviews: bool = True):
+        self.empty = int(self.counts["merged2"].sum()) == 0
+        skip = self.skip_empty and self.empty
         if self.tags and self.prob is not None:
             self.prob.update_tags(**self.tags)
         for k, ds in self.ds.items():
             classes, colors = self.layers[k]
             code_of = {c: i for i, c in enumerate(classes)}
-            cmap = {i: (*colors.get(c, (120, 120, 120)), 255) for c, i in code_of.items()}
-            cmap[NODATA] = (0, 0, 0, 0)
-            ds.write_colormap(1, cmap)
-            # tags AFTER the colormap: tagging first flushes the directory and
-            # GDAL then cannot set PhotometricInterpretation=palette (harmless,
-            # but one "ERROR 1" per layer per tile)
+            # the palette was set at creation (set_palette); only tags here
             if self.tags:
                 ds.update_tags(**self.tags)
             ds.close()
+            if skip:
+                continue
             if overviews:
-                with rasterio.Env(GDAL_NUM_THREADS="ALL_CPUS"), \
-                        rasterio.open(self.paths[k], "r+") as d:
-                    d.build_overviews([2, 4, 8, 16], Resampling.nearest)
-                    d.update_tags(ns="rio_overview", resampling="nearest")
+                self._overviews(self.scratch[k], Resampling.nearest)
+            if self.cog:
+                self._to_cog(self.scratch[k], self.paths[k], self._cog_opts("class"))
             _write_qml(self.paths[k].with_suffix(".qml"), code_of, colors)
         if self.prob is not None:
             self.prob.close()
-            if overviews:
-                with rasterio.Env(GDAL_NUM_THREADS="ALL_CPUS"), \
-                        rasterio.open(self.paths["coarse3_prob"], "r+") as d:
-                    d.build_overviews([2, 4, 8, 16], Resampling.average)
-                    d.update_tags(ns="rio_overview", resampling="average")
-            self._write_merged_vrt()
+            if not skip:
+                if overviews:
+                    self._overviews(self.scratch["coarse3_prob"], Resampling.average)
+                if self.cog:
+                    self._to_cog(self.scratch["coarse3_prob"], self.paths["coarse3_prob"],
+                                 self._cog_opts("prob"))
+                self._write_merged_vrt()
+        if skip:
+            # nothing valid: publish no raster, .qml or VRT (the tile record
+            # says so with paths {})
+            self._unlink_all()
         self.closed = True
+
+    def _cog_opts(self, kind: str) -> dict:
+        o = dict(BLOCKSIZE=512, NUM_THREADS="ALL_CPUS", BIGTIFF="IF_SAFER",
+                 OVERVIEWS="FORCE_USE_EXISTING")
+        if kind == "prob":
+            o["INTERLEAVE"] = "BAND"        # the COG driver's default is PIXEL
+        if kind == "class":
+            return {**o, "COMPRESS": "ZSTD", "LEVEL": 9, "PREDICTOR": CLASS_PREDICTOR}
+        codec = {"ZSTD": dict(COMPRESS="ZSTD", LEVEL=9, PREDICTOR=2),
+                 "DEFLATE": dict(COMPRESS="DEFLATE", LEVEL=6, PREDICTOR=2),
+                 "LERC_ZSTD": dict(COMPRESS="LERC_ZSTD", MAX_Z_ERROR=0),
+                 "JXL": dict(COMPRESS="JXL", JXL_LOSSLESS="YES", JXL_EFFORT=3)}[self._prob_codec]
+        return {**o, **codec}
 
     def _write_merged_vrt(self):
         """4-band VRT: band j = sum of the 9-class bands grouped into merged class j."""

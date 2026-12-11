@@ -27,7 +27,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from .model import REPO, DeployedEnsemble, load_deployed
+from .model import DeployedEnsemble, load_deployed
 
 # Local disk, never the CIFS share: caches there ran 36x slower (S2 extraction)
 # and a rewritten large file at one path there went permanently unreadable.
@@ -46,11 +46,14 @@ def aoi_bbox(name_or_bbox: str):
     return v
 
 
-def make_reader(name: str, concurrency: int, layout_cache=None, block_cache=None):
+def make_reader(name: str, concurrency: int, layout_cache=None, block_cache=None,
+                coalesce: bool = True):
     from .readers import AsyncTiffReader, GdalReader, RangeReader
     if name == "ranges":
-        return RangeReader(concurrency, layout_cache=layout_cache or None,
-                           block_cache=block_cache or None)
+        rd = RangeReader(concurrency, layout_cache=layout_cache or None,
+                         block_cache=block_cache or None)
+        rd.coalesce = coalesce
+        return rd
     return {"async_tiff": AsyncTiffReader, "gdal": GdalReader}[name](concurrency)
 
 
@@ -62,10 +65,23 @@ def aoi_stem(aoi: str, bbox) -> str:
         "aoi_" + hashlib.sha1(repr(tuple(bbox)).encode()).hexdigest()[:10]
 
 
+#: which backend serves (set from --model in main(); read by the loader thread)
+MODEL = {"kind": "deployed", "dir": None, "sharpen": None, "suffix": "s2off_centre_m3s3_bf",
+         "seeds": None, "sha256": None}
+
+
 def _load_ensemble(seeds: int, sub_batch: int, tf32: bool, probs: bool = False,
                    fp16: bool = False, require_cache: bool = False):
     """Runs in a worker thread, concurrently with planning and the first fetches."""
     t = time.perf_counter()
+    if MODEL["kind"] == "nature4":
+        from .nature4 import load_nature4
+        ens = load_nature4(MODEL["dir"], sub_batch, tf32, MODEL["sharpen"], fp16=fp16)
+        ens.probs = bool(probs)
+        if MODEL.get("conformal"):
+            ens.set_conformal(MODEL["conformal"])
+        ens.t_load = time.perf_counter() - t
+        return ens
     entry, aef_cols = load_deployed(seeds, require_cache=require_cache)
     ens = DeployedEnsemble(entry, aef_cols, sub_batch=sub_batch, probs=probs, fp16=fp16)
     if tf32:
@@ -121,8 +137,18 @@ async def run_tile_worker(args):
     from .lookup import TileLookup
     from .pairing import TilePairs
     from .provenance import worker_provenance
-    from .tiles import (CircuitOpen, FailureLog, failed_keys, list_tiles, partition,
-                        run_tiles, status_report)
+    from .tiles import (
+        CircuitOpen,
+        FailureLog,
+        failed_keys,
+        is_region_file,
+        list_tiles,
+        partition,
+        read_region,
+        region_tiles,
+        run_tiles,
+        status_report,
+    )
 
     _setup_logging(args.shard_part)
     log = logging.getLogger("inferenceengine")
@@ -130,8 +156,15 @@ async def run_tile_worker(args):
     lookup = TileLookup(args.lookup_cache or None)
     index_path = args.index or await lookup._index_file()
     pairs = TilePairs(index_path)
-    config = {"recipe": "s2off_centre_m3s3_bf", "seeds": args.seeds, "years": [2018, 2024],
+    config = {"recipe": MODEL["suffix"], "seeds": args.seeds, "years": [2018, 2024],
               "fp16": bool(args.fp16), "tf32": bool(args.tf32), "probs": args.probs}
+    if MODEL["kind"] == "nature4":
+        # the persisted ensemble IS the model: its own seeds and payload hash,
+        # and the sharpen alpha (changes the *_sharp pixels), decide "done"
+        config.update(seeds=MODEL["seeds"], sharpen=MODEL["sharpen"],
+                      model_sha256=MODEL["sha256"])
+        if MODEL.get("conformal_sha256"):
+            config["conformal"] = MODEL["conformal_sha256"]
 
     src = args.tiles
     if args.retry_failed:
@@ -141,6 +174,10 @@ async def run_tile_worker(args):
         keys = list(pairs.keys)
     elif src.startswith("@"):
         keys = _read_keys(Path(src[1:]))
+    elif is_region_file(src):
+        region = read_region(src, args.region_layer)
+        keys = region_tiles(index_path, region)
+        log.info("--tiles %s: %d tiles intersect the region", src, len(keys))
     else:
         keys = await list_tiles(aoi_bbox(src), lookup)
     pre = "s3://us-west-2.opendata.source.coop/"
@@ -155,13 +192,15 @@ async def run_tile_worker(args):
     if not keys:
         log.info("nothing to do")
         return 0
+    if args.mosaic_only:
+        return _mosaic(args, keys, log, config)
 
     ens = await asyncio.to_thread(
         _load_ensemble, args.seeds, args.sub_batch, args.tf32, bool(args.probs),
         args.fp16, not args.allow_model_fit)
     prov = worker_provenance(ens, index_path, args.shard_part, config)
     reader = make_reader(args.reader, args.concurrency, args.layout_cache,
-                         args.block_cache)
+                         args.block_cache, coalesce=not args.no_coalesce)
     staging = args.staging_dir
     if staging:
         import shutil
@@ -193,7 +232,8 @@ async def run_tile_worker(args):
                 await asyncio.sleep(wait)
             summary = await run_tiles(
                 todo, reader, ens, out, lookup, prefetch=args.prefetch,
-                prob_compress=args.probs, resume=not args.no_resume or attempt > 1,
+                prob_compress=args.probs, cog=not args.no_cog,
+                resume=not args.no_resume or attempt > 1,
                 pairs=pairs, staging_dir=staging, layout=args.layout, config=config,
                 provenance=prov, failure_log=flog, attempt=attempt,
                 max_consecutive_failures=args.max_consecutive_failures)
@@ -226,10 +266,13 @@ async def run_tile_worker(args):
            "failure_log": str(flog.path)}
     if hasattr(reader, "decode_s"):
         rec["reader"] = {"decode_s": reader.decode_s, "requests": reader.requests,
+                         "coalesced_rows": getattr(reader, "coalesced_rows", 0),
                          "network_bytes": reader.bytes,
                          "cache_read_bytes": reader.cache_read_bytes,
                          "block_retries": reader.block_retries,
                          "cache_corrupt": reader.cache_corrupt,
+                         "heads": reader.heads, "layout_stale": reader.layout_stale,
+                         "source_changed": reader.source_changed,
                          "transport": getattr(reader, "transport", None)}
     rec["model_recoveries"] = {"oom_backoffs": ens.oom_backoffs,
                                "fp16_fallbacks": ens.fp16_fallbacks}
@@ -241,10 +284,56 @@ async def run_tile_worker(args):
                              f"_{os.getpid()}_{part}.json", rec)
     log.info("exit %d: %s", code, {k: v for k, v in (summaries[-1] if summaries else {}).items()
                                    if k.startswith("shards_")})
+    if args.mosaic and not args.shard_part:
+        if code == 0:
+            _mosaic(args, keys, log, config)
+        else:
+            log.error("--mosaic skipped: %d tile(s) still failed; run --retry-failed, "
+                      "then --mosaic-only", len(todo))
     return code
 
 
+def _mosaic(args, keys, log, config):
+    """``--mosaic NAME``: join this run's tiles (mosaic.py), clipped to what --tiles asked for.
+
+    Refuses unless every requested tile has a finished record under this run's
+    config: a mosaic with silent holes is worse than none."""
+    from .mosaic import build_mosaic
+    from .tiles import STEM_SUFFIX, is_region_file, status_report, tile_stem
+    if not args.mosaic:
+        raise SystemExit("--mosaic-only needs --mosaic NAME")
+    if args.shard_part:
+        raise SystemExit("--mosaic joins the whole run: not with --shard-part")
+    st = status_report(args.output_dir, keys, config, args.layout)
+    unfinished = {k: v for k, v in st.items()
+                  if k not in ("total", "ok") and not k.startswith("empty")}
+    if unfinished:
+        raise SystemExit(f"--mosaic: not every tile is finished ({st}); run the tiles "
+                         "(or --retry-failed) first")
+    src = args.tiles or ""
+    clip = bbox = None
+    if is_region_file(src):
+        clip = Path(src)
+    elif src and src != "all" and not src.startswith("@"):
+        bbox = aoi_bbox(src)
+    rec = build_mosaic(args.output_dir, args.mosaic, suffix=STEM_SUFFIX,
+                       stems={tile_stem(k) for k in keys}, crs=args.mosaic_crs,
+                       clip=clip, clip_layer=args.region_layer, bbox=bbox,
+                       dest=args.mosaic_dir)
+    log.info("mosaic %s: EPSG:%d, %s, %.0f s -> %s", args.mosaic, rec["epsg"], rec["tiles"],
+             rec["seconds"], args.mosaic_dir or args.output_dir / "mosaic")
+    return 0
+
+
 async def run(args):
+    if args.mosaic_only and not args.tiles:
+        raise SystemExit("--mosaic-only needs --tiles (the run whose tiles to join)")
+    if args.mosaic and args.shard_part:
+        raise SystemExit("--mosaic joins the whole run: not with --shard-part (run it once "
+                         "after every shard with --mosaic-only)")
+    if args.mosaic and args.retry_failed:
+        raise SystemExit("--mosaic with --retry-failed would join only the retried tiles: "
+                         "retry first, then --tiles ... --mosaic NAME --mosaic-only")
     if args.tiles or args.list_tiles or args.retry_failed or args.status:
         if not (args.tiles or args.retry_failed):
             raise SystemExit("--list-tiles/--status need --tiles")
@@ -270,7 +359,8 @@ async def run(args):
         args.fp16))
     lookup = TileLookup(args.lookup_cache or None)
     reader = make_reader(args.reader, args.concurrency, args.layout_cache,
-                         args.block_cache if args.mode == "stream" else None)
+                         args.block_cache if args.mode == "stream" else None,
+                         coalesce=not args.no_coalesce)
     out = args.output_dir / f"engine_{datetime.now():%Y%m%d_%H%M%S}"
     recs = []
     try:
@@ -280,17 +370,17 @@ async def run(args):
             t_aoi = time.perf_counter()
             if args.mode == "stream":
                 rec = await run_stream(bbox, reader, ens_task, out,
-                                       f"{stem}_s2off_centre_m3s3_bf",
+                                       f"{stem}_{MODEL['suffix']}",
                                        prefetch=args.prefetch, index=lookup,
-                                       prob_compress=args.probs)
+                                       prob_compress=args.probs, cog=not args.no_cog)
             else:
                 dl = await download_patch(bbox, reader, args.patch_dir, stem,
                                           prefetch=args.prefetch, index=lookup)
                 paths = {int(y): Path(p) for y, p in dl["paths"].items()}
                 rec = await run_stream(bbox, LocalReader(args.concurrency), ens_task, out,
-                                       f"{stem}_s2off_centre_m3s3_bf",
+                                       f"{stem}_{MODEL['suffix']}",
                                        prefetch=args.prefetch, index=_LocalIndex(paths),
-                                       prob_compress=args.probs)
+                                       prob_compress=args.probs, cog=not args.no_cog)
                 rec["download"] = dl
             ens = await ens_task
             rec["t_model_load"] = ens.t_load
@@ -307,6 +397,7 @@ async def run(args):
                 rec["reader"] = {"decode_s": reader.decode_s,
                                  "decoded_bytes": reader.decoded_bytes,
                                  "requests": reader.requests,
+                                 "coalesced_rows": getattr(reader, "coalesced_rows", 0),
                                  "network_bytes": reader.bytes,
                                  "cache_read_bytes": reader.cache_read_bytes}
             (out / f"{rec['stem']}.json").write_text(json.dumps(rec, indent=2, default=str))
@@ -338,6 +429,12 @@ def main():
                    help="one or more CITY_AOIS names or 'west,south,east,north'; "
                         "several share one process, model, reader and caches")
     p.add_argument("--mode", choices=["stream", "download"], default="stream")
+    p.add_argument("--model", choices=["deployed", "nature4"], default="deployed",
+                   help="deployed = s2off_centre_m3s3_bf; nature4 = an infer_nature4 ensemble "
+                        "persisted with --save-ensemble (needs --ensemble-dir)")
+    p.add_argument("--ensemble-dir", type=Path, default=None)
+    p.add_argument("--sharpen", type=float, default=1.0,
+                   help="nature4 only: stable-only unsharp decode alpha (0 = off)")
     p.add_argument("--reader", choices=["ranges", "async_tiff", "gdal"], default="ranges")
     # Defaults from the oslo_x6 sweep (16.8 Mpx, 50 blocks): 16 x 128 won both
     # repeats, 11.4/11.9 s streaming vs 16.1/16.1 s at 8 x 64, for 4.0 vs 3.9 GB
@@ -358,6 +455,10 @@ def main():
                    help="stream mode: compressed source blocks on local disk, shared "
                         "across runs and AOIs ('' to disable). Default "
                         f"{LOCAL_CACHE / 'blocks'} for --aoi, OFF for --tiles")
+    p.add_argument("--no-coalesce", action="store_true",
+                   help="ranges reader: one request per block plane (the pre-2026-12-09 "
+                        "pattern) instead of merging a sparse block row's planes into "
+                        "<= 2 MiB ranges. Changes no pixel")
     p.add_argument("--block-cache-gb", type=float, default=20.0,
                    help="evict least-recently-used blocks beyond this size (0 = never)")
     p.add_argument("--tf32", action="store_true",
@@ -366,17 +467,27 @@ def main():
     p.add_argument("--fp16", action="store_true",
                    help="APPROXIMATE: BatchNorm folded, fp16 GEMMs (3.7x GPU, "
                         "change-IoU 0.9996 on oslo_x6). Not the deployed map")
+    p.add_argument("--no-cog", action="store_true",
+                   help="write plain tiled GTiffs with appended overviews (the v10 "
+                        "layout) instead of Cloud-Optimised GeoTIFFs. Not a resume "
+                        "setting: layouts may mix in one output directory.")
     p.add_argument("--probs", nargs="?", const="zstd", default=None,
                    choices=["zstd", "deflate", "lerc_zstd", "jxl"],
                    help="also write per-class probabilities: *_coarse3_prob.tif (9 bands, "
                         "uint8 percent) + *_merged2_prob.vrt (4 bands, derived). zstd "
                         "is the default codec; jxl is ~35%% smaller and ~13x slower to read")
+    p.add_argument("--conformal", type=Path, default=None,
+                   help="nature4 only: calibrated conformal set constructors "
+                        "(src/conformal_pyconf.py deploy). Adds *_cp_<level>_<method>_size.tif "
+                        "(paletted set size) and *_mask.tif (uint16 class bitmask) per entry")
     g = p.add_argument_group("tile worker (global runs)")
     g.add_argument("--tiles", default=None,
                    help="tile-sharded persistent worker instead of --aoi: 'all' (every "
                         "2018 tile in the index), a CITY_AOIS "
                         "name or 'w,s,e,n' (every 2018 source tile it touches, all "
-                        "zones), or @FILE of tile keys. One raster set per 8192^2 "
+                        "zones), a boundary file (.gpkg/.geojson/.shp/.fgb/.parquet: every "
+                        "tile whose footprint intersects its polygons), or @FILE of tile "
+                        "keys. One raster set per 8192^2 "
                         "tile on the tile's own grid, written into --output-dir "
                         "directly; finished tiles are skipped on restart")
     g.add_argument("--shard-part", default=None, metavar="I/N",
@@ -401,6 +512,18 @@ def main():
     g.add_argument("--index", type=Path, default=None,
                    help="AEF index GeoParquet to plan from (pin one copy for a whole "
                         "run; default: aef_loader's cached download)")
+    g.add_argument("--region-layer", default=None,
+                   help="layer of a multi-layer --tiles boundary file")
+    g.add_argument("--mosaic", default=None, metavar="NAME",
+                   help="after the run, join its tiles into one Cloud-Optimised GeoTIFF per "
+                        "product (NAME_4class.tif, NAME_9class.tif, ...; mosaic.py), "
+                        "clipped to the --tiles boundary file or bbox, sharpen seams repaired")
+    g.add_argument("--mosaic-only", action="store_true",
+                   help="only build --mosaic from the finished tiles (no model, no inference)")
+    g.add_argument("--mosaic-crs", default=None,
+                   help="EPSG:xxxx of the mosaic (default: the UTM zone with the most tiles)")
+    g.add_argument("--mosaic-dir", type=Path, default=None,
+                   help="where the mosaic goes (default OUTPUT_DIR/mosaic)")
     g.add_argument("--layout", choices=["zone", "flat"], default="zone",
                    help="output files in OUTPUT_DIR/<utm zone>/ (default) or flat")
     g.add_argument("--staging-dir", type=_opt_path, default=LOCAL_CACHE / "staging",
@@ -412,7 +535,26 @@ def main():
     p.add_argument("--patch-dir", type=Path, default=LOCAL_CACHE / "aef_patches",
                    help="download mode's local patches. Keep OFF /data (CIFS): a large "
                         "file rewritten at the same path there has gone permanently EIO")
-    res = asyncio.run(run(p.parse_args()))
+    args = p.parse_args()
+    if args.model == "nature4":
+        if not args.ensemble_dir:
+            raise SystemExit("--model nature4 needs --ensemble-dir (infer_nature4.py --save-ensemble)")
+        import json as _json
+
+        from . import tiles as _tiles
+        man = _json.loads((args.ensemble_dir / "manifest.json").read_text())
+        MODEL.update(kind="nature4", dir=args.ensemble_dir, sharpen=args.sharpen or None,
+                     suffix=f"nature4_{man.get('model')}_{man['sha256'][:8]}",
+                     seeds=man.get("seeds"), sha256=man["sha256"])
+        if args.conformal:
+            import hashlib
+            h = hashlib.sha256(args.conformal.read_bytes()).hexdigest()
+            MODEL.update(conformal=args.conformal, conformal_sha256=h,
+                         suffix=f"{MODEL['suffix']}_cp{h[:8]}")
+        _tiles.STEM_SUFFIX = MODEL["suffix"]
+    elif args.conformal:
+        raise SystemExit("--conformal is implemented for --model nature4 only")
+    res = asyncio.run(run(args))
     if isinstance(res, int) and res:
         sys.exit(res)
 

@@ -38,7 +38,7 @@ $PY -m inferenceengine.bench_fetch
 $PY -m inferenceengine.bench_gpu --aoi oslo_x6 --repeats 3   # GPU step only, data in RAM
 $PY -m inferenceengine.bench_sweep --help                    # throughput/resource sweeps
 
-# tests (61, offline)
+# tests (131, offline)
 $PY -m pytest tests/test_inferenceengine_*.py -q
 ```
 
@@ -48,7 +48,9 @@ windows in flight), `--concurrency` (default 128), `--seeds` (5),
 `~/.cache/inferenceengine`, `''` disables one): `--layout-cache` (COG headers),
 `--lookup-cache` (bbox -> tiles), `--block-cache` + `--block-cache-gb`
 (compressed source blocks, LRU, default 20 GB); `--tf32` (approximate, off);
-`--fp16` (approximate, off: BatchNorm folded, fp16 GEMMs, see v5).
+`--fp16` (approximate, off: BatchNorm folded, fp16 GEMMs, see v5);
+`--no-cog` (v11: write the v10 layout, plain tiled GTiff + appended overviews,
+instead of Cloud-Optimised GeoTIFFs; not a resume setting).
 
 Outputs go to `<output-dir>/engine_<timestamp>/`, plus a run record `.json`:
 
@@ -56,12 +58,164 @@ Outputs go to `<output-dir>/engine_<timestamp>/`, plus a run record `.json`:
 - `*_coarse3.tif`: nine-transition map, answers **what kind**.
 - `*_change.tif`: change map.
 - each with a `.qml` sidecar.
+- since v11 every raster is a true COG (ZSTD, 512 blocks, overviews 2-32).
 
 Class codes follow the *sorted* class list, not palette order. Read the
 code-to-label mapping from the `.qml`.
 
 Named AOIs come from `infer_cities.CITY_AOIS` plus `aois.py` (`oslo_x6`, a
 ~41 km square in the same source tile as Oslo, for memory-scaling tests).
+
+## 2b. The nature4 backend (`--model nature4`, 2026-12-07)
+
+Serves an `infer_nature4.py` ensemble (three members x seeds, class-wise
+weights, chain-rule nine-class read, optional stable-only sharpen) instead of
+the deployed `s2off` model. The ensemble is the file written by
+`infer_nature4.py --save-ensemble DIR`; the engine never fits.
+
+```bash
+NATURE4_DEF=crib $PY src/extpools_lab.py --map XPc2 -- --seeds 5 --nine --sharpen 1.0 \
+    --aois oslo --save-ensemble data/models/nature4_XPc2_s0          # once
+NATURE4_DEF=crib $PY -m inferenceengine --model nature4 \
+    --ensemble-dir data/models/nature4_XPc2_s0 --aoi oslo            # exact
+NATURE4_DEF=crib $PY -m inferenceengine --model nature4 --ensemble-dir ... --fp16 \
+    --tiles @keys.txt --layout zone --output-dir OUT                 # region run
+```
+
+Outputs: `*_merged2.tif` is the **four-class** map (codes in `LEVEL` order:
+loss, gain, stable, other -- read the `.qml`), `*_coarse3.tif` the nine-class
+map, `*_change.tif` loss/gain, and with `--sharpen` (default 1.0)
+`*_merged2_sharp.tif` / `*_coarse3_sharp.tif`. The stem carries the arm and
+the first 8 hex of the ensemble's payload hash (`nature4_XPc2_3d32d7cb`).
+
+**Parity (Oslo, 2.95 Mpx) against `infer_nature4.py`:** nine-class, both
+sharp maps identical; four-class 1 px differs (float summation order).
+
+**Throughput, DC-12Q, steady state:** fp32 0.66 Mpx/s (compute-bound; the
+two siamese members are 80% of it), TF32 1.01, **fp16 1.69** (`--fp16`:
+autocast GEMMs, fp32 softmax and composition, per-model fp32 recompute if
+anything is non-finite). On Oslo fp16 moves 91 four-class px of 2.95 M,
+change IoU 0.9997 (TF32 61 px / 0.9998; bf16 673 px / 0.9973). Sub-batch is
+capped at 32k: 16k-131k run at the same rate, 32k peaks at 1.0 GB.
+
+Review fixes (agy + codex, 2026-12-07): trunks keep their last forward's
+activations (`last_h`, `last_z18`, ... -- 3 GB per siamese model at 262k
+rows); they are dropped after every forward (peak 9.4 -> 1.0 GB). All 15
+models share one standardisation, checked at load and computed once per
+sub-batch. Features are built inside the OOM-retry loop. Tile resume identity
+now includes `sharpen` and `model_sha256`, `seeds` come from the manifest,
+and provenance hashes the nature4 source closure. Not taken: codex's "siamese
+members cannot load / standardise wrongly" (refuted: every member passes the
+frame-path parity check on real pixels and Oslo matches); agy's palette loss
+(refuted: all five COGs carry their palette).
+
+**Mosaic speed and `--probs` (2026-12-11).** `--mosaic` no longer runs one
+`gdalwarp -cutline` per product (that re-rasterised the boundary densified to 1 px,
+single-threaded, per zone and product: ~1,100 s each whatever the size, ~3 h for 22).
+`blockmosaic.py` computes the geometry once per output block and writes all layers in
+windowed passes: Norway, 22 products, 948 s in total including COGs and the CIFS copy.
+Against `gdalwarp -et 0`: 26 of 345 M px differ; the old default (`-et 0.125`) differed
+on 0.02 %. `--model nature4 --probs` writes uint8 percent, one COG per class in the
+mosaic plus a `.vrt` stack. A 4-band byte GTiff needs `photometric=MINISBLACK, alpha=NO`,
+or the fourth class is warped as a transparency mask.
+
+**Tile seams (fixed 2026-12-08 by `--mosaic`).** In `--tiles` mode the 5x5
+sharpen sees each tile alone, so a tile's own `*_sharp` differs from a
+whole-region decode in a 2-px band along its edges (plain maps are pixel-wise
+and unaffected). Each tile therefore also publishes `*_margin_edge.tif` (the
+exact float32 margin on its outer 4 px, NaN inside, ~200 KB), and the mosaic
+re-decodes every tile's outer 2 px with the neighbouring tile's margin. The
+joined `*_4class.tif`/`*_9class.tif` equal a decode of the whole region as one
+raster, except within 2 px of the region's outer edge
+(`tests/test_inferenceengine_mosaic.py`). The per-tile `*_sharp.tif` files keep
+their seams; read the mosaic. Tiles written before this change have no edge band
+and keep their seams in the mosaic (`<name>_mosaic.json` counts them).
+
+## 2c. Country runs: boundary file in, one file per product out (2026-12-08)
+
+```bash
+P=/home/geethen.singh/.pixi/envs/geo/bin/python
+$P -m inferenceengine --model nature4 --ensemble-dir data/models/nature4_XPc2_s0 --fp16 \
+    --tiles norge_kommuner.geojson --region-layer Kommune \
+    --output-dir /home/geethen.singh/inference/engine_norway_XPc2 --mosaic norway_XPc2
+# rebuild only the mosaic from finished tiles (no model, no inference):
+$P -m inferenceengine ... --tiles norge_kommuner.geojson --region-layer Kommune --mosaic norway_XPc2 --mosaic-only
+# or directly:  $P -m inferenceengine.mosaic OUT_DIR --name N [--clip F [--clip-layer L] | --bbox w,s,e,n]
+```
+
+- **`--tiles <boundary file>`** (`.gpkg/.geojson/.shp/.fgb/.parquet`): every 2018
+  tile whose index footprint intersects the union of its polygons. Norway: 134
+  tiles, against 349 for its bounding box (the rest is Sweden, Finland and sea).
+  A multi-layer file needs `--region-layer`; a layer of lines is refused rather
+  than read as an empty region (the default layer of `norge_kommuner.geojson` is
+  the border lines).
+- **`--mosaic NAME`**: after the run (all tiles ok), `mosaic.py` joins the tiles
+  into `OUTPUT_DIR/mosaic/NAME_{4class,9class,4class_unsharpened,9class_unsharpened,change_gate}.tif`
+  (`4class` = `merged2`, `9class` = `coarse3`; the sharpened layers when present).
+  Each is a COG at 10 m on one CRS (`--mosaic-crs`, default the UTM zone with
+  the most tiles), nearest-neighbour, cut to the boundary (simplified by 5 m)
+  or to the bbox; the target zone is warped last so its pixels are the model's
+  own where zones overlap. `.qml` beside each, and `NAME_mosaic.json` with the
+  inputs, the seam repair and the class counts. Norway: ~1 h for five products.
+- **Refusals** (review, agy + codex): `--mosaic` needs every requested tile
+  finished under the run's config (no silent holes), is refused with
+  `--retry-failed` (it would join only the retried tiles) and `--shard-part`;
+  a run where some tiles lack a layer (e.g. half sharpened) stops instead of
+  degrading; a non-metre `--mosaic-crs`, or > 8 UTM zones without one, is
+  refused. VRTs, seam patches and the warp's staging live on local disk
+  (`~/.cache/inferenceengine/mosaic_work/<name>.<pid>.<uuid>`); only finished
+  COGs are copied to the destination (unique `.part`, then rename). Both
+  reviewers checked the seam arithmetic and found it correct; agy also checked
+  the global index: 0 within-zone overlaps, every 2018 tile on the 10 m grid,
+  in all 120 zones.
+- **No more `ERROR 1 ... PhotometricInterpretation`**: the palette is set when
+  a class file is created (libtiff fixes the tag at the first write), not at
+  close. It came from every writer, deployed model included; it was harmless.
+
+## 2d. One pass, straight into the country map (`inferenceengine.country`, 2026-12-11)
+
+Use this for a country or region with the nature4 ensemble when you do not need
+sharpened maps. It replaces `--tiles ... --mosaic` there: no tile files, no mosaic
+stage, no COG conversion.
+
+```bash
+NATURE4_DEF=crib $P -m inferenceengine.country --region norway.gpkg --crs EPSG:32633 \
+    --ensemble-dir data/models/nature4_XPc2rNo_c2_s0 --conformal CP.pkl --probs \
+    --name norway_XPc2rNo_c2 --output-dir data/inference/engine_norway_XPc2rNo_c2
+```
+
+How it works (design checked with agy, code reviewed by agy and codex):
+
+- **Output grid first.** Each 1024 px window inside the boundary finds its source
+  pixels (`blockmosaic`'s geometry), reads the AlphaEarth blocks holding them once,
+  and runs the network once. Nothing is inferred outside the boundary or twice where
+  UTM zones overlap. A second zone is fetched only for pixels the first leaves empty.
+- **`fastnature4`.** BatchNorm folded, half-precision weights cast once, LAC sets and
+  percentages made on the GPU. Checked against the fp32 ensemble on the region's own
+  pixels at every start. `torch.compile` added nothing.
+- **`cogpack`.** Each window is compressed once, directly into the final COG's tiles
+  and overviews. The end step writes a header and copies bytes. GDAL's COG driver,
+  used first, needed > 15 min for Norway's 23 layers because it re-reads and
+  recompresses everything.
+- **Resume.** Strips of 8192 rows are journalled; run the same command again after a
+  crash. Strips stay on local disk if they fit, otherwise they move to the output
+  folder as each one closes.
+
+Same map as the tile route: identical coverage; class codes differ on 4-8 pixels per
+million (half-precision rounding). Where a pixel centre falls exactly on a source
+cell border (within 1e-5 px) either neighbour may be taken.
+
+Norway (134 tiles, 4.2 Gpx, 22 layers with probabilities), measured 2026-12-11:
+
+| | tiles + `--mosaic` | `country` |
+|---|---|---|
+| inference | 80-90 min | 29.6 min (2.37 Mpx/s, 271 GB read) |
+| joining, COGs | 16 min | 4.7 min (strips read from and written to the network drive) |
+| **total** | **~100 min** | **34.5 min** |
+
+All 22 layers against the tile route: same valid pixels, class codes differ on < 4 per
+million, percentages by at most 1 point (one pixel excepted). RAM ~25 GB. The GPU is
+now the limit (~90 % busy; 2.8 Mpx/s on its own); the network ran at ~150 MB/s.
 
 ## 3. How it works
 
@@ -76,7 +230,8 @@ index + header -> window plan -> fetch (obstore ranges, shared limiter)
   10 m lattice, north-up). A window is the AOI's intersection with one 1024²
   source block. Pure slicing, no reprojection; raises `NotAligned` otherwise.
 - `readers.py`: block readers returning `(64, h, w)` raw int8.
-  `RangeReader` (default; obstore ranges, one per band-plane, zstd via
+  `RangeReader` (default; obstore ranges, one per band-plane, or merged per
+  sparse block row since v12, zstd via
   imagecodecs, on-disk header cache), `AsyncTiffReader` (`fetch_tile`),
   `GdalReader` (/vsis3/), `LocalReader` (local patch).
 - `engine.py`: `resolve` (index query, geobox, plan), `SharedBlocks`
@@ -116,6 +271,185 @@ index + header -> window plan -> fetch (obstore ranges, shared limiter)
   ranges, which is what the reader issues.
 
 ## 5. Results
+
+### v12 (2026-12-09): row coalescing -- fewer requests on sparse tiles
+
+Idea from reading FTW's global inference (`fieldsoftheworld/ftw-global-data-catalog`,
+`pipeline/inference/stream.py`: one whole-object GET per band COG, "3x faster than
+/vsicurl range reads"), reviewed by agy (Gemini 4 Neon). FTW's form does not transfer:
+our COGs put the overviews first, and the base is only 67-76% of the object.
+
+**The cost it removes.** Per-plane reads are 64 ranges a block, 4,096 a tile-year,
+whatever the bytes: at 128 in flight from Norway that is a ~7 s latency floor
+(t ≈ max(7 s, size / 300 MB/s)). 38% of 2018 tiles are under 2 GB, 14% under 400 MB
+(5,847 tiffs, 14 zones). Fetch only, medians of 3:
+
+| tile-year (32N) | per-plane ranges | 8 MiB chunks @32 | 32 MiB @128 |
+|---|---|---|---|
+| 3.8 MB | 4,096 req, 7.2 s | 1 req, 0.4-1.6 s | - |
+| 89 MB | 4,096 req, 7.5 s | 0.7-1.6 s (one 32 s) | 2.3 s |
+| 400 MB | 4,096 req, 8.0 s | 4.6-9 s (one 32 s) | 3.7 s |
+| 3.4 GB | 4,096 req, 11.0 s (305 MB/s) | 10.7 s | 33 s |
+
+Ranges of 8-32 MiB stalled for ~30 s (the request timeout) a few times in every
+arm. Hedging fixed that, but at a 2 s trigger it re-sent every range of the 400 MB
+tile. Hence a **small cap**, as v8 measured (1 MiB: sparse 7.8 → 1.9 s, dense flat;
+4 MiB slowed dense to 12 s).
+
+**What changed.** `SharedBlocks` groups the planned blocks of each (object, block
+row) and asks `RangeReader.row_group` for them once: the planes, which sit 8 bytes
+apart within a band's row, merge into ranges of at most `COALESCE_CAP` = 2 MiB
+(gap ≤ 16 B, so an unplanned block is never fetched), under the same ETag
+`If-Match`. Each block then decodes its own slices and is verified exactly as
+before. A row whose planned planes exceed `COALESCE_ROW_MAX` = 128 MiB (dense) is
+declined and keeps the per-plane path. That also bounds the compressed bytes a
+live row holds; a row is dropped after its last planned use. A failed row fetch
+is not an error: its blocks fall back to their own per-plane reads, and a retry
+attempt always does, so a republished object still fails as `SourceChangedError`.
+Cached blocks are left out of the row. Also: request timeout 60 → 30 s (no range
+exceeds 2 MiB now; 20 s was tight for 128 x 2 MiB on a slow link), and retry backoff jittered (x0.5-1.5, after FTW).
+`--no-coalesce` restores the old pattern; it changes no pixel, so it is not a
+resume key. The run record carries `reader.coalesced_rows`.
+
+**End to end**, 4 tiles (three sparse 32N tiles + the dense Oslo tile), deployed
+fp32, `--tiles`, no block cache, arms interleaved, 2 runs each:
+
+| arm | wall s | requests | network bytes |
+|---|---:|---:|---:|
+| `--no-coalesce` | 78.1 / 75.5 | 32,768 | 5,795,391,492 |
+| coalesced | 58.7 / 58.6 | 11,264 | 5,795,563,524 (+172 KB of leaders) |
+
+Per tile (t_shard, run 1): 3.8 MB tile 18.4 → 7.3 s, 89 MB 19.0 → 7.1 s, 400 MB
+16.3 → 14.2 s, dense Oslo 28.2 → 28.7 s. **Pixels:** `compare` reports 0 px differing
+in merged2, coarse3 and change on all four tiles. Offline:
+`tests/test_inferenceengine_coalesce.py` (9: exact bytes, request count, cap, dense
+decline, single-block AOI, only planned blocks fetched, failed and short row →
+fallback, republished object, cached blocks).
+
+Where it pays: runs of sparse coast, island and zone-edge tiles. With `--model
+nature4` dense tiles are GPU-bound (~40 s fp16), so the fetch saving shows up
+there only. Run in us-west-2, the latency floor would be gone either way.
+
+### v11 (2026-12-06): COG output, no files for all-nodata tiles, listed tile states
+
+Three output-side changes; the ideas came from reading geeflow's export code
+(`create_tiff_options`/`write_tif`, `get_data_for_one_split`, `_get_utm_zones`).
+**Pixels are unchanged**: `compare` on the Oslo tile and on oslo_x6, v10 code
+against v11, every layer `differ: 0`, change-class IoU 1.0 (tile: 67,108,864 px,
+446,165 change px; oslo_x6: 18,861,649 px, 204,379 change px), and the 9-band
+`coarse3_prob` arrays are equal too. A v11 COG run also equals a v11 `--no-cog`
+run.
+
+**1. Cloud-Optimised GeoTIFF.** Windows are still written in place, to a
+`*.scratch.tif` beside the final name (the v10 profile, so streaming is
+unchanged). `close()` builds overviews on the scratch file (class maps nearest,
+prob average, levels 2-32) and copies it with GDAL's COG driver
+(`OVERVIEWS=FORCE_USE_EXISTING`, ZSTD level 9, 512 blocks, `NUM_THREADS=ALL_CPUS`;
+prob also `INTERLEAVE=BAND`, because the driver defaults to PIXEL), then deletes
+the scratch; `abort()` removes scratch files too. `gdalinfo`/rasterio report
+`LAYOUT=COG`. Palette, nodata 255, band descriptions, scales, every `IE_*` tag
+(ETags included) and the `.qml`/`merged2_prob.vrt` carry over. Two things differ:
+the COG driver does not copy the `rio_overview` tag domain (the resampling is
+in `IMAGE_STRUCTURE` as `OVERVIEW_RESAMPLING`, which GDAL writes itself), and
+the class-map predictor is **off**, not 2: measured on the Oslo tile, PREDICTOR
+NO / STANDARD = 1,549,921 / 1,838,269 B (merged2), 2,502,248 / 2,936,043
+(coarse3), 545,983 / 608,178 (change) -- palette indices do not difference well.
+Sizes, bytes, v10 -> v11 (the COG gain is small; these maps already compress to
+~0.2 bit/px):
+
+| layer | Oslo tile v10 | v11 | oslo_x6 v10 | v11 |
+|---|---|---|---|---|
+| merged2 | 1,668,913 | 1,549,921 (-7%) | 723,645 | 687,218 (-5%) |
+| coarse3 | 2,642,501 | 2,502,248 (-5%) | 1,075,975 | 1,035,195 (-4%) |
+| change | 645,917 | 545,983 (-15%) | 257,999 | 227,124 (-12%) |
+| coarse3_prob | 216,251,283 | 216,506,247 (+0.1%) | 62,019,403 | 62,096,684 (+0.1%) |
+
+**It is not free.** Tile record `t_close` (s), v10 -> v11: plain 0.28 (n=2) ->
+0.69 (n=3, median); `--probs` 2.64 (n=1) -> 6.03 (n=3). Tile wall time on this
+box is noisy (the source fetch dominates; v10-code `--no-cog` reruns of the same
+config spread 29.6-36.3 s): plain tile 31.4 s v10 (n=2) / 34.6 `--no-cog`
+(n=3) / 36.1 v11 (n=3); `--probs` tile 34.7 (n=1) / 32.9 / 42.2; oslo_x6 plain
+12.2 (n=2) / 12.7 / 14.5, `--probs` 12.8 (n=1) / 14.6 / 15.8 (n=1). So on a
+single-tile run COG adds roughly 0.4 s (plain) to 3.4 s (`--probs`) to `t_close`
+and 1-9 s of wall time; in a multi-tile run the close runs on the closer thread
+under the next tile's fetch, which a one-tile test cannot show. Use `--no-cog`
+to get v10's layout back (rows measured with it above are v11 code).
+`--no-cog` is deliberately not in `CONFIG_KEYS`: layouts may mix in one output
+directory and old runs resume.
+
+**2. No rasters for an all-nodata tile.** The tile worker's writer is created with
+`skip_empty`: if no pixel was valid at `close()`, overviews and the COG copy are
+skipped, the scratch/staged files are deleted, nothing is published, and the
+record is `empty_all_nodata` with `paths: {}` (counts, timing, sources kept). A
+resume then stats nothing for it. Older records that list paths for an empty
+tile still resume as before (done while the files are non-empty). The AOI path
+keeps writing its rasters for an empty AOI.
+
+**3. Tile states from a directory listing.** `tiles.DirListing` does one
+`os.scandir` per directory (`out_dir` for `flat`, `out_dir/<zone>` for `zone`),
+cached for one `run_tiles` / `status_report` / `failed_keys` call. A record that
+is not listed is never opened, and a path's size comes from the cached entry
+(size 0 or missing -> todo, as before); `tile_states` reads many records on 16
+threads, and `status_report` shares one listing between its two passes instead
+of re-stating every failed key. A test builds a synthetic tree (ok, empty with
+and without paths, zero-size file, missing file, mismatched config, failed in
+log, unparseable record, missing zone dir) and asserts old and new agree.
+`--status` on 5,000 synthetic tiles on the CIFS drive (6 files each, 50 failed
+keys), median of 3: **21.11 s -> 5.14 s (4.1x)**. Note `scandir` entries still
+need one `stat` each on Linux for the size, so the saving is the unlisted
+records and the parallelism, not a size-free listing.
+
+**Review fixes (same day).** (1) A `scandir` error other than
+FileNotFoundError/NotADirectoryError no longer reads as "empty directory": the
+directory is left unlisted and `tile_state` falls back to per-path `stat`.
+(2) `status_report` reads the failure log once. (3) A listing miss or zero size
+is re-checked with a real `stat` before a tile is called todo (the listing is
+not atomic; positives are trusted). (4) Scratch and `.cogtmp` names carry
+pid + uuid, `final` is unlinked before the rename, abort removes tracked temps.
+(5) Overview levels are trimmed so at most one is 1x1 (15x15 and 16x16 rasters
+now write; sizes that worked keep every level). (6) `finalise` checks `failed`
+before `publish`. (7) A non-empty tile whose writer lacks any expected file
+raises and goes through `fail()` instead of recording a short `ok`. (8)
+`run_stream` aborts the writer if `close()` raises. Re-run: Oslo tile identical to
+v10 (`differ: 0`, 446,165 change px); `--status` on 5,000 tiles 20.88 s -> 5.37 s
+(median of 3), so the speed-up survives the extra `stat` on misses.
+
+### v10 (2026-11-27): each source object pinned to one version (ETag)
+
+Borrowed from Source Cooperative's data proxy (PR #189's chunk cache keys on
+the ETag and sends `If-Match` on every chunk). Before this, the caches
+trusted the object *key* to mean the same bytes forever: the layout cache was
+keyed by key, the block cache by key + block and verified by size only. An
+object republished in place (CDSE did this to its 2018 Sentinel-2) would have
+been served stale from a warm cache, or stitched from two versions mid-run,
+with nothing in any record to show it.
+
+- `RangeReader.etag_of`: one HEAD per object per process; every plane GET
+  carries `If-Match` (S3 answers 412 to a stale one -- checked live).
+  Measured: `If-Match` GETs 239-275 MB/s vs plain 201-231, 3,200 x 0.62 MB,
+  3 interleaved reps -- no cost.
+- Layout cache stores the ETag; a mismatch or a pre-v10 file is a quiet miss
+  (`layout_stale`). Block-cache files are named by key + ETag, so a new
+  version gets new files and the old ones age out of the LRU. **Pre-v10
+  block-cache files are all misses once** (oslo_x6: 50/50 misses, then 50/50
+  hits).
+- A 412 mid-run raises `SourceChangedError`: not retried, and the key is not
+  re-pinned in place (a concurrent read would fetch the new version against
+  the old plan); shard cleanup `forget`s it and the retry pass replans.
+- Tile and AOI records carry `source_etags`; rasters carry `IE_ETAG_<year>`;
+  the worker summary counts `heads`, `layout_stale`, `source_changed`.
+
+Checked: oslo_x6 cold (11.4 s, 2.03 GB) and block-cache warm (9.5 s, 0 MB)
+both **pixel-identical** to the pre-v10 run, all three layers (18.9 Mpx);
+the Oslo tile via `--tiles` 22.4 s (v9: 22.8 s), ETags in record and tags.
+Offline: `tests/test_inferenceengine_etag.py` (6, on obstore's `MemoryStore`,
+which enforces `If-Match` like S3); the per-version block-cache test fails
+with the old key-only naming (verified by reverting it). 87 engine tests.
+
+Also tested that day and **not** adopted: reading through the proxy itself
+(`data.source.coop`, Cloudflare, HTTP/2, Oslo PoP): ~0.95 s to first byte
+per range vs ~0.22 s direct, 154-315 MB/s vs 212-316 -- no better, noisier.
+The European Source Cooperative buckets do not hold `tge-labs/aef`.
 
 ### v9 (2026-11-25): global-run hardening -- failures, retries, records
 

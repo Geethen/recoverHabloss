@@ -20,12 +20,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -42,15 +43,36 @@ log = logging.getLogger("inferenceengine")
 # and connection resets itself; everything after the HTTP layer -- a short
 # body, a frame that will not decode -- is retried by ``read_block`` below.
 # Recorded in every tile record (``RangeReader.transport``).
-CLIENT_OPTIONS = {"connect_timeout": "10s", "timeout": "60s", "pool_idle_timeout": "60s"}
+# ``timeout`` was 60 s; no single range is above COALESCE_CAP (2 MiB), so a
+# request still running at 30 s has stalled and is better retried than waited
+# on. Not lower: 128 x 2 MiB in flight on a ~100 Mbit/s link is ~20 s each.
+CLIENT_OPTIONS = {"connect_timeout": "10s", "timeout": "30s", "pool_idle_timeout": "60s"}
 RETRY_CONFIG = {"max_retries": 8, "retry_timeout": timedelta(seconds=180),
                 "backoff": {"init_backoff": timedelta(milliseconds=200),
                             "max_backoff": timedelta(seconds=20), "base": 2.0}}
 BLOCK_ATTEMPTS = 3          # read_block attempts on a short read / decode error
+# Row coalescing (``RangeReader.row_group``). The per-plane pattern is 64 ranges
+# a block, 4,096 a tile-year, whatever the bytes: ~7 s of request latency from
+# Norway at 128 in flight, the whole fetch on a sparse tile. Planes of adjacent
+# blocks of one band sit 8 bytes apart, so a block row's planes merge into few
+# ranges. Capped: 8-32 MiB ranges stalled ~30 s on the timeout (2026-12-09) and
+# a 4 MiB cap slowed dense tiles (v8); 1 MiB was flat on dense. Rows whose
+# planned planes exceed COALESCE_ROW_MAX keep the per-plane path, which runs
+# at link speed there, and that bounds the compressed bytes a live row holds.
+COALESCE_CAP = 2 << 20
+COALESCE_GAP = 16
+COALESCE_ROW_MAX = 128 << 20
 
 
 class BlockReadError(IOError):
     """A source block could not be read intact after ``BLOCK_ATTEMPTS``."""
+
+
+class SourceChangedError(IOError):
+    """The source object's ETag no longer matches the one this tile was planned
+    against: it was republished mid-run. Not retried in place -- the tile's
+    plan (offsets, byte counts) belongs to the old version. The tile fails;
+    a retry pass re-describes the object and plans against the new one."""
 
 
 def _tmp_name(path: Path) -> Path:
@@ -103,8 +125,9 @@ class AsyncTiffReader:
         """Drop everything held for one object (a finished shard's tiles): a
         global run opens ~67k COGs and these tables would otherwise only grow."""
         key = key.removeprefix("s3://").partition("/")[2] if key.startswith("s3://") else key
-        for d in ("_tiffs", "_open_lock", "_layout", "_desc", "_desc_lock"):
+        for d in ("_tiffs", "_open_lock", "_layout", "_desc", "_desc_lock", "_etag"):
             getattr(self, d, {}).pop(key, None)
+        getattr(self, "_changed", set()).discard(key)
 
     async def describe(self, s3_path: str, year: int) -> SourceTile:
         key = _split_s3(s3_path)
@@ -150,10 +173,25 @@ class RangeReader(AsyncTiffReader):
     64 concurrent ranges, 16 starved (``bench_fetch.py``). With many windows in
     flight the knee moves up: 128 is the CLI default (sweep in __main__.py). Coalescing a block row into one range per band LOST
     (38-41 MB/s) -- fewer, larger requests is less parallelism, and the tiles
-    are already ~0.6 MB each.
+    are already ~0.6 MB each. That holds for dense tiles only: on sparse ones the
+    planes are a few KB and the request count is the whole cost, so
+    ``row_group`` merges a row's planes up to ``COALESCE_CAP`` when the row is
+    small (2026-12-09).
 
     Exact by construction: zstd with no predictor (checked per tile, else it
     falls back to async_tiff's own decode), decoded in place into the block.
+
+    **Pinned to one version of each object.** The object's ETag is read once
+    per process (one HEAD) and everything cached or fetched is tied to it:
+    the layout cache stores it and treats a mismatch as a miss, block-cache
+    files are named by key *and* ETag, and every plane GET carries
+    ``If-Match``. An object republished in place (CDSE did this to its 2018
+    Sentinel-2) can therefore never be stitched from two versions, and a warm
+    cache can never serve a superseded one; a mid-run change raises
+    ``SourceChangedError`` (S3 answers 412). This was the data proxy's design
+    (source-cooperative/data.source.coop#189: ETag in the chunk-cache key,
+    ``If-Match`` on every chunk); measured here, ``If-Match`` GETs are as fast
+    as plain range GETs (239-275 vs 201-231 MB/s, 3,200 x 0.62 MB, 3 reps).
     """
 
     name = "ranges"
@@ -163,9 +201,9 @@ class RangeReader(AsyncTiffReader):
                  block_cache: str | os.PathLike | None = None):
         super().__init__(max_concurrency)
         # Compressed-byte cache: one file per (object, block) holding its 64
-        # zstd planes back to back, exactly as fetched. Keyed on the object key
-        # (a content id) and the block, with the planes' lengths from the
-        # header, so a hit is verified by size and is the same bytes the
+        # zstd planes back to back, exactly as fetched. Keyed on the object key,
+        # its ETag and the block, with the planes' lengths from the header, so
+        # a hit is verified by size and is the same version's bytes the
         # network would return. Unlike download mode's patch it is shared by
         # every AOI that touches the block, and needs no separate step.
         self.block_cache = Path(block_cache) if block_cache else None
@@ -186,11 +224,20 @@ class RangeReader(AsyncTiffReader):
         self._desc: dict[str, SourceTile] = {}
         self._desc_lock: dict[str, asyncio.Lock] = {}
         self.block_retries = 0          # attempts beyond the first, all blocks
+        self.coalesced_rows = 0         # block rows fetched by ``row_group``
+        self.coalesce = True            # False: per-plane only (``--no-coalesce``)
         self.cache_corrupt = 0          # cache files found bad and removed
+        self._etag: dict[str, str] = {}  # key -> ETag this process pinned
+        self._changed: set[str] = set()  # keys whose ETag moved under us
+        self.heads = 0                  # HEAD requests (one per object)
+        self.layout_stale = 0           # layout-cache entries of another version
+        self.source_changed = 0         # 412s seen
         # Header cache. Opening a COG costs ~1.8 s from here (async_tiff reads
-        # all 14 IFDs -- one per overview -- at transatlantic RTT), every run,
-        # for bytes that never change: AEF object keys are content ids. This is
-        # the same idea as aef_loader_plus's manifest cache, for this reader.
+        # all 14 IFDs -- one per overview -- at transatlantic RTT), every run.
+        # The key name alone is NOT trusted to mean the same bytes: an entry
+        # carries the object's ETag and is used only while it still matches
+        # (one HEAD, ~0.2 s warm, instead of the ~1.8 s open). This is the same
+        # idea as aef_loader_plus's manifest cache, for this reader.
         self.layout_cache = Path(layout_cache) if layout_cache else None
         if self.layout_cache:
             self.layout_cache.mkdir(parents=True, exist_ok=True)
@@ -199,12 +246,31 @@ class RangeReader(AsyncTiffReader):
         import hashlib
         return self.layout_cache / (hashlib.sha1(key.encode()).hexdigest()[:20] + ".npz")
 
-    def _load_cached(self, key: str, year: int) -> bool:
+    async def etag_of(self, key: str) -> str:
+        """The ETag this process pins for ``key`` (one HEAD, then memoised).
+        ``""`` when the store reports none: reads are then unconditional."""
+        if key not in self._etag:
+            import obstore
+            meta = await obstore.head_async(self.store, key)
+            self.heads += 1
+            self._etag.setdefault(key, meta.get("e_tag") or "")
+        return self._etag[key]
+
+    def source_etags(self, sources: dict) -> dict:
+        """``{year: [etag, ...]}`` parallel to ``{year: [key, ...]}``, for records."""
+        return {y: [self._etag.get(k) for k in ks] for y, ks in sources.items()}
+
+    def _load_cached(self, key: str, year: int, etag: str | None = None) -> bool:
         if not self.layout_cache or not self._cache_file(key).exists():
             return False
         try:
             with np.load(self._cache_file(key), allow_pickle=False) as z:
                 if str(z["key"]) != key:
+                    return False
+                if etag is not None and ("etag" not in z.files or str(z["etag"]) != etag):
+                    # another version of the object, or written before ETags
+                    # were recorded: a miss; the refetch overwrites it
+                    self.layout_stale += 1
                     return False
                 tx, ty, nb, fast = (int(v) for v in z["ints"])
                 off, ln = z["off"], z["len"]
@@ -229,7 +295,8 @@ class RangeReader(AsyncTiffReader):
         # One describe per key at a time: plan-ahead tasks can ask for the same
         # tile concurrently, and both used to write the same cache temp file.
         async with self._desc_lock.setdefault(key, asyncio.Lock()):
-            if key in self._desc or self._load_cached(key, year):
+            etag = await self.etag_of(key)
+            if key in self._desc or self._load_cached(key, year, etag):
                 t = self._desc[key]
                 return t if t.year == year else SourceTile(**{**t.__dict__, "year": year})
             t = await super().describe(s3_path, year)
@@ -238,7 +305,7 @@ class RangeReader(AsyncTiffReader):
             if self.layout_cache:
                 final = self._cache_file(key)
                 tmp = _tmp_name(final).with_suffix(".npz")   # savez appends .npz otherwise
-                np.savez(tmp, key=np.array(key), off=off, len=ln,
+                np.savez(tmp, key=np.array(key), etag=np.array(etag), off=off, len=ln,
                          ints=np.array([tx, ty, nb, int(fast)]),
                          geo_i=np.array([t.width, t.height, t.block, t.epsg]),
                          geo_f=np.array([t.a, t.c, t.e, t.f]))
@@ -256,13 +323,83 @@ class RangeReader(AsyncTiffReader):
                                  tx, ty, ifd.samples_per_pixel, fast)
         return self._layout[key]
 
-    async def read_block(self, tile: SourceTile, bx: int, by: int) -> np.ndarray:
+    async def row_group(self, tile: SourceTile, by: int, bxs) -> dict | None:
+        """Compressed planes of blocks ``bxs`` of block row ``by``, fetched as
+        merged ranges: ``{plane index: bytes}``, or None to keep per-plane reads
+        (a dense row, one block, a non-fast layout). Exactly the bytes the
+        per-plane GETs return -- each is a slice at its header offset -- under
+        the same ETag ``If-Match``; any failure here is the caller's cue to
+        fall back, and ``read_block`` verifies every plane as before."""
+        if not self.coalesce:
+            return None
+        off, ln, tx, ty, nb, fast = await self._layout_of(tile.path)
+        if not fast or tile.path in self._changed:
+            return None
+        etag = await self.etag_of(tile.path)
+        if self.block_cache:        # a cached block is served from disk, not refetched
+            bxs = [bx for bx in bxs if not (
+                self.block_cache / f"{self._cache_file_stem(tile.path, etag)}_{bx}_{by}.zst64"
+            ).exists()]
+        if len(bxs) < 2:
+            return None
+        idx = [band * tx * ty + by * tx + bx for band in range(nb) for bx in bxs]
+        if int(ln[idx].sum()) > COALESCE_ROW_MAX:
+            return None
+        planes = sorted((int(off[i]), int(ln[i]), i) for i in idx if ln[i] > 0)
+        runs: list[list] = []
+        for o, n, i in planes:
+            r = runs[-1] if runs else None
+            if r and 0 <= o - r[1] <= COALESCE_GAP and o + n - r[0] <= COALESCE_CAP:
+                r[1] = o + n
+                r[2].append((o, n, i))
+            else:
+                runs.append([o, o + n, [(o, n, i)]])
+        out: dict = {i: b"" for i in idx if ln[i] == 0}
+
+        async def get(start, end, members):
+            async with self.sem:
+                self.requests += 1
+                buf = await self._get(tile.path, start, end - start, etag)
+            if len(buf) != end - start:
+                raise IOError(f"row {by}: short read {len(buf)} of {end - start} bytes")
+            self.bytes += end - start
+            mv = memoryview(buf)
+            for o, n, i in members:
+                out[i] = mv[o - start:o - start + n]
+
+        from obstore.exceptions import PreconditionError
+        tasks = [asyncio.ensure_future(get(*r)) for r in runs]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException as exc:
+            # one failed range: stop its siblings, so the fallback reads do
+            # not queue behind ranges whose bytes will be thrown away
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if isinstance(exc, PreconditionError):
+                # as read_block does: the tile fails, no per-plane fallback
+                self._changed.add(tile.path)
+                self.source_changed += 1
+                raise SourceChangedError(
+                    f"{tile.path} row {by}: ETag {etag} no longer current "
+                    f"(object republished mid-run)") from exc
+            raise
+        self.coalesced_rows += 1
+        return out
+
+    async def read_block(self, tile: SourceTile, bx: int, by: int,
+                         planes: dict | None = None) -> np.ndarray:
         """One block, verified: every plane's body is the length the header
         says and decodes to exactly ``block^2`` bytes. A short read or a bad
         frame is retried (``BLOCK_ATTEMPTS``, backoff) and then raised as
         ``BlockReadError`` -- never handed to the model as garbage.
         ``imagecodecs.zstd_decode`` does NOT raise on an empty or short frame:
         it returns the shorter slice and leaves the rest of ``out`` as it was."""
+        from obstore.exceptions import PreconditionError
+        if tile.path in self._changed:
+            raise SourceChangedError(f"{tile.path}: changed since this tile was planned")
+        etag = await self.etag_of(tile.path)
         off, ln, tx, ty, nb, fast = await self._layout_of(tile.path)
         if not fast:
             return await super().read_block(tile, bx, by)
@@ -270,20 +407,43 @@ class RangeReader(AsyncTiffReader):
         for attempt in range(BLOCK_ATTEMPTS):
             if attempt:
                 self.block_retries += 1
-                await asyncio.sleep(min(0.5 * 4 ** (attempt - 1), 10.0))
+                # jittered, so blocks that failed together do not retry together
+                await asyncio.sleep(min(0.5 * 4 ** (attempt - 1), 10.0)
+                                    * random.uniform(0.5, 1.5))
             try:
+                # a coalesced row's bytes serve the first attempt only; a retry
+                # refetches this block's planes on their own
                 return await self._read_block_once(tile, bx, by, off, ln, tx, ty, nb,
-                                                   use_cache=attempt == 0)
+                                                   use_cache=attempt == 0, etag=etag,
+                                                   planes=planes if attempt == 0 else None)
             except asyncio.CancelledError:
                 raise
+            except PreconditionError as exc:
+                # Not retried, and the key's state is NOT dropped here: a
+                # concurrent read would re-HEAD and fetch the new version
+                # against this plan. ``forget`` (shard cleanup) clears it.
+                self._changed.add(tile.path)
+                self.source_changed += 1
+                raise SourceChangedError(
+                    f"{tile.path} block ({bx},{by}): ETag {etag} no longer current "
+                    f"(object republished mid-run)") from exc
             except Exception as exc:                    # noqa: BLE001
                 last = exc
                 log.warning("block %s (%d,%d) attempt %d/%d: %r", tile.path, bx, by,
                             attempt + 1, BLOCK_ATTEMPTS, exc)
         raise BlockReadError(f"{tile.path} block ({bx},{by}): {last!r}") from last
 
-    async def _read_block_once(self, tile, bx, by, off, ln, tx, ty, nb, use_cache=True):
+    async def _get(self, key: str, start: int, length: int, etag: str):
+        """One range GET, conditional on ``etag`` (412 -> PreconditionError)."""
         import obstore
+        opts = {"range": (start, start + length)}
+        if etag:
+            opts["if_match"] = etag
+        r = await obstore.get_async(self.store, key, options=opts)
+        return await r.bytes_async()
+
+    async def _read_block_once(self, tile, bx, by, off, ln, tx, ty, nb, use_cache=True,
+                               etag: str = "", planes: dict | None = None):
         import imagecodecs
         b = tile.block
         out = np.empty((nb, b, b), np.int8)
@@ -305,7 +465,7 @@ class RangeReader(AsyncTiffReader):
                 self.decode_s += dt
                 self.decoded_bytes += b * b
 
-        cfile = (self.block_cache / f"{self._cache_file_stem(tile.path)}_{bx}_{by}.zst64"
+        cfile = (self.block_cache / f"{self._cache_file_stem(tile.path, etag)}_{bx}_{by}.zst64"
                  if self.block_cache else None)
         if cfile is not None and use_cache:
             data = await loop.run_in_executor(self.pool, _read_if_size, cfile, sum(lens))
@@ -337,13 +497,14 @@ class RangeReader(AsyncTiffReader):
                 bufs[band] = b""
                 await loop.run_in_executor(self.pool, dec, b"", band)
                 return
-            async with self.sem:
-                self.requests += 1
-                buf = await obstore.get_range_async(
-                    self.store, tile.path, start=int(off[i]), length=n)
+            buf = planes.get(i) if planes is not None else None
+            if buf is None:
+                async with self.sem:
+                    self.requests += 1
+                    buf = await self._get(tile.path, int(off[i]), n, etag)
+                self.bytes += len(buf)
             if len(buf) != n:
                 raise IOError(f"plane {band}: short read {len(buf)} of {n} bytes")
-            self.bytes += n
             if cfile is not None:
                 bufs[band] = buf
             await loop.run_in_executor(self.pool, dec, buf, band)
@@ -353,9 +514,11 @@ class RangeReader(AsyncTiffReader):
             await loop.run_in_executor(self.pool, _write_atomic, cfile, bufs)
         return out
 
-    def _cache_file_stem(self, key: str) -> str:
+    def _cache_file_stem(self, key: str, etag: str = "") -> str:
+        """Block-cache name: key AND version, so a republished object's blocks
+        are new files and the old ones simply age out of the LRU."""
         import hashlib
-        return hashlib.sha1(key.encode()).hexdigest()[:20]
+        return hashlib.sha1(f"{key}\0{etag}".encode()).hexdigest()[:20]
 
 
 def _read_if_size(path: Path, size: int):

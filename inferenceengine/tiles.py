@@ -63,8 +63,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .engine import (YEARS, SharedBlocks, Stats, WriteBehind, gpu_sink,
-                     stream_items)
+from .engine import YEARS, SharedBlocks, Stats, WriteBehind, gpu_sink, stream_items
 from .grid import SourceTile, n_blocks, plan_windows
 
 log = logging.getLogger("inferenceengine")
@@ -73,7 +72,8 @@ STEM_SUFFIX = "s2off_centre_m3s3_bf"
 TERMINAL = ("ok", "empty_all_nodata", "empty_no_overlap", "empty_no_2024")
 # Settings that change pixels. A record made under different values is not
 # "done" for this run. (sub_batch, prefetch, concurrency change no pixel.)
-CONFIG_KEYS = ("recipe", "seeds", "years", "fp16", "tf32", "probs")
+CONFIG_KEYS = ("recipe", "seeds", "years", "fp16", "tf32", "probs", "sharpen", "model_sha256",
+               "conformal")
 
 
 class NoPartner(RuntimeError):
@@ -133,6 +133,68 @@ async def list_tiles(bbox, index, year: int = YEARS[0]) -> list[str]:
     return sorted({h.path for h in hits})
 
 
+VECTOR_SUFFIXES = {".gpkg", ".geojson", ".json", ".shp", ".fgb", ".parquet", ".geoparquet"}
+
+
+def is_region_file(src: str) -> bool:
+    """``--tiles`` names a boundary file (rather than an AOI name or a bbox).
+    Decided by the suffix alone, so a mistyped path fails as a missing file."""
+    return Path(src).suffix.lower() in VECTOR_SUFFIXES
+
+
+def load_region(path, layer: str | None = None, crs=4326):
+    """Union of every polygon of a vector file in ``crs``, made valid.
+
+    Shared by tile selection and the mosaic cutline, so both read the same
+    region. Refuses a missing file, no CRS, no features, null or non-polygon
+    geometry (a multi-layer file read on the wrong layer)."""
+    import geopandas as gpd
+    from shapely import make_valid
+    from shapely.geometry import MultiPolygon, Polygon
+    p = Path(path)
+    if not p.exists():
+        raise SystemExit(f"{p}: boundary file not found")
+    if p.suffix.lower() in {".parquet", ".geoparquet"}:
+        g = gpd.read_parquet(p)
+    else:
+        g = gpd.read_file(p, layer=layer) if layer else gpd.read_file(p)
+    where = f"{p}{':' + layer if layer else ''}"
+    if g.crs is None:
+        raise SystemExit(f"{where}: no CRS")
+    g = g[g.geometry.notna() & ~g.geometry.is_empty]
+    if not len(g):
+        raise SystemExit(f"{where}: no features")
+    types = sorted(set(g.geom_type))
+    if not set(types) <= {"Polygon", "MultiPolygon"}:
+        raise SystemExit(f"{where}: needs polygons, found {types} "
+                         "(a file with several layers? pass --region-layer)")
+    geom = make_valid(g.to_crs(crs).geometry.make_valid().union_all())
+    if not isinstance(geom, (Polygon, MultiPolygon)):        # GeometryCollection
+        geom = MultiPolygon([q for part in getattr(geom, "geoms", [geom])
+                             for q in getattr(part, "geoms", [part])
+                             if isinstance(q, Polygon)])
+    return geom
+
+
+def read_region(path, layer: str | None = None):
+    """Union of the boundary file's polygons in lon/lat."""
+    return load_region(path, layer, 4326)
+
+
+def region_tiles(index_path, region, year: int = YEARS[0]) -> list[str]:
+    """2018 tile keys whose footprint intersects ``region`` (lon/lat polygon).
+
+    A bbox lists every tile it touches; for a country that is mostly its
+    neighbours and the sea (Norway: 349 tiles in the bbox, 134 on the country)."""
+    import geopandas as gpd
+    idx = gpd.read_parquet(index_path, columns=["path", "year", "geom"])
+    idx = idx[idx["year"] == year]
+    if idx.crs is not None and idx.crs.to_epsg() not in (4326, None):
+        idx = idx.to_crs(4326)
+    cand = idx.iloc[idx.sindex.query(region, predicate="intersects")]
+    return sorted(set(cand["path"]))
+
+
 def partition(keys: list[str], part: str | None) -> list[str]:
     """``'i/n'`` -> every n-th key starting at i (0-based)."""
     if not part:
@@ -175,21 +237,105 @@ def _norm(v):
     return list(v) if isinstance(v, tuple) else v
 
 
-def tile_state(out_dir: Path, key: str, config: dict, layout: str = "flat"):
-    """``("done" | "todo" | "mismatch", record)`` for one tile."""
-    rec = read_record(record_path(out_dir, key, layout))
+class DirListing:
+    """One ``os.scandir`` per directory, cached for the life of the object.
+
+    ``tile_state`` used to read one JSON and ``stat`` 6-8 output paths per tile,
+    serially: ~250k round trips on a 33k-tile run over SMB. A listing answers
+    "does this file exist" for a whole directory in one pass, so an absent record
+    is never opened, and ``size`` stats only the entries it is asked about
+    (``DirEntry.stat`` follows symlinks and caches its result). Make one per
+    ``run_tiles`` / ``status_report`` / ``failed_keys`` call: it is a snapshot,
+    never refreshed, and **not atomic** -- callers re-check a miss with a real
+    ``stat`` (``tile_state`` does).
+
+    Only FileNotFoundError / NotADirectoryError mean "the directory is empty".
+    Any other error (a transient SMB EIO/ESTALE, EACCES) leaves the directory
+    *unlisted*: ``listing(dir)`` returns ``None`` and the caller falls back to
+    per-path ``stat``. Nothing here raises."""
+
+    def __init__(self):
+        self._dirs: dict[str, dict | None] = {}
+        self._lock = threading.Lock()
+
+    def _scan(self, d: str):
+        with self._lock:
+            if d not in self._dirs:
+                try:
+                    with os.scandir(d) as it:
+                        self._dirs[d] = {e.name: e for e in it}
+                except (FileNotFoundError, NotADirectoryError):
+                    self._dirs[d] = {}
+                except OSError:
+                    self._dirs[d] = None
+            return self._dirs[d]
+
+    def listed(self, path) -> bool:
+        """Whether the directory of ``path`` was listed (False: unknown)."""
+        return self._scan(os.path.split(os.fspath(path))[0] or ".") is not None
+
+    def exists(self, path) -> bool | None:
+        """``None`` when the directory could not be listed."""
+        d, name = os.path.split(os.fspath(path))
+        ents = self._scan(d or ".")
+        return None if ents is None else name in ents
+
+    def size(self, path) -> int | None:
+        """Size in bytes, or ``None`` when missing/unreadable (or unlisted)."""
+        d, name = os.path.split(os.fspath(path))
+        ents = self._scan(d or ".")
+        e = None if ents is None else ents.get(name)
+        if e is None:
+            return None
+        try:
+            return e.stat().st_size
+        except OSError:
+            return None
+
+
+def tile_state(out_dir: Path, key: str, config: dict, layout: str = "flat",
+               listing: DirListing | None = None):
+    """``("done" | "todo" | "mismatch", record)`` for one tile.
+
+    With ``listing`` (a :class:`DirListing`) existence and size come from the
+    cached directory scans instead of one ``stat`` per path; the result is the
+    same as without it."""
+    rp = record_path(out_dir, key, layout)
+    if listing is not None and listing.exists(rp) is False:
+        return "todo", None
+    rec = read_record(rp)
     if rec is None or rec.get("status") not in TERMINAL:
         return "todo", rec
     if config_diff(rec, config):
         return "mismatch", rec
     if rec["status"] in ("ok", "empty_all_nodata"):
+        # an empty tile written by v11+ has paths {} and is done as it stands;
+        # older records list their (empty) rasters and are checked like ok ones
         for p in (rec.get("paths") or {}).values():
+            if listing is not None and listing.listed(p) and listing.size(p):
+                continue                             # trust a positive
+            # a miss, a zero size or an unlisted directory: ask the file system
+            # (the listing is not atomic, and "record visible => rasters visible")
             try:
                 if Path(p).stat().st_size == 0:
                     return "todo", rec
             except OSError:
                 return "todo", rec
     return "done", rec
+
+
+def tile_states(out_dir: Path, keys: list[str], config: dict, layout: str = "flat",
+                listing: DirListing | None = None, workers: int = 16) -> dict:
+    """``{key: tile_state(...)}`` for many keys: one directory listing each,
+    records read and sizes checked on a small thread pool."""
+    listing = listing or DirListing()
+    keys = list(keys)
+    if len(keys) < 2 or workers <= 1:
+        return {k: tile_state(out_dir, k, config, layout, listing) for k in keys}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(workers, thread_name_prefix="ie-state") as ex:
+        res = list(ex.map(lambda k: tile_state(out_dir, k, config, layout, listing), keys))
+    return dict(zip(keys, res))
 
 
 def write_json_atomic(path: Path, obj) -> None:
@@ -247,9 +393,7 @@ class FailureLog:
             os.fsync(fh.fileno())
 
 
-def failed_keys(out_dir: Path, config: dict | None = None, layout: str = "flat") -> list[str]:
-    """Keys in any failure log under ``out_dir`` that still lack a terminal
-    record: the input of ``--retry-failed``."""
+def _failure_candidates(out_dir: Path) -> set[str]:
     keys = set()
     for f in (out_dir / "_failures").glob("failures_*.jsonl"):
         for ln in f.read_text().splitlines():
@@ -257,18 +401,31 @@ def failed_keys(out_dir: Path, config: dict | None = None, layout: str = "flat")
                 keys.add(json.loads(ln)["key"])
             except (ValueError, KeyError):
                 continue
-    return sorted(k for k in keys
-                  if tile_state(out_dir, k, config or {}, layout)[0] != "done")
+    return keys
+
+
+def failed_keys(out_dir: Path, config: dict | None = None, layout: str = "flat",
+                listing: DirListing | None = None) -> list[str]:
+    """Keys in any failure log under ``out_dir`` that still lack a terminal
+    record: the input of ``--retry-failed``."""
+    cand = sorted(_failure_candidates(out_dir))
+    states = tile_states(out_dir, cand, config or {}, layout, listing)
+    return [k for k in cand if states[k][0] != "done"]
 
 
 def status_report(out_dir: Path, keys: list[str], config: dict | None = None,
                   layout: str = "flat") -> dict:
     """Counts of tile states over ``keys`` from the records alone."""
     from collections import Counter
-    failed = set(failed_keys(out_dir, config, layout))
+    listing = DirListing()                       # one scan per directory, shared
+    states = tile_states(out_dir, keys, config or {}, layout, listing)
+    cand = _failure_candidates(out_dir)          # read once: a worker may append
+    extra = [k for k in cand if k not in states]
+    states.update(tile_states(out_dir, extra, config or {}, layout, listing))
+    failed = {k for k in cand if states[k][0] != "done"}
     c = Counter()
     for k in keys:
-        state, rec = tile_state(out_dir, k, config or {}, layout)
+        state, rec = states[k]
         if state == "done":
             c[rec["status"]] += 1
         elif state == "mismatch":
@@ -318,6 +475,7 @@ class _Shard:
         self.writer = None
         self.dest, self.stage = dest, stage
         self.sources = {y: [t.path for t in ts] for y, ts in tiles.items()}
+        self.etags = None               # {year: [ETag, ...]}, set at plan time
         self.failed = None
         self.finalised = False
         self.t0 = time.perf_counter()
@@ -330,18 +488,24 @@ class _Shard:
 class _Router:
     """``window -> writer`` for a multi-shard stream."""
 
-    def __init__(self, ens, prob_compress, tags):
-        self.ens, self.prob, self.tags = ens, prob_compress, tags
+    def __init__(self, ens, prob_compress, tags, cog: bool = True):
+        self.ens, self.prob, self.tags, self.cog = ens, prob_compress, tags, cog
         self.shards: dict[int, _Shard] = {}
 
     def __call__(self, w):
         from .writer import ClassMapWriter
         sh = self.shards[w.shard]
+        if sh.writer is None and hasattr(self.ens, "make_writer"):
+            sh.writer = self.ens.make_writer(sh.stage, f"{sh.stem}_{STEM_SUFFIX}", sh.geobox,
+                                             prob_compress=self.prob, tags=self.tags(sh),
+                                             cog=self.cog, skip_empty=True,
+                                             edge_margin=True)   # mosaic.py fixes tile seams
         if sh.writer is None:
             sh.writer = ClassMapWriter(sh.stage, f"{sh.stem}_{STEM_SUFFIX}",
                                        sh.geobox, self.ens.merged_classes,
                                        self.ens.fine_classes, prob_compress=self.prob,
-                                       group=self.ens.group, tags=self.tags(sh))
+                                       group=self.ens.group, tags=self.tags(sh),
+                                       cog=self.cog, skip_empty=True)
         return sh.writer
 
 
@@ -352,7 +516,7 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
                     layout: str = "flat", config: dict | None = None,
                     provenance: dict | None = None, failure_log: FailureLog | None = None,
                     max_consecutive_failures: int = 0, attempt: int = 1,
-                    stall_warn_s: float = 300.0) -> dict:
+                    stall_warn_s: float = 300.0, cog: bool = True) -> dict:
     """Stream every tile in ``keys`` through one pipeline. Returns a summary
     with ``failed`` (keys that failed this pass) -- failures do not raise,
     except ``CircuitOpen`` after ``max_consecutive_failures`` in a row."""
@@ -363,8 +527,10 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
     t0 = time.perf_counter()
 
     todo, skipped, mismatched = [], 0, []
+    states = (tile_states(out_dir, keys, config, layout) if resume
+              else {k: ("todo", None) for k in keys})
     for k in keys:
-        state, rec = (tile_state(out_dir, k, config, layout) if resume else ("todo", None))
+        state, rec = states[k]
         if state == "done":
             skipped += 1
         elif state == "mismatch":
@@ -443,6 +609,10 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
                 cleanup()
         progress()
 
+    def _etags(sources):
+        f = getattr(reader, "source_etags", None)
+        return f(sources) if f is not None else None
+
     def _forget(sh):
         f = getattr(reader, "forget", None)
         if f is not None:
@@ -454,6 +624,15 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
         """Closer thread, after the shard's rasters are closed."""
         counts = sh.writer.summary()
         valid = int(sum(counts["merged2"].values()))
+        with lock:
+            if sh.failed is not None:        # never publish a failed shard
+                return
+        if valid:
+            # publish() skips missing files; an "ok" record must not name a
+            # raster that is not there, so a short set fails the tile instead
+            missing = [p.name for p in sh.writer.files() if not Path(p).exists()]
+            if missing:
+                raise RuntimeError(f"{sh.stem}: writer left no {missing}")
         if sh.stage != sh.dest:
             paths = publish(sh.writer.files(), sh.dest)
             shutil.rmtree(sh.stage, ignore_errors=True)
@@ -462,7 +641,8 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
         ens = held.get("ens")
         rec = base_record(
             sh.key, "ok" if valid else "empty_all_nodata",
-            sources=sh.sources, geobox=[sh.geobox.shape.y, sh.geobox.shape.x],
+            sources=sh.sources, source_etags=sh.etags,
+            geobox=[sh.geobox.shape.y, sh.geobox.shape.x],
             epsg=sh.geobox.crs.epsg, windows=sh.n, blocks=sh.blocks, pixels=sh.npix,
             valid_pixels=valid,
             timing={"t_plan": sh.t_plan, "t_gpu": sh.t_gpu,
@@ -513,14 +693,15 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
                     fail(key, exc, "plan")
                     continue
                 if not windows:
-                    terminal(key, base_record(
-                        key, "empty_no_overlap",
-                        sources={y: [t.path for t in ts] for y, ts in tiles.items()}), True)
+                    srcs = {y: [t.path for t in ts] for y, ts in tiles.items()}
+                    terminal(key, base_record(key, "empty_no_overlap", sources=srcs,
+                                              source_etags=_etags(srcs)), True)
                     continue
                 dest = tile_dir(out_dir, key, layout)
                 stage = (Path(staging_dir) / f"{stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
                          if staging_dir else dest)
                 sh = shards[i] = _Shard(i, key, stem, gb, windows, tiles, dest, stage)
+                sh.etags = _etags(sh.sources)   # pinned at describe, before any read
                 sh.t_plan = time.perf_counter() - t_start
                 shared = SharedBlocks(reader, windows)
                 for w in windows:
@@ -535,14 +716,14 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
 
     def tags_for(sh):
         from .provenance import raster_tags
-        return raster_tags(provenance, sh.sources) if provenance else {}
+        return raster_tags(provenance, sh.sources, sh.etags) if provenance else {}
 
     async def make_sink():
         ens = await ensemble if asyncio.isfuture(ensemble) or asyncio.iscoroutine(ensemble) \
             else ensemble
         import torch
         held["ens"] = ens
-        router = _Router(ens, prob_compress, tags_for)
+        router = _Router(ens, prob_compress, tags_for, cog)
         router.shards = shards        # shared dict, filled by the planner
         base = gpu_sink(ens, router, stats, pin, behind,
                         on_write_error=lambda w, exc: on_window_error(w, exc, "write"))

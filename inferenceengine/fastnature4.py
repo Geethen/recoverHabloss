@@ -1,0 +1,227 @@
+"""The nature4 ensemble as one lean half-precision forward, products on the device.
+
+Same networks as ``nature4.Nature4Ensemble`` (``--fp16``), without what made it
+wait: BatchNorm is folded into the Linear before it and weights are cast to half
+ONCE (autocast re-cast them 32 times a window), the endpoint pair is standardised
+once for all siamese members, finiteness is checked once per call instead of per
+network, and everything a run writes -- class codes, percentages, LAC set masks
+and sizes -- leaves the device as uint8/uint16 instead of 13 float32 bands that
+the CPU then turned into sets.
+
+Built from a loaded ``Nature4Ensemble`` and checked against it on real pixels
+(``check``): a recipe this file does not cover is refused, never approximated.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+PAD = 8          # GEMM widths are padded to a multiple of this (the mixer's is 577)
+
+
+def _fold(lin, bn, dev):
+    """(W, b) half of ``bn(lin(x))`` in eval mode, folded in float64."""
+    W, b = lin.weight.detach().double(), lin.bias.detach().double()
+    if bn is not None:
+        s = bn.weight.detach().double() / (bn.running_var.double() + bn.eps).sqrt()
+        b = (b - bn.running_mean.double()) * s + bn.bias.detach().double()
+        W = W * s[:, None]
+    return W.half().to(dev), b.half().to(dev)
+
+
+def lac_thresholds(entry) -> np.ndarray:
+    """Smallest probability at which class k enters the LAC set, read off the
+    calibrated object by bisection on its own ``fn`` (no private attributes)."""
+    if entry["method"] not in ("lac|marginal", "lac|class", "lac|clustered"):
+        raise SystemExit(f"{entry['tag']}: only LAC sets run on the device")
+    K = len(entry["classes"])
+    lo, hi = np.zeros(K), np.ones(K)
+
+    def included(p):
+        P = np.repeat(((1 - p) / (K - 1))[:, None], K, 1)
+        P[np.arange(K), np.arange(K)] = p
+        return np.asarray(entry["fn"](P), bool)[np.arange(K), np.arange(K)]
+    always, ever = included(lo), included(hi)
+    for _ in range(50):
+        mid = (lo + hi) / 2
+        inc = included(mid)
+        hi, lo = np.where(inc, mid, hi), np.where(inc, lo, mid)
+    return np.where(always, 0.0, np.where(ever, hi, np.inf))
+
+
+class FastNature4:
+    """``run(q18, q24)`` int8 ``(64, n)`` -> dict of device tensors (n,) / (K, n)."""
+
+    def __init__(self, ens, sub_batch: int = 65_536):
+        import torch
+        self.ens, self.dev, self.sub_batch = ens, ens.device, sub_batch
+        dev = self.dev
+        if len(ens.std_keys) != 1:
+            raise SystemExit("fast nature4: members do not share one standardisation")
+        g, mu, sd = ens.std_keys[0]
+        nb = 64
+        canon = torch.cat([ens.idx18, ens.idx24, ens.idxd])       # [x18 | x24 | diff]
+        pos = {int(c): j for j, c in enumerate(canon)}
+        to_canon = torch.tensor([pos[int(c)] for c in g], device=dev)   # z column -> canonical
+        inv = torch.argsort(to_canon)                             # canonical -> z column
+        self.mu, self.sd = mu[inv][:, None], sd[inv][:, None]
+        self.siam, self.flat = [], []
+        for k, mem in enumerate(ens.members):
+            nets = []
+            for m in mem["models"]:
+                if m.head != "flat" or getattr(m, "_block_net", None) is not None:
+                    raise SystemExit(f"fast nature4: {mem['name']} has an unsupported head")
+                t = m.trunk.aef_tower
+                head = _fold(m.fine_head, None, dev)
+                if mem["siam"]:
+                    ok = (t.combine, t.year_adapter, t.crfe, t.pyramid, t.fiim, t.years, t.d_end,
+                          t.d_extra) == ("conc", "none", "none", False, "cross", None, nb, nb)
+                    order = t.reorder if t.reorder is not None else torch.arange(192, device=dev)
+                    if not ok or not torch.equal(to_canon[order.to(dev)], torch.arange(192, device=dev)):
+                        raise SystemExit(f"fast nature4: {mem['name']}: unsupported siamese options")
+                    W, b = _fold(t.mixer[0], t.mixer[1], dev)
+                    pad = -W.shape[1] % PAD
+                    W = torch.cat([W, W.new_zeros(W.shape[0], pad)], 1)
+                    gw, gb = _fold(t.fiim_gate, None, dev)
+                    d = gw.shape[0]
+                    nets.append(dict(e=[_fold(t.enc[0], t.enc[1], dev), _fold(t.enc[4], t.enc[5], dev),
+                                        _fold(t.enc[8], None, dev)],
+                                     # both halves of the gate in one GEMM: own date, other date
+                                     g=(torch.cat([gw[:, :d], gw[:, d:]]), torch.cat([gb, gb * 0])), m1=(W, b),
+                                     pad=pad, m2=_fold(t.mixer[4], None, dev), head=head))
+                else:
+                    W, b = _fold(t[0], t[1], dev)
+                    nets.append(dict(l=[(W[:, inv].contiguous(), b), _fold(t[4], t[5], dev),
+                                        _fold(t[8], None, dev)], head=head))
+            (self.siam if mem["siam"] else self.flat).append((k, nets, mem["G"]))
+        self.cp = []
+        for e in ens.cp or []:
+            t = torch.tensor(lac_thresholds(e), dtype=torch.float32, device=dev)
+            bit = (1 << torch.arange(len(t), device=dev)).to(torch.int32)
+            self.cp.append((e["tag"], e["level"], t, bit))
+        self.fallbacks = 0
+
+    # ------------------------------------------------------------- networks
+    @staticmethod
+    def _siam(net, zz, zx):
+        """Fine posterior of one siamese network; ``zz`` = [z18; z24] stacked."""
+        import torch
+        import torch.nn.functional as F
+        n = zx.shape[0]
+        h = F.gelu(F.linear(zz, *net["e"][0]))
+        h = F.gelu(F.linear(h, *net["e"][1]))
+        h = F.linear(h, *net["e"][2])
+        a, b = h[:n], h[n:]
+        s, o = F.linear(h, *net["g"]).chunk(2, 1)             # gate: own date, other date
+        ea = a * (1 + torch.tanh(s[:n] + o[n:]))
+        eb = b * (1 + torch.tanh(s[n:] + o[:n]))
+        d = eb - ea
+        fa, fb = ea.float(), eb.float()
+        cos = F.cosine_similarity(fa, fb, dim=1, eps=1e-8).unsqueeze(1)
+        parts = [ea, eb, d, d.abs(), cos.half(), zx]
+        if net["pad"]:
+            parts.append(zx.new_zeros(n, net["pad"]))
+        r = F.gelu(F.linear(torch.cat(parts, 1), *net["m1"]))
+        r = F.gelu(F.linear(r, *net["m2"]))
+        return torch.softmax(F.linear(r, *net["head"]).float(), 1)
+
+    @staticmethod
+    def _flat(net, z):
+        import torch
+        import torch.nn.functional as F
+        for W, b in net["l"]:
+            z = F.gelu(F.linear(z, W, b))
+        return torch.softmax(F.linear(z, *net["head"]).float(), 1)
+
+    def posterior(self, q18, q24):
+        """(q (n,4), p9 (n,9)) float32: ``Nature4Ensemble._run``'s composition."""
+        import torch
+        E = self.ens
+        a, b = E.lut[q18.int() + 128], E.lut[q24.int() + 128]
+        z = torch.nan_to_num((torch.cat([a, b, b - a]) - self.mu) / self.sd).half().T.contiguous()
+        zz, zx = torch.cat([z[:, :64], z[:, 64:128]]), z[:, 128:].contiguous()
+        q, within = 0, 0
+        for nets, G, k, f in [(n, G, k, self._siam) for k, n, G in self.siam] + \
+                             [(n, G, k, self._flat) for k, n, G in self.flat]:
+            p4 = 0
+            for net in nets:
+                pf = f(net, zz, zx) if f is self._siam else f(net, z)
+                x = pf @ G
+                p4 = p4 + x / x.sum(1, keepdim=True).clamp_min(1e-12)
+                if f is self._siam:
+                    within = within + pf / len(nets)
+            q = q + p4 / len(nets) * E.W[k]
+        q = q / q.sum(1, keepdim=True).clamp_min(1e-12)
+        within = within / len(self.siam)
+        tot = (within @ E.grp_onehot).clamp_min(1e-12)
+        return q, (within / (tot @ E.grp_onehot.T) * (q @ E.grp_onehot.T)) @ E.fold9
+
+    # ------------------------------------------------------------- products
+    def _products(self, q, p9, probs, margin):
+        import torch
+        out = {"merged2": q.argmax(1).to(torch.uint8), "coarse3": p9.argmax(1).to(torch.uint8)}
+        out["change"] = self.ens._is_change_t[out["merged2"].long()].to(torch.uint8)
+        if probs:
+            out["coarse3_prob"] = (p9.clamp(0, 1) * 100).round().to(torch.uint8).T
+            out["merged2_prob"] = (q.clamp(0, 1) * 100).round().to(torch.uint8).T
+        if margin:
+            out["margin"] = p9[:, self.ens.ia] - p9[:, self.ens.inn]
+        for tag, level, t, bit in self.cp:
+            if level == "bin":
+                pc = q[:, 0] + q[:, 1]
+                P = torch.stack([1 - pc, pc], 1)
+            else:
+                P = q if level == "four" else p9
+            P = P.clamp(0, 1)
+            S = P / P.sum(1, keepdim=True).clamp_min(1e-12) >= t
+            out[f"{tag}_size"] = S.sum(1, dtype=torch.uint8)
+            out[f"{tag}_mask"] = (S * bit).sum(1, dtype=torch.int32).to(torch.uint16)
+        return out
+
+    def dispatch(self, q18, q24, probs=False, margin=False):
+        """(products, all-finite flag as a device bool) without waiting for the GPU."""
+        import torch
+        with torch.inference_mode():
+            outs, fin = [], []
+            for lo in range(0, q18.shape[1], self.sub_batch):
+                q, p9 = self.posterior(q18[:, lo:lo + self.sub_batch], q24[:, lo:lo + self.sub_batch])
+                fin.append(torch.isfinite(q).all() & torch.isfinite(p9).all())
+                outs.append(self._products(q, p9, probs, margin))
+            return {k: torch.cat([o[k] for o in outs], -1) for k in outs[0]}, torch.stack(fin).all()
+
+    def slow(self, q18, q24, probs=False, margin=False):
+        """The same products from the fp32 ensemble (a half-precision overflow)."""
+        import torch
+        self.fallbacks += 1
+        E, sb, outs = self.ens, 16_384, []
+        torch.cuda.empty_cache()
+        ac, pr = E.autocast, E.probs
+        E.autocast, E.probs = None, True
+        try:
+            with torch.inference_mode():
+                for lo in range(0, q18.shape[1], sb):
+                    r = E._run(q18[:, lo:lo + sb], q24[:, lo:lo + sb])
+                    outs.append(self._products(r[3], r[4], probs, margin))
+        finally:
+            E.autocast, E.probs = ac, pr
+        return {k: torch.cat([o[k] for o in outs], -1) for k in outs[0]}
+
+    def run(self, q18, q24, probs=False, margin=False):
+        out, ok = self.dispatch(q18, q24, probs, margin)
+        return out if bool(ok) else self.slow(q18, q24, probs, margin)
+
+    def check(self, q18, q24, tol=0.02):
+        """Max posterior difference from the fp32 ensemble on real pixels."""
+        import torch
+        q18, q24 = q18[:, :16384], q24[:, :16384]
+        ac, self.ens.autocast = self.ens.autocast, None
+        pr, self.ens.probs = self.ens.probs, True
+        try:
+            r = self.ens._run(q18, q24)
+        finally:
+            self.ens.autocast, self.ens.probs = ac, pr
+        with torch.inference_mode():
+            q, p9 = self.posterior(q18, q24)
+        d = max(float((q - r[3]).abs().max()), float((p9 - r[4]).abs().max()))
+        if not d < tol:
+            raise SystemExit(f"fast nature4 differs from the ensemble by {d:.4f} on real pixels")
+        return d

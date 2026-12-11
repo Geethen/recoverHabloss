@@ -1,7 +1,6 @@
 """Offline tests for the TileLookup answer cache and the RangeReader block cache."""
 import asyncio
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,8 +8,12 @@ import pytest
 
 from inferenceengine.grid import SourceTile
 from inferenceengine.lookup import TileLookup
-from inferenceengine.readers import (RangeReader, _read_if_size, _write_atomic,
-                                     prune_block_cache)
+from inferenceengine.readers import (
+    RangeReader,
+    _read_if_size,
+    _write_atomic,
+    prune_block_cache,
+)
 
 
 # ---- 1. TileLookup ---------------------------------------------------------
@@ -131,11 +134,12 @@ def test_rangereader_block_cache(tmp_path, monkeypatch):
         calls.append((path, start, length))
         return blob[start:start + length]
 
-    monkeypatch.setattr(obstore, "get_range_async", fake_get_range)
+    monkeypatch.setattr(obstore, "get_async", _as_get_async(fake_get_range))
 
     rd = RangeReader(block_cache=tmp_path / "bc")
     key = "tiles/fake.tiff"
     rd._layout[key] = (offs, lens, 1, 1, nb, True)
+    rd._etag[key] = '"v1"'
     tile = SourceTile(key, 2024, 32632, blk, blk, blk, 10.0, 0.0, -10.0, 0.0)
 
     a = asyncio.run(rd.read_block(tile, 0, 0))
@@ -155,3 +159,19 @@ def test_rangereader_block_cache(tmp_path, monkeypatch):
     assert np.array_equal(c, planes)
     assert (rd.cache_misses, len(calls)) == (2, 2 * nb)
     assert files[0].stat().st_size == int(lens.sum())
+
+
+def _as_get_async(fake_get_range):
+    """Adapt a ``(store, path, start, length) -> bytes`` stub to the reader's
+    conditional ``obstore.get_async(store, path, options={"range": (a, b), ...})``."""
+    class _R:
+        def __init__(self, b):
+            self._b = b
+
+        async def bytes_async(self):
+            return self._b
+
+    async def get_async(store, path, options=None):
+        a, b = options["range"]
+        return _R(await fake_get_range(store, path, a, b - a))
+    return get_async
