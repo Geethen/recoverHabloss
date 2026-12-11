@@ -77,7 +77,7 @@ def plan_windows(geobox, tiles_by_year: dict[int, list[SourceTile]],
     x0, y0 = aff.c, aff.f
     epsg = geobox.crs.epsg
 
-    for year, tiles in tiles_by_year.items():
+    for tiles in tiles_by_year.values():
         for t in tiles:
             if t.epsg != epsg:
                 raise NotAligned(f"{t.path}: EPSG:{t.epsg} != AOI EPSG:{epsg}")

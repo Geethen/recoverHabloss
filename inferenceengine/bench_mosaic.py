@@ -269,9 +269,9 @@ async def run(args):
         stem = aoi if "," not in aoi else "bbox"
         geobox, _, windows = await resolve(
             bbox, RangeReader(128, layout_cache=LOCAL / "cog_layout"), lookup)
-        arms = {"cog": lambda: fetch_cog((bbox, lookup), windows),
-                "mosaic": lambda: fetch_mosaic(geobox, windows, False),
-                "mosaic_merged": lambda: fetch_mosaic(geobox, windows, True)}
+        arms = {"cog": lambda bbox=bbox, windows=windows: fetch_cog((bbox, lookup), windows),
+                "mosaic": lambda geobox=geobox, windows=windows: fetch_mosaic(geobox, windows, False),
+                "mosaic_merged": lambda geobox=geobox, windows=windows: fetch_mosaic(geobox, windows, True)}
         names = list(arms)
         runs = {a: [] for a in names}
         keep: dict = {}

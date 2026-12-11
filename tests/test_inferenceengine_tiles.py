@@ -15,8 +15,13 @@ import rasterio
 import torch
 
 from inferenceengine import tiles as T
-from inferenceengine.engine import (SharedBlocks, Stats, WriteBehind, gpu_sink,
-                                    stream_items)
+from inferenceengine.engine import (
+    SharedBlocks,
+    Stats,
+    WriteBehind,
+    gpu_sink,
+    stream_items,
+)
 from inferenceengine.grid import SourceTile, plan_windows
 from inferenceengine.model import DeployedEnsemble
 

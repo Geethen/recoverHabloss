@@ -31,7 +31,7 @@ KEY = "tge-labs/aef/v1/annual/2018/32N/xpa7jldu105rhe9q6-0000008192-0000008192.t
 
 
 async def oslo_blocks():
-    from .__main__ import make_reader
+    from .__main__ import make_reader  # noqa: I001  (puts src/ on sys.path, so first)
     from .engine import resolve
     from infer_cities import CITY_AOIS
 
@@ -63,9 +63,10 @@ async def run(strategy, blocks, conc, ifd_off, ifd_len, tif, store, nbx=8, nb=64
             out[(by, bx)] = np.asarray(await t.decode())
         await asyncio.gather(*(one(*b) for b in blocks))
     elif strategy == "gdal":
+        import os
+
         import rasterio
         from rasterio.windows import Window
-        import os
         os.environ.update(AWS_NO_SIGN_REQUEST="YES", AWS_REGION=REGION,
                           GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR")
         import threading
@@ -131,8 +132,8 @@ async def run(strategy, blocks, conc, ifd_off, ifd_len, tif, store, nbx=8, nb=64
 
 
 async def main_async(args):
-    from obstore.store import S3Store
     from async_tiff import TIFF
+    from obstore.store import S3Store
     blocks = await oslo_blocks()
     print('blocks', blocks)
     store = S3Store(BUCKET, region=REGION, skip_signature=True)

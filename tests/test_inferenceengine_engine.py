@@ -16,8 +16,19 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from test_inferenceengine_grid import (B, C0, F0, N, RES, SENT, aoi, make_tile,  # noqa: E402
-                                       oracle, raster)
+from test_inferenceengine_grid import (  # noqa: E402
+    C0,
+    F0,
+    RES,
+    SENT,
+    B,
+    N,
+    aoi,
+    make_tile,
+    oracle,
+    raster,
+)
+
 from inferenceengine.engine import Stats, stream  # noqa: E402
 from inferenceengine.grid import plan_windows  # noqa: E402
 

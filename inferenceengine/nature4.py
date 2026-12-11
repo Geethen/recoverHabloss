@@ -77,7 +77,7 @@ class Nature4Ensemble:
 
     def __init__(self, ens_dir: Path, sub_batch: int = 32_768, device=None,
                  sharpen: float | None = 1.0):
-        import torch
+        import torch  # noqa: I001  (infer_nature4 is first- or third-party by checkout)
         from aef_loader.utils import _build_dequant_lut
 
         import infer_nature4 as I
@@ -357,7 +357,7 @@ class Nature4Ensemble:
 
 
 def _make_writer_cls():
-    import rasterio
+    import rasterio  # noqa: I001  (as above)
     from rasterio.enums import Resampling
     from rasterio.windows import Window
 

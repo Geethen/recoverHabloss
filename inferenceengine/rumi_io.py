@@ -224,7 +224,6 @@ def gpu_windows(windows, paths: dict[int, Path], reader: RumiPatchReader,
 async def run_gpu_patch(bbox, paths: dict[int, Path], ensemble, out_dir: Path,
                         stem: str, ahead: int = 2, overviews: bool = True) -> dict:
     """``engine.run_stream`` for a rumi patch decoded on the GPU."""
-    import torch
     from .writer import ClassMapWriter
     stats = Stats()
     t0 = time.perf_counter()

@@ -14,7 +14,7 @@ EXTRA_AOIS = {
 
 
 def register():
-    from .model import REPO  # noqa: F401  (src/ on sys.path)
+    from .model import REPO  # noqa: F401, I001  (src/ on sys.path, so first)
     from infer_cities import CITY_AOIS
     CITY_AOIS.update(EXTRA_AOIS)
 

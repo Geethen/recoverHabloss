@@ -74,8 +74,10 @@ def test_sub_aoi_offsets_come_from_the_plan(patch):
 
 def _plan(paths, windows_rc):
     """Real plan reads for windows given in file coordinates (patch == AOI)."""
-    from affine import Affine
     from types import SimpleNamespace
+
+    from affine import Affine
+
     from inferenceengine.grid import plan_windows
     r = rumi_io.RumiPatchReader()
     tiles = {y: [asyncio.run(r.describe(str(paths[y]), y))] for y in YEARS}

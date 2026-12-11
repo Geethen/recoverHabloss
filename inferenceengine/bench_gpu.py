@@ -35,7 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .model import load_deployed, DeployedEnsemble
+from .model import DeployedEnsemble, load_deployed
 
 LOCAL = Path.home() / ".cache" / "inferenceengine"
 
@@ -43,7 +43,7 @@ LOCAL = Path.home() / ".cache" / "inferenceengine"
 # ---------------------------------------------------------------- data
 async def _fetch_all(aoi, block_cache, layout_cache, lookup_cache):
     from .__main__ import aoi_bbox
-    from .engine import resolve, fetch_window, SharedBlocks
+    from .engine import SharedBlocks, fetch_window, resolve
     from .lookup import TileLookup
     from .readers import RangeReader
     reader = RangeReader(128, layout_cache=layout_cache, block_cache=block_cache)

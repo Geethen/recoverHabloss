@@ -329,7 +329,7 @@ class DeployedEnsemble:
                 torch.cuda.empty_cache()
                 self.sub_batch = max(self.sub_batch // 2, self.min_sub_batch)
                 self.oom_backoffs += 1
-                warnings.warn(f"CUDA OOM: sub_batch -> {self.sub_batch}")
+                warnings.warn(f"CUDA OOM: sub_batch -> {self.sub_batch}", stacklevel=2)
 
     def _run(self, q18, q24, valid):
         """The model over every column of ``q18``/``q24``."""

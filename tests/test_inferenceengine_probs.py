@@ -48,7 +48,7 @@ def run(out_dir, d, prob_compress="zstd", overviews=True):
                        group=GROUP if prob_compress else None)
     for r0, c0, h, wd in WINDOWS:
         sl = (slice(r0, r0 + h), slice(c0, c0 + wd))
-        flat = lambda a: a[sl].reshape(-1)
+        flat = lambda a, sl=sl: a[sl].reshape(-1)
         probs = d["q"][(slice(None),) + sl].reshape(9, -1) if prob_compress else None
         w.write(Window(r0, c0, h, wd), flat(d["merged"]), flat(d["fine"]),
                 flat(d["change"]), flat(d["valid"]), probs=probs)
