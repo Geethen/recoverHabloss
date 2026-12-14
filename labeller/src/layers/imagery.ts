@@ -15,6 +15,7 @@
 //     inspector (it needs `s2Chip`), the 5 km footprint and 100 m scale-box overlays.
 import * as maplibregl from "maplibre-gl";
 import { CARD_HTML } from "./card.js";
+import { mosaicProtocol, valueAt as localMosaicValue } from "./local-mosaic.js";
 
 //: What the host (App.tsx) gives this module, and what it gets back.
 export type ImageryHost = {
@@ -2962,7 +2963,9 @@ function norSetLayer(id) {
   NOR.id = id;
   if (map.getLayer(NOR_SRC)) map.removeLayer(NOR_SRC);
   if (map.getSource(NOR_SRC)) map.removeSource(NOR_SRC);
-  map.addSource(NOR_SRC, { type: 'raster', tiles: [`${location.origin}/norway/${id}/{z}/{x}/{y}.png`], tileSize: 256,
+  // a mosaic from a picked folder (local-mosaic.ts) is drawn in the browser through the lmosaic:// protocol
+  const tiles = L.local ? `lmosaic://${id}/{z}/{x}/{y}` : `${location.origin}/norway/${id}/{z}/{x}/{y}.png`;
+  map.addSource(NOR_SRC, { type: 'raster', tiles: [tiles], tileSize: 256,
                            bounds: L.bounds, minzoom: 0, maxzoom: 22, attribution: `${L.name} (${L.file})` });
   map.addLayer({ id: NOR_SRC, type: 'raster', source: NOR_SRC, layout: { visibility: 'none' },
                  paint: { 'raster-fade-duration': 0, 'raster-resampling': 'nearest' } }, DECK_FLOOR);
@@ -2978,23 +2981,32 @@ async function norReadout() {
   if (!NOR.id || !NOR.pt || !$('nor-on').checked) { el.textContent = ''; return; }
   const seq = ++NOR.seq;
   try {
-    const r = await fetch(`/norway/${NOR.id}/value?lon=${NOR.pt.lon}&lat=${NOR.pt.lat}`);
-    const j = await r.json();
+    const L = NOR.layers.find(l => l.id === NOR.id);
+    const j = L && L.local ? await localMosaicValue(NOR.id, NOR.pt.lon, NOR.pt.lat)
+      : await (await fetch(`/norway/${NOR.id}/value?lon=${NOR.pt.lon}&lat=${NOR.pt.lat}`)).json();
     if (seq !== NOR.seq) return;
     el.textContent = j.label ? `at the cell: ${j.label} [code ${j.code}]` : 'at the cell: outside the map';
   } catch { if (seq === NOR.seq) el.textContent = ''; }
 }
-async function initNorway() {
-  let layers;
-  try {
-    const r = await fetch('/norway/layers.json');
-    if (!r.ok) return;
-    layers = await r.json();
-  } catch { return; }
-  if (!Array.isArray(layers) || !layers.length) return;
+/** Fill the country-map box with a layer list (the tile server's, or a picked folder's) and show it. */
+function norUseLayers(layers) {
   NOR.layers = layers;
+  $('nor-layer').innerHTML = layers.map(l => `<option value="${esc(l.id)}">${esc(l.id.replace(/_/g, ' '))}</option>`).join('');
+  $('nor-box').style.display = '';
+  norSetLayer(layers[0].id);
+}
+let lmosaicProtocol = false;
+/** A mosaic opened from a picked folder (local-mosaic.ts): replaces whatever the box showed, and turns it on. */
+function setLocalMosaic(layers) {
+  if (!layers || !layers.length) return;
+  if (!lmosaicProtocol) { maplibregl.addProtocol('lmosaic', mosaicProtocol); lmosaicProtocol = true; }
+  norUseLayers(layers);
+  $('nor-on').checked = true;
+  $('nor-legend').style.display = '';
+  norSync(); norReadout();
+}
+async function initNorway() {
   const sel = $('nor-layer');
-  sel.innerHTML = layers.map(l => `<option value="${esc(l.id)}">${esc(l.id.replace(/_/g, ' '))}</option>`).join('');
   sel.addEventListener('change', e => { norSetLayer(e.target.value); e.target.blur(); });
   $('nor-on').addEventListener('change', e => {
     $('nor-legend').style.display = e.target.checked ? '' : 'none';
@@ -3002,8 +3014,14 @@ async function initNorway() {
   });
   $('nor-op').addEventListener('input', () => norSync());
   $('nor-op').addEventListener('change', e => e.target.blur());
-  $('nor-box').style.display = '';
-  norSetLayer(layers[0].id);
+  let layers;
+  try {
+    const r = await fetch('/norway/layers.json');
+    if (!r.ok) return;
+    layers = await r.json();
+  } catch { return; }
+  if (!Array.isArray(layers) || !layers.length || NOR.layers.length) return;   // a picked mosaic got there first
+  norUseLayers(layers);
 }
 
 function setPoint(p) {
@@ -3069,6 +3087,8 @@ export type ImageryApi = {
   showYear: (year: 2018 | 2024) => Promise<string>;
   /** imagery_a / imagery_b for a saved label: the capture notes of the imagery on screen (app.js 1483). */
   captureNotes: () => { a: string; b: string };
+  /** A country mosaic opened from a picked folder (local-mosaic.ts `openLocalMosaic`): shown in the country-map box. */
+  setLocalMosaic: (layers: import("./local-mosaic.js").LocalMosaicLayer[]) => void;
   /** Space: hide (true) or restore (false) everything in the map style / DOM except the basemap imagery. */
   setHidden: (on: boolean) => void;
   /** For the Playwright test: the module's own state, read-only by convention. */
@@ -3110,7 +3130,7 @@ export async function mountImagery(m, h): Promise<ImageryApi> {
   updateYearNote();
   idle(() => { if (wb.warm) wb.warm(); });
   return {
-    setPoint, showYear, setHidden: setLayersHidden,
+    setPoint, showYear, setHidden: setLayersHidden, setLocalMosaic,
     // b only while the swipe is on: with one picture on screen there is no second imagery to record
     captureNotes: () => ({ a: wbCaptureNote('a'), b: wbCmp.on ? wbCaptureNote('b') : '' }),
     debug: () => ({ mapSource, wbYear: wb.year, wbOn: wb.on, wbCmpOn: wbCmp.on, wbIdx: wb.idx, wbIdxB: wbCmp.idxB,
