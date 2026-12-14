@@ -54,8 +54,11 @@ export type PatchPickerProps = {
   /** step 3: only the classes whose two ends are equal. Mutually exclusive with `changeOnly`. */
   stableOnly: boolean;
   visible: boolean;
-  /** step 3: this patch has no probability map beside it: the probability layer and the low-confidence filter are off */
+  /** no loaded map (the patch, or a shown country map) has probabilities: the probability layers and the
+   *  low-confidence filter are off */
   noProbs: boolean;
+  /** how many country maps are drawn: the Display options apply to them as well */
+  mosaicCount: number;
   /** step 3: which layer of the patch is drawn */
   layer: PatchLayerKind;
   onLayer: (l: PatchLayerKind) => void;
@@ -111,62 +114,19 @@ export function PatchPicker(p: PatchPickerProps) {
           </NativeSelect.Root>
         </Field>
       </HStack>
-      {p.classOptions.length > 0 && <ClassMask {...p} />}
-      {p.noServer && <FolderChooser onPickFolder={p.onPickFolder} any={!!p.index?.length} />}
-      {p.indexError && <Text fontSize="xs" color="var(--err)">Could not list the maps: {p.indexError}</Text>}
-      {p.index && p.index.length === 0 && <Text fontSize="xs" color="var(--muted)">No nine-class maps found in data/inference.</Text>}
+      {p.index && p.index.length > 0 && !p.entry && (
+        <Text fontSize="xs" color="var(--muted)" data-testid="patch-hint">
+          {p.index.length > 0 ? `${new Set(p.index.map((m) => m.patch)).size} patch maps are open: choose one in the Patch list above to draw it.` : ""}
+        </Text>
+      )}
       <Text fontSize="xs" color="var(--muted)" data-testid="patch-status">{p.status}</Text>
+      {(p.patch || p.mosaicCount > 0) && <DisplayOptions {...p} />}
       {p.patch && (
         <>
           <Checkbox.Root size="sm" checked={p.visible} onCheckedChange={(d) => p.onVisible(!!d.checked)}>
             <Checkbox.HiddenInput data-testid="patch-visible" />
             <Checkbox.Control />
-            <Checkbox.Label>Show the model map</Checkbox.Label>
-          </Checkbox.Root>
-          <Field label="Layer">
-            <SegmentGroup.Root size="xs" value={p.layer} data-testid="patch-layer"
-              onValueChange={(d) => { if (d.value) p.onLayer(d.value as PatchLayerKind); }}>
-              <SegmentGroup.Indicator />
-              <SegmentGroup.Items items={[{ value: "class", label: "Class map" }, { value: "prob", label: "Max-class probability", disabled: p.noProbs },
-                { value: "blend", label: "Class × confidence", disabled: p.noProbs }]} />
-            </SegmentGroup.Root>
-          </Field>
-          {p.layer === "blend" && (
-            <>
-              <Field label="Confidence as">
-                <SegmentGroup.Root size="xs" value={p.blend} data-testid="patch-blend"
-                  onValueChange={(d) => { if (d.value) p.onBlend(d.value as BlendStyle); }}>
-                  <SegmentGroup.Indicator />
-                  <SegmentGroup.Items items={[{ value: "suppress", label: "Suppress (fade to grey)" }, { value: "shade", label: "Shade (darken)" }]} />
-                </SegmentGroup.Root>
-              </Field>
-              <chakra.div data-testid="patch-blend-legend" fontSize="2xs">
-                {/* one bar per class present in the legend, low confidence on the left */}
-                {p.patch.legend.names.map((name, k) => (p.patch!.legend.has[k] && p.patch!.legend.alpha[k] ? (
-                  <chakra.div key={k} display="flex" alignItems="center" gap="1" mb="1px">
-                    <chakra.div flex="1" h="8px" borderRadius="2px" style={{ background: blendGradient(p.patch!.legend.colors[k]!, p.blend) }} />
-                    <chakra.span width="56%" whiteSpace="nowrap" overflow="hidden" textOverflow="ellipsis">{name}</chakra.span>
-                  </chakra.div>
-                ) : null))}
-                <chakra.div display="flex" justifyContent="space-between" width="44%"><span>max p {PROB_MIN.toFixed(2)}</span><span>1.00</span></chakra.div>
-              </chakra.div>
-            </>
-          )}
-          {p.layer === "prob" && (
-            <chakra.div data-testid="patch-prob-legend" fontSize="2xs">
-              <chakra.div h="10px" borderRadius="2px" borderWidth="1px" borderColor="var(--line-strong)" style={{ background: probGradient() }} />
-              <chakra.div display="flex" justifyContent="space-between"><span data-testid="prob-legend-min">{PROB_MIN.toFixed(2)}</span><span>max<sub>k</sub> p<sub>k</sub> (1/9 is the floor)</span><span data-testid="prob-legend-max">1.00</span></chakra.div>
-            </chakra.div>
-          )}
-          <Checkbox.Root size="sm" checked={p.changeOnly} onCheckedChange={(d) => p.onChangeOnly(!!d.checked)}>
-            <Checkbox.HiddenInput data-testid="patch-changeonly" />
-            <Checkbox.Control />
-            <Checkbox.Label>Change only (from ≠ to)</Checkbox.Label>
-          </Checkbox.Root>
-          <Checkbox.Root size="sm" checked={p.stableOnly} onCheckedChange={(d) => p.onStableOnly(!!d.checked)}>
-            <Checkbox.HiddenInput data-testid="patch-stableonly" />
-            <Checkbox.Control />
-            <Checkbox.Label>Stable only (from = to)</Checkbox.Label>
+            <Checkbox.Label>Show the patch map</Checkbox.Label>
           </Checkbox.Root>
           {p.diffAvailable && (
             <Checkbox.Root size="sm" checked={p.diffOn} onCheckedChange={(d) => p.onDiff(!!d.checked)}>
@@ -175,18 +135,7 @@ export function PatchPicker(p: PatchPickerProps) {
               <Checkbox.Label>Only where it differs from {p.servedBlock}{p.diffOn && p.diffNote ? <chakra.span data-testid="patch-diff-note" color="fg.muted"> — {p.diffNote}</chakra.span> : null}</Checkbox.Label>
             </Checkbox.Root>
           )}
-          <Checkbox.Root size="sm" disabled={p.noProbs} checked={p.lowConf !== null} onCheckedChange={(d) => p.onLowConf(d.checked ? 0.5 : null)}>
-            <Checkbox.HiddenInput data-testid="patch-lowconf" />
-            <Checkbox.Control />
-            <Checkbox.Label>Low confidence only (max p &lt; t){p.noProbs ? " — no probability map for this patch" : ""}</Checkbox.Label>
-          </Checkbox.Root>
-          {p.lowConf !== null && (
-            <Field label={<span className="cp-lab" style={{ width: "100%" }}><span className="name">Show only where max p &lt; t</span><output className="val">{p.lowConf.toFixed(2)}</output></span>}>
-              <input type="range" min={12} max={100} value={Math.round(p.lowConf * 100)} data-testid="patch-lowconf-t"
-                onChange={(e) => p.onLowConf(Number(e.target.value) / 100)} style={{ width: "100%" }} />
-            </Field>
-          )}
-          <Field label={<span className="cp-lab" style={{ width: "100%" }}><span className="name">Model map opacity</span><output className="val">{Math.round(p.opacity * 100)}%</output></span>}>
+          <Field label={<span className="cp-lab" style={{ width: "100%" }}><span className="name">Patch map opacity</span><output className="val">{Math.round(p.opacity * 100)}%</output></span>}>
             <input type="range" min={0} max={100} value={Math.round(p.opacity * 100)} data-testid="patch-opacity"
               onChange={(e) => p.onOpacity(Number(e.target.value) / 100)} style={{ width: "100%" }} />
           </Field>
@@ -200,6 +149,78 @@ export function PatchPicker(p: PatchPickerProps) {
           </chakra.div>
         </>
       )}
+      {p.classOptions.length > 0 && <ClassMask {...p} />}
+      {p.noServer && <FolderChooser onPickFolder={p.onPickFolder} any={!!p.index?.length} />}
+      {p.indexError && <Text fontSize="xs" color="var(--err)">Could not list the maps: {p.indexError}</Text>}
+      {p.index && p.index.length === 0 && <Text fontSize="xs" color="var(--muted)">No nine-class maps found in data/inference.</Text>}
+    </Stack>
+  );
+}
+
+/** How the loaded maps are drawn: one set of options for the patch map AND the country maps (the country maps take
+ *  them through imagery.ts `setMosaicDisplay`). The layers and filters of the step-3 patch viewer. */
+function DisplayOptions(p: PatchPickerProps) {
+  const what = p.patch && p.mosaicCount ? "patch and country maps" : p.patch ? "patch map" : `country map${p.mosaicCount > 1 ? "s" : ""}`;
+  return (
+    <Stack gap="1.5" data-testid="map-display" borderWidth="1px" borderColor="var(--line-strong)" borderRadius="6px" p="2">
+      <Text fontSize="xs" fontWeight="600">Display <chakra.span fontWeight="400" color="var(--muted)">(the {what})</chakra.span></Text>
+      <Field label="Layer">
+        <SegmentGroup.Root size="xs" value={p.layer} data-testid="patch-layer"
+          onValueChange={(d) => { if (d.value) p.onLayer(d.value as PatchLayerKind); }}>
+          <SegmentGroup.Indicator />
+          <SegmentGroup.Items items={[{ value: "class", label: "Class map" }, { value: "prob", label: "Max-class probability", disabled: p.noProbs },
+            { value: "blend", label: "Class × confidence", disabled: p.noProbs }]} />
+        </SegmentGroup.Root>
+      </Field>
+      {p.layer === "blend" && (
+        <>
+          <Field label="Confidence as">
+            <SegmentGroup.Root size="xs" value={p.blend} data-testid="patch-blend"
+              onValueChange={(d) => { if (d.value) p.onBlend(d.value as BlendStyle); }}>
+              <SegmentGroup.Indicator />
+              <SegmentGroup.Items items={[{ value: "suppress", label: "Suppress (fade to grey)" }, { value: "shade", label: "Shade (darken, hillshade-like)" }]} />
+            </SegmentGroup.Root>
+          </Field>
+          <chakra.div data-testid="patch-blend-legend" fontSize="2xs">
+            {/* one bar per class, low confidence on the left */}
+            {p.classOptions.map((o) => (
+              <chakra.div key={o.label} display="flex" alignItems="center" gap="1" mb="1px">
+                <chakra.div flex="1" h="8px" borderRadius="2px" style={{ background: blendGradient(o.rgb, p.blend) }} />
+                <chakra.span width="56%" whiteSpace="nowrap" overflow="hidden" textOverflow="ellipsis">{o.label}</chakra.span>
+              </chakra.div>
+            ))}
+            <chakra.div display="flex" justifyContent="space-between" width="44%"><span>max p {PROB_MIN.toFixed(2)}</span><span>1.00</span></chakra.div>
+          </chakra.div>
+        </>
+      )}
+      {p.layer === "prob" && (
+        <chakra.div data-testid="patch-prob-legend" fontSize="2xs">
+          <chakra.div h="10px" borderRadius="2px" borderWidth="1px" borderColor="var(--line-strong)" style={{ background: probGradient() }} />
+          <chakra.div display="flex" justifyContent="space-between"><span data-testid="prob-legend-min">{PROB_MIN.toFixed(2)}</span><span>max<sub>k</sub> p<sub>k</sub> (1/9 is the floor)</span><span data-testid="prob-legend-max">1.00</span></chakra.div>
+        </chakra.div>
+      )}
+      <Checkbox.Root size="sm" checked={p.changeOnly} onCheckedChange={(d) => p.onChangeOnly(!!d.checked)}>
+        <Checkbox.HiddenInput data-testid="patch-changeonly" />
+        <Checkbox.Control />
+        <Checkbox.Label>Change only (from ≠ to)</Checkbox.Label>
+      </Checkbox.Root>
+      <Checkbox.Root size="sm" checked={p.stableOnly} onCheckedChange={(d) => p.onStableOnly(!!d.checked)}>
+        <Checkbox.HiddenInput data-testid="patch-stableonly" />
+        <Checkbox.Control />
+        <Checkbox.Label>Stable only (from = to)</Checkbox.Label>
+      </Checkbox.Root>
+      <Checkbox.Root size="sm" disabled={p.noProbs} checked={p.lowConf !== null} onCheckedChange={(d) => p.onLowConf(d.checked ? 0.5 : null)}>
+        <Checkbox.HiddenInput data-testid="patch-lowconf" />
+        <Checkbox.Control />
+        <Checkbox.Label>Low confidence only (max p &lt; t){p.noProbs ? " — no probability files beside these maps" : ""}</Checkbox.Label>
+      </Checkbox.Root>
+      {p.lowConf !== null && (
+        <Field label={<span className="cp-lab" style={{ width: "100%" }}><span className="name">Show only where max p &lt; t</span><output className="val">{p.lowConf.toFixed(2)}</output></span>}>
+          <input type="range" min={12} max={100} value={Math.round(p.lowConf * 100)} data-testid="patch-lowconf-t"
+            onChange={(e) => p.onLowConf(Number(e.target.value) / 100)} style={{ width: "100%" }} />
+        </Field>
+      )}
+      {p.mosaicCount > 0 && <Text fontSize="2xs" color="var(--muted)">Country map product, opacity and on/off: Map controls ▸ Basemap &amp; overlays.</Text>}
     </Stack>
   );
 }
@@ -298,7 +319,7 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
       {note && <Text fontSize="xs" color={note.err ? "var(--err)" : "var(--muted)"} data-testid="folder-note" wordBreak="break-all">{note.text}</Text>}
       <Text fontSize="xs" color="var(--muted)">
         {viewApi
-          ? <>Connect once: in the dialog choose the P drive (on Linux, wherever it is mounted) or any folder down to {INFERENCE_PATH}; the app finds data\inference from there and remembers it. After that every map folder opens in one click.</>
+          ? <>Connect once: in the dialog choose the data\inference folder ({INFERENCE_PATH}; on Linux the same folders under the P drive mount). The browser remembers it, and after that every map folder opens in one click. A folder higher up (even the whole P drive) also works, but the site is then allowed to read everything under it, so choose inference.</>
           : <>Maps live in {INFERENCE_PATH} (on Linux, the same folders under the P drive mount). This browser cannot remember a folder, so each quick select copies its path for the dialog; Chrome or Edge open them in one click.</>}
         {" "}Each folder opened adds to what is shown; folders can also be dropped here from the file manager. The maps are
         read from the drive by your browser and stay there: nothing is sent to the website.

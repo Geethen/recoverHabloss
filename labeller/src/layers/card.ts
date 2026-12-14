@@ -116,6 +116,7 @@ export const CARD_HTML = `
                 <output id="nor-t-val" class="note">0.50</output></div>
               <div class="note" id="nor-noprobs" style="display:none">No probability files beside this map: the probability layers and the confidence filter are off.</div>
             </div>
+            <div class="note" id="nor-vis-note" style="display:none" data-testid="nor-vis-note">Layer (class, probability, class × confidence), change/stable and confidence filters: Model maps ▸ Display.</div>
             <div class="note" id="nor-val" aria-live="polite"
               title="The Norway map's class at the selected cell (the full-resolution 10 m pixel)."></div>
             <div id="nor-legend" style="display:none;font-size:11.5px;line-height:1.35;margin-top:4px"></div>
