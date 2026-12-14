@@ -39,22 +39,38 @@ import type { BlendStyle, PatchFilter, PatchLayerKind } from "../patchmap/render
 import { blendColor, PROB_STOPS } from "../patchmap/render.js";
 
 // geotiff.js 2.1 has no ZSTD (compression 50000), which is how the engine writes its COGs. Its decoder
-// contract is one method, `decode(fileDirectory, buffer)`; these files carry no predictor, and one that does
-// is refused rather than drawn wrong.
+// contract is one method, `decode(fileDirectory, buffer)`. The class maps carry no predictor; the probability
+// files carry horizontal differencing (PREDICTOR=2), undone here after zstd. Floating-point prediction (3) is
+// refused rather than drawn wrong.
 const zstd = new ZSTDDecoder();
-interface TiffDir { Predictor?: number; TileWidth?: number; TileLength?: number; ImageWidth?: number; RowsPerStrip?: number; BitsPerSample?: number[] | number; SamplesPerPixel?: number; PlanarConfiguration?: number }
+interface TiffDir { Predictor?: number; TileWidth?: number; TileLength?: number; ImageWidth?: number; RowsPerStrip?: number; BitsPerSample?: ArrayLike<number> | number; SamplesPerPixel?: number; PlanarConfiguration?: number }
 class ZstdDecoder {
   async decode(dir: TiffDir, buffer: ArrayBuffer): Promise<ArrayBuffer> {
-    if (dir.Predictor && dir.Predictor !== 1) throw new Error(`ZSTD with predictor ${dir.Predictor} is not supported`);
+    const pred = dir.Predictor ?? 1;
+    if (pred !== 1 && pred !== 2) throw new Error(`ZSTD with predictor ${pred} is not supported`);
     await zstd.init();
     // The block's decoded size, passed explicitly: a frame written without its content size otherwise leaves the
     // decoder guessing, and a wrong guess is a crashed tab, not an error (seen on gdal_translate output).
-    const bits = Array.isArray(dir.BitsPerSample) ? dir.BitsPerSample[0]! : (dir.BitsPerSample ?? 8);
+    // geotiff.js gives the per-sample tags as typed arrays (Uint16Array), not Arrays
+    const bps = dir.BitsPerSample;
+    const bits = typeof bps === "number" ? bps : Number(bps?.[0] ?? 8);
     const spp = dir.PlanarConfiguration === 2 ? 1 : (dir.SamplesPerPixel ?? 1);
     const w = dir.TileWidth ?? dir.ImageWidth ?? 0, h = dir.TileLength ?? dir.RowsPerStrip ?? 0;
     const size = Math.ceil((w * bits * spp) / 8) * h;
     const out = zstd.decode(new Uint8Array(buffer), size);       // already a fresh copy off the wasm heap
-    return out.byteOffset === 0 && out.byteLength === out.buffer.byteLength ? out.buffer as ArrayBuffer : out.slice().buffer;
+    const buf = out.byteOffset === 0 && out.byteLength === out.buffer.byteLength ? out.buffer as ArrayBuffer : out.slice().buffer;
+    if (pred === 2) undoHorizontal(buf, w, h, spp, bits);
+    return buf;
+  }
+}
+/** TIFF predictor 2: each sample was stored as its difference from the one `spp` to its left in the same row. */
+function undoHorizontal(buf: ArrayBuffer, w: number, h: number, spp: number, bits: number): void {
+  const a = bits === 8 ? new Uint8Array(buf) : bits === 16 ? new Uint16Array(buf) : bits === 32 ? new Uint32Array(buf) : null;
+  if (!a) throw new Error(`predictor 2 with ${bits}-bit samples is not supported`);
+  const row = w * spp;
+  for (let r = 0; r < h; r++) {
+    const o = r * row;
+    for (let i = o + spp, e = o + row; i < e; i++) a[i] = a[i]! + a[i - spp]!;   // typed arrays wrap, as the encoder did
   }
 }
 addDecoder(50000, async () => ZstdDecoder);
@@ -318,7 +334,11 @@ async function decodeTile(lv: Level, bytes: ArrayBuffer): Promise<Uint8Array> {
 }
 async function runGroup(group: Job[], lo: number, hi: number): Promise<void> {
   let bytes: ArrayBuffer | null = null;
-  try { if (hi > lo) bytes = await group[0]!.r.file.slice(lo, hi).arrayBuffer(); }
+  try {
+    if (hi > lo) bytes = await group[0]!.r.file.slice(lo, hi).arrayBuffer();
+    // past the end of the file a slice is just shorter, and zstd pads its output: a cut-off file would draw as p = 0
+    if (bytes && bytes.byteLength < hi - lo) throw new Error(`${group[0]!.r.file.name} is shorter than its own index (cut off, or still being written)`);
+  }
   catch (e) { for (const j of group) { inflight.delete(j.key); j.bad(e); } return; }
   await Promise.all(group.map(async (j) => {
     try {
@@ -533,6 +553,18 @@ export async function valueAt(id: string, lon: number, lat: number, withProbs = 
 export const optsQuery = (o: MosaicOpts): string =>
   `l=${o.layer}&b=${o.blend}&f=${o.filter}&t=${o.maxBelow === null ? "" : o.maxBelow.toFixed(2)}`;
 
+/** A tile that fails to draw is otherwise silent: MapLibre keeps the previous picture, so a broken probability layer
+ *  looked exactly like the class layer. The first failure of each kind is handed to whoever listens (the Display panel). */
+let errorListener: ((msg: string | null) => void) | null = null;
+let lastError: string | null = null;
+export function onMosaicError(cb: ((msg: string | null) => void) | null): void { errorListener = cb; cb?.(lastError); }
+function reportError(msg: string | null): void {
+  if (msg === lastError) return;
+  lastError = msg;
+  if (msg) console.warn("country map:", msg);
+  errorListener?.(msg);
+}
+
 /** The MapLibre protocol handler: `lmosaic://<layer>/<z>/<x>/<y>?<optsQuery>`. */
 export async function mosaicProtocol(params: { url: string }, abort: AbortController): Promise<{ data: ImageBitmap }> {
   const m = /^lmosaic:\/\/([^/]+)\/(\d+)\/(\d+)\/(\d+)(?:\?(.*))?$/.exec(params.url);
@@ -542,7 +574,14 @@ export async function mosaicProtocol(params: { url: string }, abort: AbortContro
     layer: (q.get("l") as PatchLayerKind) || "class", blend: (q.get("b") as BlendStyle) || "suppress",
     filter: (q.get("f") as PatchFilter) || "all", maxBelow: q.get("t") ? Number(q.get("t")) : null,
   };
-  return { data: await renderTile(m[1]!, Number(m[2]), Number(m[3]), Number(m[4]), o, abort.signal) };
+  try {
+    const data = await renderTile(m[1]!, Number(m[2]), Number(m[3]), Number(m[4]), o, abort.signal);
+    if (lastError && !abort.signal.aborted) reportError(null);    // a tile drew: whatever failed before is fixed
+    return { data };
+  } catch (e) {
+    if ((e as Error)?.name !== "AbortError") reportError(`a tile did not draw: ${(e as Error)?.message ?? e}`);
+    throw e;
+  }
 }
 
 /** The most full-resolution cells one class lookup reads (the box around the cells, in the raster's grid): the same
