@@ -202,7 +202,7 @@ export function ControlPanel(props: ControlPanelProps) {
       <div className="cp-scroll" hidden={!open}>
         <Section id="loc" title="Location & year"><LocationAndYear {...props} /></Section>
 
-        {props.topSlot && <Section id="model-map" title="Model map (H_p13a05, nine classes)">{props.topSlot}</Section>}
+        {props.topSlot && <Section id="model-map" title="Model maps (patches and country maps)">{props.topSlot}</Section>}
 
         <Section id="mode" title="Mode"
           hint={<HelpTooltip label="About Mode">

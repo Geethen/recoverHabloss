@@ -15,7 +15,8 @@
 //     inspector (it needs `s2Chip`), the 5 km footprint and 100 m scale-box overlays.
 import * as maplibregl from "maplibre-gl";
 import { CARD_HTML } from "./card.js";
-import { mosaicProtocol, valueAt as localMosaicValue } from "./local-mosaic.js";
+import { mosaicProtocol, optsQuery, valueAt as localMosaicValue } from "./local-mosaic.js";
+import { blendGradient, probGradient } from "../patchmap/render.js";
 
 //: What the host (App.tsx) gives this module, and what it gets back.
 export type ImageryHost = {
@@ -2950,64 +2951,154 @@ async function showYear(year) {
 // (122k x 154k px) cannot go through the patch picker's whole-GeoTIFF path. One raster layer just under
 // `deck-floor` (above basemaps, Wayback and Earth Engine), hidden by Space, and a class read-out at the
 // selected cell from the full-resolution pixel. Absent tile server -> the section stays hidden.
-const NOR = { layers: [], id: null, pt: null, seq: 0 };
+const NOR = { layers: [], id: null, pt: null, seq: 0, local: false, product: null, shown: new Set(), srcs: [] };
 const NOR_SRC = 'norway-map';
-function norSync() {
-  if (!map || !map.getLayer(NOR_SRC)) return;
-  map.setLayoutProperty(NOR_SRC, 'visibility', $('nor-on').checked && !hidden ? 'visible' : 'none');
-  map.setPaintProperty(NOR_SRC, 'raster-opacity', Number($('nor-op').value));
+/** The display options of the country-map box (the patch picker's, local-mosaic.ts MosaicOpts). */
+function norOpts() {
+  return {
+    layer: $('nor-kind').value, blend: $('nor-blend').value, filter: $('nor-filter').value,
+    maxBelow: $('nor-lowconf').checked ? Number($('nor-t').value) : null,
+  };
 }
-function norSetLayer(id) {
-  const L = NOR.layers.find(l => l.id === id);
-  if (!L) return;
-  NOR.id = id;
-  if (map.getLayer(NOR_SRC)) map.removeLayer(NOR_SRC);
-  if (map.getSource(NOR_SRC)) map.removeSource(NOR_SRC);
-  // a mosaic from a picked folder (local-mosaic.ts) is drawn in the browser through the lmosaic:// protocol
-  const tiles = L.local ? `lmosaic://${id}/{z}/{x}/{y}` : `${location.origin}/norway/${id}/{z}/{x}/{y}.png`;
-  map.addSource(NOR_SRC, { type: 'raster', tiles: [tiles], tileSize: 256,
-                           bounds: L.bounds, minzoom: 0, maxzoom: 22, attribution: `${L.name} (${L.file})` });
-  map.addLayer({ id: NOR_SRC, type: 'raster', source: NOR_SRC, layout: { visibility: 'none' },
-                 paint: { 'raster-fade-duration': 0, 'raster-resampling': 'nearest' } }, DECK_FLOOR);
-  $('nor-name').textContent = `— ${L.name}`;
-  $('nor-legend').innerHTML = L.legend.map(e =>
-    `<div><span style="display:inline-block;width:10px;height:10px;margin-right:5px;vertical-align:-1px;background:${esc(e.color)}"></span>${e.code} ${esc(e.label)}</div>`).join('');
+/** The layers drawn now: the server's one, or every shown picked mosaic in the chosen product. */
+function norActive() {
+  if (!NOR.local) return NOR.layers.filter(l => l.id === NOR.id);
+  return NOR.layers.filter(l => l.product === NOR.product && NOR.shown.has(l.name));
+}
+function norSync() {
+  if (!map) return;
+  const vis = $('nor-on').checked && !hidden ? 'visible' : 'none', op = Number($('nor-op').value);
+  for (const id of NOR.srcs) if (map.getLayer(id)) {
+    map.setLayoutProperty(id, 'visibility', vis);
+    map.setPaintProperty(id, 'raster-opacity', op);
+  }
+}
+/** (Re)build the map layers from the current choice: product, shown mosaics and display options. */
+function norRebuild() {
+  if (!map) return;
+  for (const id of NOR.srcs) { if (map.getLayer(id)) map.removeLayer(id); if (map.getSource(id)) map.removeSource(id); }
+  NOR.srcs = [];
+  const act = norActive();
+  const q = optsQuery(norOpts());
+  act.forEach((L, i) => {
+    const id = `${NOR_SRC}-${i}`;
+    // a mosaic from a picked folder (local-mosaic.ts) is drawn in the browser through the lmosaic:// protocol
+    const tiles = L.local ? `lmosaic://${L.id}/{z}/{x}/{y}?${q}` : `${location.origin}/norway/${L.id}/{z}/{x}/{y}.png`;
+    map.addSource(id, { type: 'raster', tiles: [tiles], tileSize: 256,
+                        bounds: L.bounds, minzoom: 0, maxzoom: 22, attribution: `${L.name} (${L.file})` });
+    map.addLayer({ id, type: 'raster', source: id, layout: { visibility: 'none' },
+                   paint: { 'raster-fade-duration': 0, 'raster-resampling': 'nearest' } }, DECK_FLOOR);
+    NOR.srcs.push(id);
+  });
+  NOR.id = act[0] ? act[0].id : null;
+  $('nor-name').textContent = NOR.local ? '' : (act[0] ? `— ${act[0].name}` : '');
+  norLegend(act[0]);
   norSync();
   norReadout();
+}
+/** The legend for what is drawn: class swatches, the probability ramp, or one confidence bar per class. */
+function norLegend(L) {
+  const el = $('nor-legend');
+  if (!L) { el.innerHTML = ''; return; }
+  const o = norOpts(), probs = L.local && L.hasProbs;
+  const floor = (1 / L.legend.length).toFixed(2);
+  if (probs && o.layer === 'prob') {
+    el.innerHTML = `<div style="height:10px;border-radius:2px;background:${probGradient()}"></div>`
+      + `<div style="display:flex;justify-content:space-between"><span>${floor}</span><span>max p (1/${L.legend.length} is the floor)</span><span>1.00</span></div>`;
+    return;
+  }
+  if (probs && o.layer === 'blend') {
+    el.innerHTML = L.legend.map(e => {
+      const c = e.color.replace('#', ''), rgb = [0, 2, 4].map(i => parseInt(c.slice(i, i + 2), 16));
+      return `<div style="display:flex;align-items:center;gap:4px;margin-bottom:1px"><div style="flex:1;height:8px;border-radius:2px;background:${blendGradient(rgb, o.blend)}"></div><span style="width:56%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(e.label)}</span></div>`;
+    }).join('') + `<div style="display:flex;justify-content:space-between;width:44%"><span>max p ${floor}</span><span>1.00</span></div>`;
+    return;
+  }
+  el.innerHTML = L.legend.map(e =>
+    `<div><span style="display:inline-block;width:10px;height:10px;margin-right:5px;vertical-align:-1px;background:${esc(e.color)}"></span>${e.code} ${esc(e.label)}</div>`).join('');
+}
+/** Show or hide the display options: they need a picked mosaic, and the probability ones need its posterior. */
+function norSyncControls() {
+  const act = norActive(), L = act[0];
+  $('nor-vis').style.display = NOR.local ? '' : 'none';
+  const probs = !!L && act.every(x => x.hasProbs);
+  for (const v of ['prob', 'blend']) $('nor-kind').querySelector(`option[value="${v}"]`).disabled = !probs;
+  if (!probs && $('nor-kind').value !== 'class') $('nor-kind').value = 'class';
+  $('nor-lowconf').disabled = !probs;
+  if (!probs) $('nor-lowconf').checked = false;
+  $('nor-noprobs').style.display = L && !probs ? '' : 'none';
+  $('nor-blend-row').style.display = $('nor-kind').value === 'blend' ? '' : 'none';
+  $('nor-t-row').style.display = $('nor-lowconf').checked ? '' : 'none';
+  $('nor-t-val').textContent = Number($('nor-t').value).toFixed(2);
 }
 async function norReadout() {
   const el = $('nor-val');
   if (!el) return;
-  if (!NOR.id || !NOR.pt || !$('nor-on').checked) { el.textContent = ''; return; }
+  const act = norActive();
+  if (!act.length || !NOR.pt || !$('nor-on').checked) { el.textContent = ''; return; }
   const seq = ++NOR.seq;
   try {
-    const L = NOR.layers.find(l => l.id === NOR.id);
-    const j = L && L.local ? await localMosaicValue(NOR.id, NOR.pt.lon, NOR.pt.lat)
-      : await (await fetch(`/norway/${NOR.id}/value?lon=${NOR.pt.lon}&lat=${NOR.pt.lat}`)).json();
+    const out = [];
+    for (const L of act) {
+      const j = L.local ? await localMosaicValue(L.id, NOR.pt.lon, NOR.pt.lat)
+        : await (await fetch(`/norway/${L.id}/value?lon=${NOR.pt.lon}&lat=${NOR.pt.lat}`)).json();
+      if (j.label) out.push(`${act.length > 1 ? L.name + ': ' : ''}${j.label} [code ${j.code}]${j.maxp != null ? ` · max p ${j.maxp.toFixed(2)}` : ''}`);
+    }
     if (seq !== NOR.seq) return;
-    el.textContent = j.label ? `at the cell: ${j.label} [code ${j.code}]` : 'at the cell: outside the map';
+    el.textContent = out.length ? `at the cell: ${out.join('; ')}` : 'at the cell: outside the map';
   } catch { if (seq === NOR.seq) el.textContent = ''; }
 }
-/** Fill the country-map box with a layer list (the tile server's, or a picked folder's) and show it. */
+/** The server's layer list (dev only): one product at a time, as before. */
 function norUseLayers(layers) {
-  NOR.layers = layers;
+  NOR.layers = layers; NOR.local = false;
   $('nor-layer').innerHTML = layers.map(l => `<option value="${esc(l.id)}">${esc(l.id.replace(/_/g, ' '))}</option>`).join('');
+  $('nor-mosaics').innerHTML = '';
   $('nor-box').style.display = '';
-  norSetLayer(layers[0].id);
+  NOR.id = layers[0].id;
+  norSyncControls();
+  norRebuild();
 }
 let lmosaicProtocol = false;
-/** A mosaic opened from a picked folder (local-mosaic.ts): replaces whatever the box showed, and turns it on. */
-function setLocalMosaic(layers) {
+/** Every mosaic opened from picked folders (local-mosaic.ts `allLayers`), with the ones just opened shown. */
+function setLocalMosaic(layers, opened) {
   if (!layers || !layers.length) return;
   if (!lmosaicProtocol) { maplibregl.addProtocol('lmosaic', mosaicProtocol); lmosaicProtocol = true; }
-  norUseLayers(layers);
+  NOR.layers = layers; NOR.local = true;
+  const names = [...new Set(layers.map(l => l.name))];
+  for (const n of [...NOR.shown]) if (!names.includes(n)) NOR.shown.delete(n);
+  for (const l of opened || []) NOR.shown.add(l.name);
+  const products = [...new Set(layers.map(l => l.product))];
+  if (!products.includes(NOR.product)) NOR.product = products[0];
+  $('nor-layer').innerHTML = products.map(p => `<option value="${esc(p)}">${esc(p.replace(/_/g, ' '))}</option>`).join('');
+  $('nor-layer').value = NOR.product;
+  $('nor-mosaics').innerHTML = names.map(n => {
+    const has = layers.some(l => l.name === n && l.product === NOR.product);
+    return `<label title="${has ? '' : 'no ' + esc(NOR.product) + ' in this folder'}"><input type="checkbox" data-mosaic="${esc(n)}"${NOR.shown.has(n) ? ' checked' : ''}${has ? '' : ' disabled'}> <span>${esc(n)}</span></label>`;
+  }).join('');
+  $('nor-box').style.display = '';
   $('nor-on').checked = true;
   $('nor-legend').style.display = '';
-  norSync(); norReadout();
+  norSyncControls();
+  norRebuild();
 }
 async function initNorway() {
   const sel = $('nor-layer');
-  sel.addEventListener('change', e => { norSetLayer(e.target.value); e.target.blur(); });
+  sel.addEventListener('change', e => {
+    if (NOR.local) { NOR.product = e.target.value; setLocalMosaic(NOR.layers, []); }
+    else { NOR.id = e.target.value; norRebuild(); }
+    e.target.blur();
+  });
+  $('nor-mosaics').addEventListener('change', e => {
+    const n = e.target.dataset && e.target.dataset.mosaic;
+    if (!n) return;
+    if (e.target.checked) NOR.shown.add(n); else NOR.shown.delete(n);
+    norSyncControls(); norRebuild(); e.target.blur();
+  });
+  for (const id of ['nor-kind', 'nor-blend', 'nor-filter', 'nor-lowconf'])
+    $(id).addEventListener('change', e => { norSyncControls(); norRebuild(); e.target.blur(); });
+  // the threshold redraws when the slider is let go, not on every step (each redraw re-reads the posterior)
+  $('nor-t').addEventListener('input', () => { $('nor-t-val').textContent = Number($('nor-t').value).toFixed(2); });
+  $('nor-t').addEventListener('change', e => { norRebuild(); e.target.blur(); });
   $('nor-on').addEventListener('change', e => {
     $('nor-legend').style.display = e.target.checked ? '' : 'none';
     norSync(); norReadout(); e.target.blur();
@@ -3088,7 +3179,7 @@ export type ImageryApi = {
   /** imagery_a / imagery_b for a saved label: the capture notes of the imagery on screen (app.js 1483). */
   captureNotes: () => { a: string; b: string };
   /** A country mosaic opened from a picked folder (local-mosaic.ts `openLocalMosaic`): shown in the country-map box. */
-  setLocalMosaic: (layers: import("./local-mosaic.js").LocalMosaicLayer[]) => void;
+  setLocalMosaic: (all: import("./local-mosaic.js").LocalMosaicLayer[], opened: import("./local-mosaic.js").LocalMosaicLayer[]) => void;
   /** Space: hide (true) or restore (false) everything in the map style / DOM except the basemap imagery. */
   setHidden: (on: boolean) => void;
   /** For the Playwright test: the module's own state, read-only by convention. */
@@ -3125,7 +3216,7 @@ export async function mountImagery(m, h): Promise<ImageryApi> {
   initLayerControls();
   initWayback();
   initEE();
-  NOR.layers = []; NOR.id = null; NOR.pt = null;
+  NOR.layers = []; NOR.id = null; NOR.pt = null; NOR.local = false; NOR.product = null; NOR.shown = new Set(); NOR.srcs = [];
   initNorway();
   updateYearNote();
   idle(() => { if (wb.warm) wb.warm(); });

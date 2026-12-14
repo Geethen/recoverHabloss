@@ -7,6 +7,7 @@
 // The index built here is the one server/maps.mjs `discoverMaps` returns for the same files (same pattern,
 // same run labels from server/runs.mjs, same sidecars), so the rest of the app cannot tell the two apart.
 import { blockFor, NINE_RE } from "../../server/runs.mjs";
+import { relativePath } from "../layers/local-mosaic.js";
 import type { IndexEntry } from "./load.js";
 
 /** `run/file` -> the picked File. Filled by `indexFromFiles`, read by load.ts before it falls back to fetch. */
@@ -19,7 +20,7 @@ export function pickedFile(run: string, file: string): File | undefined {
 
 /** The run of a picked file: its parent folder. The user may pick one run folder or data/inference itself. */
 function runAndName(f: File): [string, string] | null {
-  const parts = (f.webkitRelativePath || f.name).split("/");
+  const parts = relativePath(f).split("/");
   if (parts.length < 2) return null;
   return [parts[parts.length - 2]!, parts[parts.length - 1]!];
 }

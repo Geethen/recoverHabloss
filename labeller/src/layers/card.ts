@@ -87,9 +87,34 @@ export const CARD_HTML = `
             <label><input type="checkbox" id="nor-on">
               <span>Country classification map <span id="nor-name" class="note" style="display:inline"></span></span></label>
             <div class="row">
-              <select id="nor-layer" aria-label="Norway map product" style="flex:1"></select>
-              <input type="range" id="nor-op" min="0.1" max="1" step="0.05" value="0.7" aria-label="Norway map opacity"
+              <select id="nor-layer" aria-label="Country map product" style="flex:1"></select>
+              <input type="range" id="nor-op" min="0.1" max="1" step="0.05" value="0.7" aria-label="Country map opacity"
                 title="Opacity" style="width:80px">
+            </div>
+            <div id="nor-mosaics" data-testid="nor-mosaics" style="display:flex;flex-direction:column;gap:2px;margin:2px 0 4px"></div>
+            <div id="nor-vis" style="display:none" data-testid="nor-vis">
+              <div class="row"><span class="note" style="width:92px">Layer</span>
+                <select id="nor-kind" style="flex:1" aria-label="Country map layer">
+                  <option value="class">Class map</option>
+                  <option value="prob">Max-class probability</option>
+                  <option value="blend">Class × confidence</option>
+                </select></div>
+              <div class="row" id="nor-blend-row" style="display:none"><span class="note" style="width:92px">Confidence as</span>
+                <select id="nor-blend" style="flex:1" aria-label="Confidence style">
+                  <option value="suppress">Suppress (fade to grey)</option>
+                  <option value="shade">Shade (darken, hillshade-like)</option>
+                </select></div>
+              <div class="row"><span class="note" style="width:92px">Show</span>
+                <select id="nor-filter" style="flex:1" aria-label="Class filter">
+                  <option value="all">All classes</option>
+                  <option value="change">Change only (from ≠ to)</option>
+                  <option value="stable">Stable only (from = to)</option>
+                </select></div>
+              <label><input type="checkbox" id="nor-lowconf"> <span>Low confidence only (max p &lt; t)</span></label>
+              <div class="row" id="nor-t-row" style="display:none">
+                <input type="range" id="nor-t" min="0.12" max="1" step="0.01" value="0.5" style="flex:1" aria-label="Confidence threshold">
+                <output id="nor-t-val" class="note">0.50</output></div>
+              <div class="note" id="nor-noprobs" style="display:none">No probability files beside this map: the probability layers and the confidence filter are off.</div>
             </div>
             <div class="note" id="nor-val" aria-live="polite"
               title="The Norway map's class at the selected cell (the full-resolution 10 m pixel)."></div>
