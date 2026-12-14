@@ -40,18 +40,27 @@ the drive is **connected once**: any folder on the path to `data\inference` is a
 Windows, the mount on Linux, or any folder below it), the rest of the way is walked by name
 (`INFERENCE_CHAIN`, case-insensitive), so the part of the path that differs between machines never matters. The
 `data\inference` handle is kept in IndexedDB; after that the quick selects and a list of every other map folder
-in `data\inference` open in one click with no dialog. Firefox has no such API: its folder input is used, and a
-quick select copies the path (the `P:\` one on Windows) for the dialog. Folders can also be dropped, several at once, and every folder opened
-adds to what is shown. *Model maps ▸ Display* (layer: class / max-class probability / class × confidence with
-suppress or shade; change only; stable only; low confidence) draws the patch map and the picked country maps alike:
-the app hands it to the country maps through `ImageryApi.setMosaicDisplay`, and the old controls in the Basemap card
-stay hidden as the store `norOpts` reads.
+in `data\inference` open in one click with no dialog. **Only folders inside `data\inference` open**: "Open a folder in
+data\inference…" starts its dialog there and refuses anything the connected handle cannot `resolve()` (and
+`data\inference` itself). Firefox has no such API: its folder input is used, a quick select copies the path (the `P:\`
+one on Windows) for the dialog, and since that input (like a drop from the file manager) does not say where a
+folder is, only folders *named* like map folders (`engine_…`, `nature4_…`) are taken. Several folders can be
+opened, and every one adds to what is shown.
+
+Everything about the loaded maps is in *Model maps*: a **Country maps** block (on/off, product, one checkbox per open
+country map when there are several, opacity, the class and max p at the selected cell), the patch controls, and
+**Display** (layer: class / max-class probability / class × confidence with suppress or shade; change only; stable
+only; low confidence), which draws the patch map and the country maps alike and ends in the **one legend** for all
+of them: class swatches, the probability ramp (its floor 1/K said per K, 1/9 or 1/4), or a confidence bar per
+class, whichever the layer draws. The app drives the country maps through `ImageryApi.setMosaicDisplay` and
+`setMosaicView` and hears back through `onMosaicMeta`; the old country-map box in the Basemap card stays hidden as
+the store `norOpts` reads (it is shown only for the dev tile server below).
 
 **Read access.** The folder a labeller connects is readable by every page of the `geethen.github.io` origin (all
 Pages sites of that account share it) for as long as the browser keeps the grant, so the UI asks for
 `data\inference`, the narrowest folder that works, and not the drive. The app itself only reads and never uploads. Run folders (`nature4_…`) go to the patch picker (`src/patchmap/local.ts`, same listing
-rules as `server/maps.mjs` via `server/runs.mjs`); engine folders (`engine_…`) open as country maps in *Basemap &
-overlays* (`src/layers/local-mosaic.ts`, the browser twin of `norway_tiles.py`): every open mosaic is a checkbox,
+rules as `server/maps.mjs` via `server/runs.mjs`); engine folders (`engine_…`) open as country maps in *Model maps*
+(`src/layers/local-mosaic.ts`, the browser twin of `norway_tiles.py`): every open mosaic is a checkbox,
 one product is drawn for all of them, with the patch picker's options (class map, max-class probability,
 class × confidence as suppress or shade, change / stable only, low confidence only) read from the per-class
 probability COGs. *Label only these classes* (in *Model maps*, once a map is loaded) narrows a polygon or box to the cells

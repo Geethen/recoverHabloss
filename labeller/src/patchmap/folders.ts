@@ -19,7 +19,6 @@ export const INFERENCE_PATH = "P:\\155069_habloss\\Geethen\\recoverHabloss\\data
 /** The same folders below the drive, which is all that is the same on every machine: on Linux the share is mounted
  *  somewhere else (/data/P-Prosjekter2 here), and a browser never sees full paths anyway. */
 export const INFERENCE_CHAIN = ["155069_habloss", "Geethen", "recoverHabloss", "data", "inference"];
-const ROOT_NAME = "inference";
 const isWindows = (): boolean => /win/i.test(navigator.platform || navigator.userAgent);
 /** The path of a folder in data/inference, written for this machine (for the Firefox dialog). */
 export function folderPath(folder: string): string {
@@ -141,14 +140,31 @@ export async function openFolder(folder: string): Promise<File[] | null> {
   return filesUnder(sub);
 }
 
-/** A free choice of folder (Chromium), for anything outside data/inference. A pick on the path to data/inference
- *  connects the drive as well. */
+/** Open another folder of data/inference by choosing it (Chromium). The dialog starts in data/inference and only a
+ *  folder inside it is accepted (the browser's own `resolve` says whether it is). Connects the drive first if this
+ *  browser has not yet; that pick then only connects (a second dialog straight after would need another click). */
 export async function viewFolder(): Promise<File[] | null> {
   const p = picker();
   if (!p) return null;
+  let root = await connectedRoot(true);
+  if (!root) {
+    const c = await connectDrive();
+    if (!c) return null;
+    return c.files ?? [];
+  }
   let dir: DirHandle;
-  try { dir = await p({ id: "labeller-maps", mode: "read", startIn: (await loadRoot()) ?? "documents" }); }
+  try { dir = await p({ id: "labeller-inference", mode: "read", startIn: root }); }
   catch (e) { if ((e as DOMException).name === "AbortError") return []; throw e; }
-  if (same(dir.name, ROOT_NAME)) await saveRoot(dir);
+  const rel = await root.resolve(dir);
+  if (!rel) throw new Error(`"${dir.name}" is not in data\\inference: only folders in ${INFERENCE_PATH} can be opened`);
+  if (!rel.length) throw new Error("That is data\\inference itself: choose one map folder inside it");
   return filesUnder(dir);
+}
+
+/** Where the browser cannot say where a folder is (Firefox's file dialog, a drop from the file manager), only folders
+ *  named like data/inference's map folders are taken. Returns the reason for refusing, or null. */
+export function refuseOutsideInference(files: File[], pathOf: (f: File) => string): string | null {
+  const tops = [...new Set(files.map((f) => pathOf(f).split("/")[0] ?? ""))];
+  const bad = tops.filter((t) => !isMapFolder(t));
+  return bad.length ? `${bad.join(", ")}: only map folders from data\\inference (engine_… or nature4_…) can be opened` : null;
 }

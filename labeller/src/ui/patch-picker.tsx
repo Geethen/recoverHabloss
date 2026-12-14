@@ -4,8 +4,9 @@
 import { Button, Checkbox, chakra, HStack, NativeSelect, SegmentGroup, Stack, Text } from "@chakra-ui/react";
 import { useEffect, useRef, useState } from "react";
 import { canViewFolders, connectDrive, connectedRoot, folderPath, INFERENCE_PATH, listMapFolders, openFolder, QUICK_FOLDERS,
-  viewFolder } from "../patchmap/folders.js";
-import { setRelativePath } from "../layers/local-mosaic.js";
+  refuseOutsideInference, viewFolder } from "../patchmap/folders.js";
+import { relativePath, setRelativePath } from "../layers/local-mosaic.js";
+import type { MosaicMeta } from "../layers/imagery.js";
 
 /** The files under folders dropped from the file manager, with their paths kept (as webkitRelativePath is for a pick). */
 async function droppedFiles(dt: DataTransfer): Promise<File[]> {
@@ -61,6 +62,11 @@ export type PatchPickerProps = {
   mosaicError?: string | null;
   /** how many country maps are drawn: the Display options apply to them as well */
   mosaicCount: number;
+  /** the country maps opened from folders (product, which are shown, opacity, the cell readout); null = none */
+  mosaic: MosaicMeta | null;
+  onMosaicView: (v: { on?: boolean; product?: string; show?: [string, boolean]; opacity?: number }) => void;
+  /** the classes in each drawn map's posterior (9 or 4): 1/K is where its probability ramp starts */
+  probClasses: number[];
   /** step 3: which layer of the patch is drawn */
   layer: PatchLayerKind;
   onLayer: (l: PatchLayerKind) => void;
@@ -122,6 +128,7 @@ export function PatchPicker(p: PatchPickerProps) {
         </Text>
       )}
       <Text fontSize="xs" color="var(--muted)" data-testid="patch-status">{p.status}</Text>
+      {p.mosaic && <CountryMaps {...p} m={p.mosaic} />}
       {(p.patch || p.mosaicCount > 0) && <DisplayOptions {...p} />}
       {p.patch && (
         <>
@@ -141,14 +148,6 @@ export function PatchPicker(p: PatchPickerProps) {
             <input type="range" min={0} max={100} value={Math.round(p.opacity * 100)} data-testid="patch-opacity"
               onChange={(e) => p.onOpacity(Number(e.target.value) / 100)} style={{ width: "100%" }} />
           </Field>
-          <chakra.div display="flex" flexWrap="wrap" gap="1" fontSize="2xs" data-testid="patch-legend">
-            {p.patch.legend.names.map((n, code) => p.patch!.legend.has[code] ? (
-              <chakra.span key={code} display="inline-flex" alignItems="center" gap="1" mr="2">
-                <chakra.i display="inline-block" w="8px" h="8px" borderRadius="2px"
-                  style={{ background: `rgb(${p.patch!.legend.colors[code]!.join(",")})` }} />{n}
-              </chakra.span>
-            ) : null)}
-          </chakra.div>
         </>
       )}
       {p.classOptions.length > 0 && <ClassMask {...p} />}
@@ -184,23 +183,7 @@ function DisplayOptions(p: PatchPickerProps) {
               <SegmentGroup.Items items={[{ value: "suppress", label: "Fade to grey" }, { value: "shade", label: "Shade (hillshade-like)" }]} />
             </SegmentGroup.Root>
           </Field>
-          <chakra.div data-testid="patch-blend-legend" fontSize="2xs">
-            {/* one bar per class, low confidence on the left */}
-            {p.classOptions.map((o) => (
-              <chakra.div key={o.label} display="flex" alignItems="center" gap="1" mb="1px">
-                <chakra.div flex="1" h="8px" borderRadius="2px" style={{ background: blendGradient(o.rgb, p.blend) }} />
-                <chakra.span width="56%" whiteSpace="nowrap" overflow="hidden" textOverflow="ellipsis">{o.label}</chakra.span>
-              </chakra.div>
-            ))}
-            <chakra.div display="flex" justifyContent="space-between" width="44%"><span>max p {PROB_MIN.toFixed(2)}</span><span>1.00</span></chakra.div>
-          </chakra.div>
         </>
-      )}
-      {p.layer === "prob" && (
-        <chakra.div data-testid="patch-prob-legend" fontSize="2xs">
-          <chakra.div h="10px" borderRadius="2px" borderWidth="1px" borderColor="var(--line-strong)" style={{ background: probGradient() }} />
-          <chakra.div display="flex" justifyContent="space-between"><span data-testid="prob-legend-min">{PROB_MIN.toFixed(2)}</span><span>max<sub>k</sub> p<sub>k</sub> (1/9 is the floor)</span><span data-testid="prob-legend-max">1.00</span></chakra.div>
-        </chakra.div>
       )}
       <Checkbox.Root size="sm" checked={p.changeOnly} onCheckedChange={(d) => p.onChangeOnly(!!d.checked)}>
         <Checkbox.HiddenInput data-testid="patch-changeonly" />
@@ -223,7 +206,93 @@ function DisplayOptions(p: PatchPickerProps) {
             onChange={(e) => p.onLowConf(Number(e.target.value) / 100)} style={{ width: "100%" }} />
         </Field>
       )}
-      {p.mosaicCount > 0 && <Text fontSize="2xs" color="var(--muted)">Country map product, opacity and on/off: Map controls ▸ Basemap &amp; overlays.</Text>}
+      <Legend {...p} />
+    </Stack>
+  );
+}
+
+/** The one legend for everything drawn (patch and country maps): class swatches, the probability ramp, or one
+ *  confidence bar per class -- whichever the Layer choice draws. */
+function Legend(p: PatchPickerProps) {
+  // each map's ramp starts at its own floor 1/K; with one K (the usual case) the legend can say where
+  const ks = [...new Set(p.probClasses.length ? p.probClasses : [Math.round(1 / PROB_MIN)])].sort((a, b) => b - a);
+  const floor = ks.length === 1 ? (1 / ks[0]!).toFixed(2) : "1/K";
+  const floorNote = ks.length === 1 ? `1/${ks[0]} is the floor` : `the floor is 1/K: ${ks.map((k) => `1/${k}`).join(" or ")}`;
+  if (p.layer === "prob" && !p.noProbs) return (
+    <chakra.div data-testid="patch-prob-legend" fontSize="2xs" pt="1" borderTopWidth="1px" borderColor="var(--line)">
+      <chakra.div h="10px" borderRadius="2px" borderWidth="1px" borderColor="var(--line-strong)" style={{ background: probGradient() }} />
+      <chakra.div display="flex" justifyContent="space-between"><span data-testid="prob-legend-min">{floor}</span><span>max<sub>k</sub> p<sub>k</sub> ({floorNote})</span><span data-testid="prob-legend-max">1.00</span></chakra.div>
+    </chakra.div>
+  );
+  if (p.layer === "blend" && !p.noProbs) return (
+    <chakra.div data-testid="patch-blend-legend" fontSize="2xs" pt="1" borderTopWidth="1px" borderColor="var(--line)">
+      {/* one bar per class, low confidence on the left */}
+      {p.classOptions.map((o) => (
+        <chakra.div key={o.label} display="flex" alignItems="center" gap="1" mb="1px">
+          <chakra.div flex="1" h="8px" borderRadius="2px" style={{ background: blendGradient(o.rgb, p.blend) }} />
+          <chakra.span width="56%" whiteSpace="nowrap" overflow="hidden" textOverflow="ellipsis">{o.label}</chakra.span>
+        </chakra.div>
+      ))}
+      <chakra.div display="flex" justifyContent="space-between" width="44%"><span>max p {floor}</span><span>1.00</span></chakra.div>
+    </chakra.div>
+  );
+  return (
+    <chakra.div display="flex" flexWrap="wrap" columnGap="3" rowGap="0.5" fontSize="2xs" data-testid="patch-legend"
+      pt="1" borderTopWidth="1px" borderColor="var(--line)">
+      {p.classOptions.map((o) => (
+        <chakra.span key={o.label} display="inline-flex" alignItems="center" gap="1">
+          <chakra.i display="inline-block" w="8px" h="8px" borderRadius="2px" style={{ background: `rgb(${o.rgb.join(",")})` }} />{o.label}
+        </chakra.span>
+      ))}
+    </chakra.div>
+  );
+}
+
+/** The country maps opened from folders: on/off, which product, which maps (when several are open), opacity, and
+ *  the class at the selected cell. The map side is imagery.ts (`setMosaicView`, `onMosaicMeta`). */
+function CountryMaps(p: PatchPickerProps & { m: MosaicMeta }) {
+  const { m } = p;
+  const label = (pr: string) => ({ "9class": "9 classes", "4class": "4 classes", "9class_unsharpened": "9 classes, unsharpened",
+    "4class_unsharpened": "4 classes, unsharpened", change_gate: "change gate" } as Record<string, string>)[pr] ?? pr.replace(/_/g, " ");
+  return (
+    <Stack gap="1.5" data-testid="country-maps" borderWidth="1px" borderColor="var(--line-strong)" borderRadius="6px" p="2">
+      <Checkbox.Root size="sm" checked={m.on} onCheckedChange={(d) => p.onMosaicView({ on: !!d.checked })}>
+        <Checkbox.HiddenInput data-testid="country-on" />
+        <Checkbox.Control />
+        <Checkbox.Label fontWeight="600">Country map{m.names.length > 1 ? "s" : ""}{m.names.length === 1 ? <chakra.span fontWeight="400" color="var(--muted)"> ({m.names[0]})</chakra.span> : null}</Checkbox.Label>
+      </Checkbox.Root>
+      {m.on && (
+        <>
+          {m.names.length > 1 && (
+            <chakra.div display="flex" flexWrap="wrap" columnGap="3" data-testid="country-names">
+              {m.names.map((n) => (
+                <Checkbox.Root key={n} size="sm" checked={m.shown.includes(n) && !m.missing.includes(n)} disabled={m.missing.includes(n)}
+                  onCheckedChange={(d) => p.onMosaicView({ show: [n, !!d.checked] })}>
+                  <Checkbox.HiddenInput data-testid={`country-show-${n}`} />
+                  <Checkbox.Control />
+                  <Checkbox.Label title={m.missing.includes(n) ? `no ${label(m.product)} map in this folder` : undefined}>{n}</Checkbox.Label>
+                </Checkbox.Root>
+              ))}
+            </chakra.div>
+          )}
+          <HStack gap="2" alignItems="flex-end">
+            <Field label="Product">
+              <NativeSelect.Root size="xs" minW="40">
+                <NativeSelect.Field data-testid="country-product" value={m.product}
+                  onChange={(e) => { p.onMosaicView({ product: e.target.value }); e.target.blur(); }}>
+                  {m.products.map((pr) => <option key={pr} value={pr}>{label(pr)}</option>)}
+                </NativeSelect.Field>
+                <NativeSelect.Indicator />
+              </NativeSelect.Root>
+            </Field>
+            <Field label={<span className="cp-lab" style={{ width: "100%" }}><span className="name">Opacity</span><output className="val">{Math.round(m.opacity * 100)}%</output></span>}>
+              <input type="range" min={10} max={100} step={5} value={Math.round(m.opacity * 100)} data-testid="country-opacity"
+                onChange={(e) => p.onMosaicView({ opacity: Number(e.target.value) / 100 })} style={{ width: "100%" }} />
+            </Field>
+          </HStack>
+          {m.readout && <Text fontSize="xs" data-testid="country-readout">{m.readout}</Text>}
+        </>
+      )}
     </Stack>
   );
 }
@@ -242,6 +311,13 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
   // a drive connected on an earlier visit, still readable without asking (Chrome may keep the grant across visits)
   useEffect(() => { if (viewApi) void connectedRoot().then(refresh).catch(() => undefined); }, [viewApi]);
   const deliver = (fs: File[] | null) => { if (fs && fs.length) onPickFolder(fs); };
+  /** a Firefox pick or a drop: the browser does not say where the folder is, so its name has to be an inference one */
+  const deliverNamed = (fs: File[]) => {
+    if (!fs.length) return;
+    const why = refuseOutsideInference(fs, relativePath);
+    if (why) { setNote({ text: why, err: true }); return; }
+    setNote(null); onPickFolder(fs);
+  };
   const run = async (what: string, f: () => Promise<File[] | null>) => {
     setBusy(what); setNote(null);
     try { deliver(await f()); } catch (e) { setNote({ text: (e as Error).message, err: true }); } finally { setBusy(null); }
@@ -275,11 +351,11 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
   return (
     <Stack gap="1" data-testid="patch-folder"
       onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; }}
-      onDrop={(e) => { e.preventDefault(); void droppedFiles(e.dataTransfer).then(deliver); }}>
+      onDrop={(e) => { e.preventDefault(); void droppedFiles(e.dataTransfer).then(deliverNamed); }}>
       {/* the Firefox route; webkitdirectory is not in React's input types, so it is set as a plain attribute */}
       <input ref={input} type="file" multiple hidden data-testid="patch-folder-input"
         {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-        onChange={(e) => { const fs = [...(e.target.files ?? [])]; e.target.value = ""; deliver(fs); }} />
+        onChange={(e) => { const fs = [...(e.target.files ?? [])]; e.target.value = ""; deliverNamed(fs); }} />
       {viewApi && (
         <HStack justifyContent="space-between" data-testid="drive-status">
           <Text fontSize="xs" color={folders ? "var(--ok, #15803d)" : "var(--muted)"}>
@@ -318,7 +394,7 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
         </HStack>
       )}
       <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => void open()}>
-        {busy === "open" ? "Opening…" : any ? "Open another folder from anywhere…" : "Open a folder from anywhere…"}
+        {busy === "open" ? "Opening…" : any ? "Open another folder in data\\inference…" : "Open a folder in data\\inference…"}
       </Button>
       {note && <Text fontSize="xs" color={note.err ? "var(--err)" : "var(--muted)"} data-testid="folder-note" wordBreak="break-all">{note.text}</Text>}
       <details data-testid="folder-help">
@@ -327,7 +403,7 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
           {viewApi
             ? <>Connect once: in the dialog choose the data\inference folder ({INFERENCE_PATH}; on Linux the same folders under the P drive mount). The browser remembers it, and after that every map folder opens in one click. A folder higher up (even the whole P drive) also works, but the site is then allowed to read everything under it, so choose inference.</>
             : <>Maps live in {INFERENCE_PATH} (on Linux, the same folders under the P drive mount). This browser cannot remember a folder, so each quick select copies its path for the dialog; Chrome or Edge open them in one click.</>}
-          {" "}Each folder opened adds to what is shown; folders can also be dropped here from the file manager. The maps are
+          {" "}Only map folders in data\inference open. Each one opened adds to what is shown; they can also be dropped here from the file manager. The maps are
           read from the drive by your browser and stay there: nothing is sent to the website.
         </Text>
       </details>
@@ -359,7 +435,7 @@ function ClassMask(p: Pick<PatchPickerProps, "classOptions" | "classPick" | "onC
       <Text fontSize="xs" color="var(--muted)">
         {p.classBusy ? "Reading the map classes under the shape…" : p.classPick.length
           ? `A polygon or box now labels only its cells mapped as ${p.classPick.join(" or ")}. On a country map the classes are read from the drive, so zoom in: a shape may cover at most 500 km².`
-          : "Pick one or more, and a polygon or box labels only the cells the loaded map shows as those classes."}
+          : "Pick one or more (click a swatch, or shift-click the map class on the map), and a polygon or box then labels only the cells the loaded map shows as those classes: the label you give is stored for those cells only."}
       </Text>
     </Stack>
   );
