@@ -3026,7 +3026,34 @@ function setMosaicDisplay(o) {
 }
 /** Tell the app which picked country maps are drawn (its class mask and class list follow them). Turned off = none. */
 let norChangeCb = null;
-function norNotify() { if (norChangeCb) norChangeCb($('nor-on').checked ? norActive().filter(l => l.local) : []); }
+function norNotify() { if (norChangeCb) norChangeCb($('nor-on').checked ? norActive().filter(l => l.local) : []); norMetaNotify(); }
+/** The picked country maps' controls live in the app's Model maps panel: it gets their state from here
+ *  (`onMosaicMeta`) and sets it through `setMosaicView`. The card's own box is the store, hidden for picked maps. */
+let norMetaCb = null;
+NOR.readText = '';
+function norMetaNotify() {
+  if (!norMetaCb) return;
+  if (!NOR.local || !NOR.layers.length) { norMetaCb(null); return; }
+  const names = [...new Set(NOR.layers.map(l => l.name))];
+  norMetaCb({
+    names, products: [...new Set(NOR.layers.map(l => l.product))], product: NOR.product,
+    shown: names.filter(n => NOR.shown.has(n)),
+    missing: names.filter(n => !NOR.layers.some(l => l.name === n && l.product === NOR.product)),
+    on: $('nor-on').checked, opacity: Number($('nor-op').value), readout: NOR.readText,
+  });
+}
+function setMosaicView(v) {
+  if (!NOR.local) return;
+  if (v.opacity != null) { $('nor-op').value = String(v.opacity); norSync(); }
+  if (v.on != null && v.on !== $('nor-on').checked) { $('nor-on').checked = v.on; norSync(); norReadout(); norNotify(); }
+  if (v.product != null && v.product !== NOR.product) { NOR.product = v.product; setLocalMosaic(NOR.layers, []); return; }
+  if (v.show) {
+    const [n, on] = v.show;
+    if (on) NOR.shown.add(n); else NOR.shown.delete(n);
+    norSyncControls(); norRebuild();
+  }
+  norMetaNotify();
+}
 /** The legend for what is drawn: class swatches, the probability ramp, or one confidence bar per class. */
 function norLegend(L) {
   const el = $('nor-legend');
@@ -3069,7 +3096,7 @@ async function norReadout() {
   const el = $('nor-val');
   if (!el) return;
   const act = norActive();
-  if (!act.length || !NOR.pt || !$('nor-on').checked) { el.textContent = ''; return; }
+  if (!act.length || !NOR.pt || !$('nor-on').checked) { el.textContent = ''; if (NOR.readText) { NOR.readText = ''; norMetaNotify(); } return; }
   const seq = ++NOR.seq;
   // a new click cancels the last one's reads; max p only while a probability view is on (it reads the posterior)
   if (NOR.readAbort) NOR.readAbort.abort();
@@ -3084,8 +3111,9 @@ async function norReadout() {
       if (j.label) out.push(`${act.length > 1 ? L.name + ': ' : ''}${j.label} [code ${j.code}]${j.maxp != null ? ` · max p ${j.maxp.toFixed(2)}` : ''}`);
     }
     if (seq !== NOR.seq) return;
-    el.textContent = out.length ? `at the cell: ${out.join('; ')}` : 'at the cell: outside the map';
-  } catch { if (seq === NOR.seq) el.textContent = ''; }
+    el.textContent = NOR.readText = out.length ? `At the selected cell: ${out.join('; ')}` : 'At the selected cell: outside the country maps';
+    norMetaNotify();
+  } catch { if (seq === NOR.seq) { el.textContent = NOR.readText = ''; norMetaNotify(); } }
 }
 /** The server's layer list (dev only): one product at a time, as before. */
 function norUseLayers(layers) {
@@ -3114,9 +3142,9 @@ function setLocalMosaic(layers, opened) {
     const has = layers.some(l => l.name === n && l.product === NOR.product);
     return `<label title="${has ? '' : 'no ' + esc(NOR.product) + ' in this folder'}"><input type="checkbox" data-mosaic="${esc(n)}"${NOR.shown.has(n) ? ' checked' : ''}${has ? '' : ' disabled'}> <span>${esc(n)}</span></label>`;
   }).join('');
-  $('nor-box').style.display = '';
+  // picked maps are controlled from Model maps (setMosaicView): the card's box stays as the store, out of sight
+  $('nor-box').style.display = 'none';
   $('nor-on').checked = true;
-  $('nor-legend').style.display = '';
   norSyncControls();
   norRebuild();
 }
@@ -3212,6 +3240,14 @@ async function loadAppConfig() {
   }
 }
 
+export type MosaicMeta = {
+  names: string[]; products: string[]; product: string; shown: string[];
+  /** names without a file of the chosen product */
+  missing: string[];
+  on: boolean; opacity: number;
+  /** the class (and max p) at the selected cell, '' when none */
+  readout: string;
+};
 export type ImageryApi = {
   setPoint: (p: { lon: number; lat: number; cellKm?: number } | null) => void;
   showYear: (year: 2018 | 2024) => Promise<string>;
@@ -3223,6 +3259,10 @@ export type ImageryApi = {
   onMosaicChange: (cb: (layers: import("./local-mosaic.js").LocalMosaicLayer[]) => void) => void;
   /** the Display panel's layer and filters, for the picked country maps */
   setMosaicDisplay: (o: import("./local-mosaic.js").MosaicOpts) => void;
+  /** The picked country maps' controls (shown in Model maps): their state now and on every change; null = none open. */
+  onMosaicMeta: (cb: (m: MosaicMeta | null) => void) => void;
+  /** Change them: on/off, product, one map shown or not, opacity. */
+  setMosaicView: (v: { on?: boolean; product?: string; show?: [string, boolean]; opacity?: number }) => void;
   /** Space: hide (true) or restore (false) everything in the map style / DOM except the basemap imagery. */
   setHidden: (on: boolean) => void;
   /** For the Playwright test: the module's own state, read-only by convention. */
@@ -3266,6 +3306,7 @@ export async function mountImagery(m, h): Promise<ImageryApi> {
   return {
     setPoint, showYear, setHidden: setLayersHidden, setLocalMosaic, setMosaicDisplay,
     onMosaicChange: (cb) => { norChangeCb = cb; norNotify(); },
+    onMosaicMeta: (cb) => { norMetaCb = cb; norMetaNotify(); }, setMosaicView,
     // b only while the swipe is on: with one picture on screen there is no second imagery to record
     captureNotes: () => ({ a: wbCaptureNote('a'), b: wbCmp.on ? wbCaptureNote('b') : '' }),
     debug: () => ({ mapSource, wbYear: wb.year, wbOn: wb.on, wbCmpOn: wbCmp.on, wbIdx: wb.idx, wbIdxB: wbCmp.idxB,

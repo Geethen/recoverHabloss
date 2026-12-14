@@ -66,7 +66,7 @@ import type { BoxB } from "./ui/box-tool.js";
 import { BoxTool, boxRing, initialBox } from "./ui/box-tool.js";
 // ── step 2 ──
 import "./layers/layers.css";
-import type { ImageryApi } from "./layers/imagery.js";
+import type { ImageryApi, MosaicMeta } from "./layers/imagery.js";
 import { DECK_FLOOR, mountImagery } from "./layers/imagery.js";
 import { googleEarthUrl, waybackSiteUrl } from "./layers/links.js";
 import { cellsCsv, cellsOfRecord, pointsGeoJSON, polygonsGeoJSON } from "./label/export.js";
@@ -79,7 +79,7 @@ import type { IndexEntry, PatchMap } from "./patchmap/load.js";
 import { classAt, classAtUtmCell, fetchIndex, loadPatch, loadProbs, NODATA, PROB_SCALE } from "./patchmap/load.js";
 import { indexFromFiles } from "./patchmap/local.js";
 import type { LocalMosaicLayer } from "./layers/local-mosaic.js";
-import { allLayers as allMosaicLayers, classesAtCells, looksLikeMosaic, onMosaicError, openLocalMosaics } from "./layers/local-mosaic.js";
+import { allLayers as allMosaicLayers, classesAtCells, looksLikeMosaic, onMosaicError, openLocalMosaics, valueAt as mosaicValueAt } from "./layers/local-mosaic.js";
 /** The served run's block label (server/maps.mjs RUN_RE); comparison runs carry their own labels. */
 const SERVED_BLOCK = "s0";
 /** The block a "differs from" comparison reads against, or null for the served block itself. */
@@ -475,6 +475,9 @@ export default function App() {
     }
   }, [autoQuery, mode, tileCount, status, pixelAt]);
 
+  /** Shift-click outside Clusters/Classifier mode: pick or unpick the map class under the pointer for "Label only these
+   *  classes" (as shift-click picks clusters). Set below, where the loaded maps are known; false = no map class there. */
+  const classPickAt = useRef<(lon: number, lat: number) => boolean>(() => false);
   const handleClick = useCallback(
     (event: MapLayerMouseEvent) => {
       const { lng: longitude, lat: latitude } = event.lngLat;
@@ -495,6 +498,7 @@ export default function App() {
         toggleSegment(j);
         return;
       }
+      if (event.originalEvent.shiftKey && mode !== "classifier" && classPickAt.current(longitude, latitude)) return;
       // A click inside a saved polygon selects the polygon; Alt+click reaches the cell under it.
       if (!event.originalEvent.altKey && selectPolyAt(longitude, latitude)) return;
       // Every click selects the 10 m cell, whatever the mode then does with it.
@@ -638,6 +642,8 @@ export default function App() {
   const [patch, setPatch] = useState<PatchMap | null>(null);
   /** The picked country maps drawn now (layers/local-mosaic.ts), as the layer controls report them. */
   const [mosaicOn, setMosaicOn] = useState<LocalMosaicLayer[]>([]);
+  /** the country maps' controls (Model maps), as imagery.ts reports them */
+  const [mosaicMeta, setMosaicMeta] = useState<MosaicMeta | null>(null);
   /** "Label only these classes": class NAMES (so one choice works on a patch map and a country map alike). */
   const [classPick, setClassPick] = useState<string[]>([]);
   const [patchStatus, setPatchStatus] = useState("");
@@ -1176,6 +1182,25 @@ export default function App() {
     return { runs: out };
   }, [classOn, patch, mosaicOn]);
   const [masking, setMasking] = useState(false);
+  classPickAt.current = (lon, lat) => {
+    if (!classOptions.length) return false;
+    const toggle = (name: string) => {
+      const on = classPick.includes(name);
+      setClassPick(on ? classPick.filter((c) => c !== name) : [...classPick, name]);
+      flash(`${on ? "Unpicked" : "Picked"} ${name}: a polygon or box now labels only ${on && classPick.length === 1 ? "every cell (no class picked)" : "the cells mapped as the picked classes"}.`);
+    };
+    const hit = patch ? classAt(patch, lon, lat) : null;
+    if (hit && hit.name) { toggle(hit.name); return true; }
+    if (!mosaicOn.length) { flash("No loaded map there: shift-click a cell of the patch or country map to pick its class."); return true; }
+    void (async () => {
+      for (const L of mosaicOn) {
+        const v = await mosaicValueAt(L.id, lon, lat, false).catch(() => null);
+        if (v?.label) { toggle(v.label); return; }
+      }
+      flash("No loaded map there: shift-click a cell of the patch or country map to pick its class.");
+    })();
+    return true;
+  };
 
   const commitRing = useCallback(async (ring: LonLat[], what: "polygon" | "box"): Promise<boolean> => {
     // classifier / clusters / change mode label only what the overlay shows (or the picked clusters), so the shape is merely
@@ -1785,6 +1810,7 @@ export default function App() {
           void mountImagery(e.target as never, imageryHost).then((api) => {
             imagery.current = api;
             api.onMosaicChange(setMosaicOn);
+            api.onMosaicMeta(setMosaicMeta);
             (window as unknown as { __labellerImagery?: unknown }).__labellerImagery = api;
             setLayersReady(true);
           }).catch((err) => console.error("layer controls failed to mount", err));
@@ -1878,7 +1904,10 @@ export default function App() {
           <PatchPicker
             classOptions={classOptions} classPick={classOn} onClassPick={setClassPick} classBusy={masking}
             index={patchIndex} indexError={patchIndexErr} noServer={patchNoServer} onPickFolder={(f) => void pickMapFolder(f)} entry={patchEntry} patch={patch} status={patchStatus + (probsStatus && probsStatus.entry === patch?.entry ? " · " + probsStatus.text : "")}
-            noProbs={noProbs} mosaicCount={mosaicOn.length} mosaicError={mosaicOn.length ? mosaicError : null}
+            noProbs={noProbs} mosaicCount={mosaicOn.length}
+            mosaic={mosaicMeta} onMosaicView={(v) => imagery.current?.setMosaicView(v)}
+            probClasses={[...(patch && !patchNoProbs ? [9] : []), ...mosaicOn.filter((L) => L.hasProbs).map((L) => L.legend.length)]}
+            mosaicError={mosaicOn.length ? mosaicError : null}
             layer={patchLayer} onLayer={setPatchLayer} blend={patchBlend} onBlend={setPatchBlend} lowConf={lowConf} onLowConf={setLowConf}
             opacity={patchOpacity} changeOnly={patchFilter === "change"} stableOnly={patchFilter === "stable"} visible={patchOn}
             diffAvailable={!!refEntry} diffOn={diffOn} onDiff={setDiffOn} diffNote={diffNote} servedBlock={refEntry?.block ?? SERVED_BLOCK}
