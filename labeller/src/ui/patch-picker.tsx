@@ -2,7 +2,32 @@
 // the server) and a seed block, and the map flies to its bounds and draws it. Everything it shows about
 // the classes (names, colours) comes from the map's .qml, never from a hard-coded legend.
 import { Button, Checkbox, chakra, HStack, NativeSelect, SegmentGroup, Stack, Text } from "@chakra-ui/react";
-import { useRef } from "react";
+import { useRef, useState } from "react";
+import type { QuickFolder } from "../patchmap/folders.js";
+import { canViewFolders, INFERENCE_PATH, openQuick, QUICK_FOLDERS, viewFolder } from "../patchmap/folders.js";
+import { setRelativePath } from "../layers/local-mosaic.js";
+
+/** The files under folders dropped from the file manager, with their paths kept (as webkitRelativePath is for a pick). */
+async function droppedFiles(dt: DataTransfer): Promise<File[]> {
+  const out: File[] = [];
+  const walk = async (entry: FileSystemEntry): Promise<void> => {
+    if (entry.isFile) {
+      const f = await new Promise<File>((ok, bad) => (entry as FileSystemFileEntry).file(ok, bad));
+      setRelativePath(f, entry.fullPath.replace(/^\//, ""));
+      out.push(f);
+      return;
+    }
+    const reader = (entry as FileSystemDirectoryEntry).createReader();
+    for (;;) {                                                   // readEntries returns at most ~100 per call
+      const batch = await new Promise<FileSystemEntry[]>((ok, bad) => reader.readEntries(ok, bad));
+      if (!batch.length) break;
+      for (const e of batch) await walk(e);
+    }
+  };
+  const roots = [...dt.items].map((it) => it.webkitGetAsEntry()).filter((e): e is FileSystemEntry => !!e);
+  for (const r of roots) await walk(r);
+  return out;
+}
 import { Field } from "../shared/index.js";
 import type { IndexEntry, PatchMap } from "../patchmap/load.js";
 import type { BlendStyle, PatchLayerKind } from "../patchmap/render.js";
@@ -53,7 +78,6 @@ export function PatchPicker(p: PatchPickerProps) {
   const patches = [...new Set((p.index ?? []).map((m) => m.patch))];
   const blocks = (patch: string) => (p.index ?? []).filter((m) => m.patch === patch).map((m) => m.block);
   const cur = p.entry?.patch ?? "";
-  const folderInput = useRef<HTMLInputElement>(null);
   const pick = (patch: string, block?: string) => {
     if (!patch) { p.onPick(null); return; }
     const opts = (p.index ?? []).filter((m) => m.patch === patch);
@@ -82,24 +106,7 @@ export function PatchPicker(p: PatchPickerProps) {
           </NativeSelect.Root>
         </Field>
       </HStack>
-      {p.noServer && (
-        <Stack gap="1" data-testid="patch-folder">
-          {/* webkitdirectory is not in React's input types; set as a plain attribute */}
-          <input ref={folderInput} type="file" multiple hidden data-testid="patch-folder-input"
-            {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-            onChange={(e) => { const fs = [...(e.target.files ?? [])]; e.target.value = ""; if (fs.length) p.onPickFolder(fs); }} />
-          <Button size="xs" variant="outline" onClick={() => folderInput.current?.click()}>
-            {p.index?.length ? "Add another map folder…" : "Open map folder…"}
-          </Button>
-          {!p.index?.length && (
-            <Text fontSize="xs" color="var(--muted)">
-              Pick a folder under …\155069_habloss\Geethen\recoverHabloss\data\inference on the project drive: a run folder (nature4_…_s0) for its patch maps, or an engine folder (engine_…) for a country map.
-              The maps are read from there and nothing is uploaded. Picking data\inference itself also works, but the
-              browser lists every file under it first.
-            </Text>
-          )}
-        </Stack>
-      )}
+      {p.noServer && <FolderChooser onPickFolder={p.onPickFolder} any={!!p.index?.length} />}
       {p.indexError && <Text fontSize="xs" color="var(--err)">Could not list the maps: {p.indexError}</Text>}
       {p.index && p.index.length === 0 && <Text fontSize="xs" color="var(--muted)">No nine-class maps found in data/inference.</Text>}
       <Text fontSize="xs" color="var(--muted)" data-testid="patch-status">{p.status}</Text>
@@ -187,6 +194,64 @@ export function PatchPicker(p: PatchPickerProps) {
           </chakra.div>
         </>
       )}
+    </Stack>
+  );
+}
+
+/** Opening map folders on the project drive (patchmap/folders.ts): the quick selections, a free choice, and a drop
+ *  target. Nothing is sent anywhere: the files are read where they are, in the browser. */
+function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) => void; any: boolean }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [note, setNote] = useState<{ text: string; err?: boolean } | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const viewApi = canViewFolders();
+  const deliver = (fs: File[] | null) => { if (fs && fs.length) onPickFolder(fs); };
+  const run = async (what: string, f: () => Promise<File[] | null>) => {
+    setBusy(what); setNote(null);
+    try { deliver(await f()); } catch (e) { setNote({ text: (e as Error).message, err: true }); } finally { setBusy(null); }
+  };
+  const quick = (q: QuickFolder) => run(q.folder, async () => {
+    const fs = await openQuick(q);
+    if (fs !== null) return fs;
+    // no folder API (Firefox): copy the path for the dialog's address bar, then open the dialog
+    const path = `${INFERENCE_PATH}\\${q.folder}`;
+    try { await navigator.clipboard.writeText(path); setNote({ text: `Path copied: paste it into the dialog's address bar (Ctrl+V, Enter), then choose the folder. ${path}` }); }
+    catch { setNote({ text: `In the dialog, go to ${path}` }); }
+    input.current?.click();
+    return null;
+  });
+  const open = () => run("open", async () => {
+    if (viewApi) return viewFolder();
+    input.current?.click();
+    return null;
+  });
+  return (
+    <Stack gap="1" data-testid="patch-folder"
+      onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; }}
+      onDrop={(e) => { e.preventDefault(); void droppedFiles(e.dataTransfer).then(deliver); }}>
+      {/* the Firefox route; webkitdirectory is not in React's input types, so it is set as a plain attribute */}
+      <input ref={input} type="file" multiple hidden data-testid="patch-folder-input"
+        {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+        onChange={(e) => { const fs = [...(e.target.files ?? [])]; e.target.value = ""; deliver(fs); }} />
+      <Text fontSize="xs" fontWeight="600">Quick select</Text>
+      <Stack gap="1" data-testid="quick-folders">
+        {QUICK_FOLDERS.map((q) => (
+          <Button key={q.folder} size="xs" variant="outline" justifyContent="flex-start" disabled={!!q.missing || busy !== null}
+            title={`${INFERENCE_PATH}\\${q.folder}`} data-folder={q.folder} onClick={() => void quick(q)}>
+            {busy === q.folder ? "Opening… " : ""}{q.label}<chakra.span color="var(--muted)" fontWeight="400" ml="1" overflow="hidden" textOverflow="ellipsis">— {q.note}</chakra.span>
+          </Button>
+        ))}
+      </Stack>
+      <Button size="xs" variant="outline" disabled={busy !== null} onClick={() => void open()}>
+        {busy === "open" ? "Opening…" : any ? "Open another map folder…" : "Open a map folder…"}
+      </Button>
+      {note && <Text fontSize="xs" color={note.err ? "var(--err)" : "var(--muted)"} data-testid="folder-note" wordBreak="break-all">{note.text}</Text>}
+      <Text fontSize="xs" color="var(--muted)">
+        Maps live in {INFERENCE_PATH}: run folders (nature4_…) hold patch maps, engine folders (engine_…) a country map.
+        {viewApi ? " The first quick select asks you to choose that data\\inference folder once; after that each one opens directly." : ""}
+        {" "}Each folder opened adds to what is shown; several can also be dropped here from Explorer at once. The maps are
+        read from the drive by your browser and stay there: nothing is sent to the website.
+      </Text>
     </Stack>
   );
 }

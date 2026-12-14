@@ -32,12 +32,20 @@ section stays hidden.
 
 **Published site (GitHub Pages).** `.github/workflows/pages-labeller.yml` builds this app with
 `LABELLER_BASE=/recoverHabloss/` on every push to `main` that touches `labeller/`, and writes `app-config.js`
-from the `LABEL_APP_CONFIG_JS` secret. There is no data server there: the patch picker shows *Open map
-folder…*, and the user picks a run folder under `data/inference` on the project drive. The files are read in the
-browser (`src/patchmap/local.ts`, same listing rules as `server/maps.mjs` via `server/runs.mjs`) and never
-uploaded. The Norway mosaic layer needs `norway_tiles.py` and so stays hidden on the published site. Labels
-are per browser *and per site*: labels made on `localhost:5180` must be exported and imported to appear there.
-The old labelling app's deploy (`pages.yml`) is manual-only now; running it by hand puts that app back.
+from the `LABEL_APP_CONFIG_JS` secret. There is no data server there: the *Model maps* section opens folders
+under `data/inference` on the project drive instead, and the browser reads them where they are (nothing is sent to
+the site). `src/patchmap/folders.ts` has the quick selections (the Norway and South Africa country maps and the
+100 patch maps of their model) and the two routes: Chromium's File System Access API, which asks to *view* files
+and remembers `data\inference` so each quick select then opens in one click, and Firefox's folder input, where a
+quick select copies the path for the dialog. Folders can also be dropped, several at once, and every folder opened
+adds to what is shown. Run folders (`nature4_…`) go to the patch picker (`src/patchmap/local.ts`, same listing
+rules as `server/maps.mjs` via `server/runs.mjs`); engine folders (`engine_…`) open as country maps in *Basemap &
+overlays* (`src/layers/local-mosaic.ts`, the browser twin of `norway_tiles.py`): every open mosaic is a checkbox,
+one product is drawn for all of them, with the patch picker's options (class map, max-class probability,
+class × confidence as suppress or shade, change / stable only, low confidence only) read from the per-class
+probability COGs. Labels are per browser *and per site*: labels made on `localhost:5180` must be exported and
+imported to appear there. The old labelling app's deploy (`pages.yml`) is manual-only now; running it by hand puts
+that app back.
 
 `node_modules` is outside the repo, resolved by one plugin in `vite.config.mjs` and by `paths` in
 `tsconfig.json` (the approach of `errapp/web/vite.config.mjs`). Override with
