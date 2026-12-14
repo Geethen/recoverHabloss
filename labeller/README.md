@@ -35,9 +35,13 @@ section stays hidden.
 from the `LABEL_APP_CONFIG_JS` secret. There is no data server there: the *Model maps* section opens folders
 under `data/inference` on the project drive instead, and the browser reads them where they are (nothing is sent to
 the site). `src/patchmap/folders.ts` has the quick selections (the Norway and South Africa country maps and the
-100 patch maps of their model) and the two routes: Chromium's File System Access API, which asks to *view* files
-and remembers `data\inference` so each quick select then opens in one click, and Firefox's folder input, where a
-quick select copies the path for the dialog. Folders can also be dropped, several at once, and every folder opened
+100 patch maps of their model) and the two routes. Chromium's File System Access API asks to *view* files and
+the drive is **connected once**: any folder on the path to `data\inference` is accepted (the P drive itself on
+Windows, the mount on Linux, or any folder below it), the rest of the way is walked by name
+(`INFERENCE_CHAIN`, case-insensitive), so the part of the path that differs between machines never matters. The
+`data\inference` handle is kept in IndexedDB; after that the quick selects and a list of every other map folder
+in `data\inference` open in one click with no dialog. Firefox has no such API: its folder input is used, and a
+quick select copies the path (the `P:\` one on Windows) for the dialog. Folders can also be dropped, several at once, and every folder opened
 adds to what is shown. Run folders (`nature4_…`) go to the patch picker (`src/patchmap/local.ts`, same listing
 rules as `server/maps.mjs` via `server/runs.mjs`); engine folders (`engine_…`) open as country maps in *Basemap &
 overlays* (`src/layers/local-mosaic.ts`, the browser twin of `norway_tiles.py`): every open mosaic is a checkbox,
