@@ -64,24 +64,16 @@ move ±5% between seed blocks. Quote paper numbers from a replicated run.
 - Use `/home/geethen.singh/.pixi/envs/geo/bin/python` for anything with torch.
   The checkout's `.venv/` is empty, so `uv run` fails even though the README is
   written that way.
-- **The GPU no longer works from that env (2026-08-14).** The card is an RTX Pro
-  6000 Blackwell (**sm_120**); geo's torch 2.5.1+cu121 covers sm_50–sm_90 only.
-  `torch.cuda.is_available()` still returns True, so `infer_s2.py` selects `cuda`
-  and dies on the first op with *"no kernel image is available"* — **the reproduce
-  command above fails as written**. Set `CUDA_VISIBLE_DEVICES=""` for a slow CPU
-  run, or use the cu128 torch at `/home/geethen.singh/.cache/phoenix-test/venv`
-  (2.11.0+cu128, built over geo with `--system-site-packages`). That env needs
-  PROJ pointed at geo's data or every rasterio CRS lookup dies with *"The EPSG
-  code is unknown"*; with it, a 5-seed Oslo run takes ~90 s:
-
-  ```bash
-  G=/home/geethen.singh/.pixi/envs/geo
-  PROJ_DATA=$G/share/proj PROJ_LIB=$G/share/proj GDAL_DATA=$G/share/gdal \
-  /home/geethen.singh/.cache/phoenix-test/venv/bin/python src/infer_s2.py \
-      --aois oslo --models s2off_centre_m3s3_bf --seeds 5
-  ```
-
-  Fixing geo itself is still the real repair.
+- **geo's torch is now 2.11.0+cu128 (2026-10-07), so the GPU works again.** The
+  card is an RTX Pro 6000 Blackwell (**sm_120**); geo's old torch 2.5.1+cu121
+  covered sm_50–sm_90 only and `infer_s2.py` died on the first op with *"no
+  kernel image is available"*. It was upgraded in place with
+  `pip install --no-cache-dir --upgrade torch torchvision --index-url
+  https://download.pytorch.org/whl/cu128` (set `TMPDIR` off `/tmp` and `/home`
+  — the 820 MB wheel fills both). The reproduce command above works as written:
+  a 5-seed Oslo run is ~20 s. The separate cu128 venv (`phoenix-test`) is gone.
+  `torchsort` is built against the old torch and no longer imports; nothing in
+  `src/` uses it.
 - **Never rewrite a large parquet at its existing path.** `/data/P-Prosjekter2`
   is CIFS. Rewriting `s2_features_habloss_recover.parquet` in place left the path
   permanently unreadable — `open`/`stat`/`unlink` all return EIO while `ls` still
@@ -202,6 +194,34 @@ supervision, guided filtering, dot/normalised-difference features).
   class, so not one instance of the commissioned transitions. Check both before costing an
   extraction. `src/probe_s2gaia.py` settles it over HTTP Range without
   downloading the 92 GB archive, which is the reusable trick.
+  **§AB closes SwissCrop25** (HF `EOA-team/SwissCrop25`) and is the other half
+  of the rule: it clears every bar S2GAIA failed — georeferenced on
+  **EPSG:32632 at 10 m**, the deployed raster's own grid, pixel-aligned across
+  2019–2025, fractional cover that reproduces our majority-of-a-pixel labelling
+  unit — and is still negative, because its non-crop frame is a **swissTLM3D
+  base map**: over six years the Artificial share moves +56 px in 1.34 M while
+  340 px move the *wrong way*, so ~85% of its `-> Artificial` events are map
+  edits. Its real signal is `Grassland <-> Arable Land` crop rotation, which is
+  `Cropland -> Cropland` here. A register records what is farmed; developed land
+  *leaves* it rather than changing class. **Two method rules from AB**: fix the
+  pixel set before comparing year pairs — the confounded form of that test claims
+  8.45x accumulation on data whose built-up class is flat (`--stage consistency`,
+  never `--stage gap`); and a **kerchunk index is a random-access map** to an
+  archive too big to fetch (4.76 TB probed with ~1 GB of Range reads, one read
+  per tile because a tile's entries are contiguous).
+  **§AC then ran SwissCrop25 as a *state* pool anyway** — AB's verdict is about
+  transitions, and a base map is a poor change record but an ordinary state
+  label, so the state question was run rather than inferred. Also **negative**:
+  11,910 rows (within 4% of LUCAS), 20 and 50 folds, 5 seeds, and it **ties its
+  own density control** (−0.0016 at 46/100 folds, +0.0017 at 125/250) — worth
+  what duplicating GLanCE's existing rows in the same block is worth — while
+  returning **63% of RECOVER's Cropland as Nature**, against LUCAS's 66%. Two
+  unrelated European products failing identically is the strongest evidence yet
+  that the Cropland/Nature boundary is **ours**, not theirs. AC3 is the new part:
+  the grassland mapping is an arm on *identical rows*, worth +0.05 internally
+  (Nature beats Cropland) and still negative in the union — and **dropping the
+  ambiguous class is the worst arm of all** (82% of Cropland read as Nature), so
+  on this boundary an ambiguous class is load-bearing.
 - `PATCH_SAMPLING.md` → `ACTIVE_LEARNING.md` — the labelling campaign.
   `PATCH_SAMPLING` sizes round two at ≈1,250 patches; `ACTIVE_LEARNING` is the
   design **plus sections AL0–AL5**, the replay lab (`src/al_lab.py`, 25 arms,
@@ -462,6 +482,85 @@ supervision, guided filtering, dot/normalised-difference features).
   after switch-on and that is correct. **AL13.4's "on the map:" read-out is
   removed** by the user's call — the diagnosis was right, the remedy was one
   thing too many; the exclusivity stays.
+- `LABEL_POLICY_RESEARCH.md` — how to turn the double-read audit and round one
+  into training labels, tested on the **four-class Nature ensemble**
+  (`infer_nature4.py`, read at nine and four classes), 15 seeds, fixed test
+  labels. **No label policy moves either read**: agreement filters cost the rare
+  nine-class transitions (S6 −0.014), grouping and vote weights are flat. Its
+  one large effect — `Artificial -> Cropland` 0.02 → 0.30 under "single-label
+  points at 0.5" — is **class weighting**, proven by a 2×2 (W1um reproduces it
+  with no agreement information, U50cm kills it with the class mix held).
+  Dosed on its own, `A->C` x2.5 (**W1ac25**) takes it to F1 0.53 / AP 0.46 with
+  every other class and the four-class read flat, beats the O3 cost gate and
+  composes with it. **It replicates on a fresh seed block** (+0.059 macro-9,
+  15/15) and is the candidate, awaiting the user's map read:
+  `infer_nature4.py --arm 20261118b/W1ac25` (S0 through `--arm` reproduces
+  `nature4_20261012_120317` pixel for pixel) puts ~2.5% of `xian_slide4` and
+  0.03% of Oslo into `A->C`, mostly out of `C->C`, self-IoU ~0.8. The same dose on
+  `Cropland -> Nature` is **negative** — a recall/precision trade with no AP rise
+  that costs four-class gain F1 0.01–0.05. `fit(sample_weight=, known=)` carries row weights and a known-level mask
+  through every loss term; the ensemble's gate is Nature change (loss/gain) vs
+  not, so `Cropland -> Artificial` is on the stable side.
+- `EXTERNAL_POOLS.md` — section XP: every tested external dataset (EU land take,
+  the LUCAS panel, WSF old cells, Tyukavina) added to W1ac25 one
+  (pool, class) cell at a time, under the harm rule at 15 seeds. **Stable
+  Cropland/Nature cells fail from every pool, even mix-neutral**; this is the
+  boundary conflict again. Passing cells **do not compose** when each keeps its
+  own dose (C11: loss −0.017), because the cost tracks a class's total added
+  weight. **`Cq11_05`**, with one budget per class at 0.05, is the only
+  composition that passes. It costs −0.004 macro-4 and buys 1.9 points of global
+  coverage, mostly built-up. Coverage (`src/coverage_metric.py`, independent
+  sample s1): 10.0% of land is uncovered; all 28k external rows bring that to
+  7.7%. The remainder is water/ice and desert/bare/mountain, where no pool has
+  rows.
+  **XP5/XP6**: the failed stable cells at `known = 0` (gate only):
+  - Stable Nature passes.
+  - Stable Cropland still fails, so that conflict is about change (regrowth that
+    a register still records as farmed), not the class definition.
+  - `Cq11_05G50` (Cq11_05 plus gate-only stable Nature) scores best: macro-9
+    +0.004, 9-class clean accuracy +0.010.
+  - But on uncovered patches it moves the map beyond the seed floor: Colorado
+    10% N→N becomes A→A. Cq11_05 stays inside the floor except on Altiplano
+    (−28% Nature loss).
+  - Patch AOIs are `cov_p00xx` in `infer_nature4.EXTRA_AOIS`.
+  - **The CIFS share is case-insensitive**: arm names that differ only in case
+    (`Cq11_05G`/`Cq11_05g`) are the same file.
+  **XP7** (the user's map read): Arizona `cov_p0026` loss is all false.
+  - Hard negatives from it (`build_hard_negatives.py`, 480 rows) at **weight
+    0.1 on W1ac25 (`H_a10_W1ac25`)** pass, erase it (48k → 10 px), and stay at
+    the seed floor elsewhere.
+  - At weight 1 they fail. On Cq11_05 they fail at every dose.
+  - Cq11_05's Altiplano loss cut removed *correct* loss, so the external pools
+    are out of the candidate.
+  - River banks and missed small changes go through `--polygons` marks.
+  **XP8** (more map reads): the **new best is `H_p47ra05` served with
+  `infer_nature4.py --sharpen 1.0`** (read the `*_sharp.tif` maps).
+  - The model is `H_a10_W1ac25` plus user-judged false change from random
+    patches p0004 and p0007, the latter a bare river bed, each at weight 0.05.
+  - `--sharpen` is a stable-only unsharp decode: `A->A` <-> `N->N` swaps only,
+    change pixels never touched. An unrestricted one inflates change by 25–47%.
+  - ZCA whitening of AlphaEarth is negative, worse when calibrated on
+    confident rows.
+  - Hard-negative rows fix only their own landscape: p0011's river is cosine
+    ~0.4 from p0007's (`src/embedding_similarity.py`). Each added patch costs a
+    little gain and `A->A`.
+- `WSF_POOL.md` — the WSF Tracker (source.coop `mindearth/wsf`) as an automatic
+  `-> Artificial` pool. **Negative**: −0.036 change-F1 and −0.119 stable built-up
+  recall (5/5), and −0.025 below its own density control. ~40% of WSF "onsets"
+  are read by the deployed model as already built in 2018 (WSF catching up at
+  settlement edges). WSF stores only the first-detection epoch, so it can never
+  supply `Artificial -> *`. Human-candidate use (1a) is still open. **W5: WSF
+  built-by-2018 as stable `Artificial -> Artificial` is the first non-negative
+  arm**. **W6** (after an external review, fresh draws, controls matched per dose):
+  onsets are closed (even filtered: −0.013/−0.024 change-F1 at 560/1,120 rows/fold);
+  stable cells replicate as a **ratio lever**: +0.034 built-up recall and −0.019
+  built-up read as vegetation at ~560 rows/fold (5/5), change-F1 and 9-class macro
+  flat, paid by +0.008 vegetation read as built-up (5/5); it saturates there and
+  turns over at 2,241. Compare with Mondrian conformal before anything moves. Sentinel-2 extraction: keep `--cache-dir` OFF the CIFS drive (36x)
+  and ≤ 16 workers (Element 84 bans at 128); CDSE is 2018-inconsistent with the
+  base table (reprocessed N0500) and ~20 s per window.
+  `fit(..., fine_known=)` (merged2-only rows) and `src/aef_points_sourcecoop.py`
+  (AlphaEarth at points from source.coop, parity-checked) came out of it.
 - The two stable-class map errors — mountains read as `Artificial -> Artificial`,
   wetlands as `Cropland -> Cropland` — are diagnosed in `ACTIVE_LEARNING.md`
   §AL-T. **The mountain one is a bare-ground error, not a slope error**: the

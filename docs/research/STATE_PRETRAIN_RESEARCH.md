@@ -994,6 +994,19 @@ $P -m statepre.run --datasets glance_lucas_endpoints --archs mlp \
 $P -m statepre.run --paired glance_lucas_endpoints glance_endpoints \
                    --archs mlp --n-folds 20 --by-region
 
+# section AC: SwissCrop25 as a state pool. Build once (~15 min of ranged reads
+# over the HF label tars, then one EE extraction), then read at BOTH fold counts.
+# NOTE the geo env's torch cannot drive this GPU (sm_120); use the cu128 venv.
+$P build_state_labels.py --sources swisscrop --swiss-tiles 6000 \
+                         --swiss-per-group 3000 --max-block-rows 2000
+G=/home/geethen.singh/.pixi/envs/geo; Q=/home/geethen.singh/.cache/phoenix-test/venv/bin/python
+PROJ_DATA=$G/share/proj PROJ_LIB=$G/share/proj GDAL_DATA=$G/share/gdal \
+$Q -m statepre.run --datasets swiss_crop swiss_nat swiss_drop \
+                   glance_swiss_crop_endpoints glance_chdup_endpoints \
+                   --archs mlp --seeds 5 --n-folds 20
+$Q -m statepre.run --paired glance_swiss_crop_endpoints glance_chdup_endpoints \
+                   --archs mlp --n-folds 20 --by-region --region-pool swisscrop
+
 # section X: hcropland30. Extract once (2020, ~10 min), then read at BOTH fold
 # counts -- X2 is that the sign is a property of the holdout radius.
 $P build_state_labels.py --sources hcropland --max-block-rows 500 --max-workers 12
@@ -1061,15 +1074,437 @@ arrives as a bigger pool *file*. `block_id` rides along because
 is what keeps the endogenous arms — they *are* RECOVER plots — out of the
 held-out block.
 
+## AA — S2GAIA, and why a multi-year 10 m label set supplies no change (2026-09-07)
+
+`src/probe_s2gaia.py`. Zenodo 21883467, doi:10.5281/zenodo.21883467 — 34,030
+Sentinel-2 patches over Greece, 256x256 at 10 m, 28 spectral-temporal channels
+(7 bands x 4 seasons) per year for 2017–2024, dense pixel labels on 22 classes.
+It advertises exactly this project's shape: multi-year, pixel-dense, 10 m, with
+change detection named in its own abstract. **It is unusable here, for two
+independent reasons, and neither is a tooling problem.**
+
+The record is one 92 GB zip against ~22 GB of free disk, so none of this was
+established by downloading it. Zenodo honours HTTP Range and the archive is
+ZIP64: the central directory is 9.5 MB and two requests, and the mask entries
+are **contiguous per year**, so one ~15 MB ranged read per year lifts every
+label in the dataset — 112 MB against 125 GB of imagery never touched. That
+technique is the reusable part of this entry.
+
+### AA1 — there is no georeferencing, so the deployed model cannot be run at all
+
+No metadata file, no sidecar, no zip comment; the `.npy` headers carry `descr`,
+`fortran_order` and `shape` and nothing else. The published dataset page adds
+nothing. There is no tile id, no CRS, no corner coordinate, anywhere in the
+release.
+
+**The authors' own code confirms it**, which is where this stops being an
+inference (`github.com/eugeniapapathe/S2GAIA`, the reference implementation):
+
+* `s2gaia/data/raster_io.py`: *"The dataset is stored as `.npy` (NOT GeoTIFF),
+  so there is no CRS/transform."*
+* `s2gaia/data/manifest.py`: the manifest schema has exactly the columns that
+  would locate a patch — `tile`, `row_offset`, `col_offset`, `crs`,
+  `transform_hash` — and every one is written as `""` with the comment *"Geo
+  columns are kept for schema stability but are null for this dataset (.npy has
+  no CRS/transform/offsets)."*
+* `s2gaia/data/splitting.py`: *"The S2GAIA .npy patches carry no spatial
+  metadata, so sub-year spatial grouping is impossible."* — which is why their
+  released split is random rather than spatial.
+
+That last one is worth carrying beyond this section: their benchmark split is
+random over `patch_id`, and `patch_id` embeds the year. Since the same locality
+recurs every year (that is what AA2's hash matching proves), the same ground is
+on both sides of their train/validation line. Published S2GAIA accuracies are
+leaked upward and are not a baseline to quote.
+
+`s2off_centre_m3s3_bf` is served `deploy="aef_only"` and its AlphaEarth block is
+read out of rasters **by geographic bounds** (`rasterio.warp.transform_bounds`,
+`windows.from_bounds` in `infer_s2.py`). A patch with no coordinates cannot be
+given an AlphaEarth vector. This is not "expensive" or "approximate" — there is
+no input to construct, and the same applies to every pool in sections V and X,
+all of which are GEE extractions keyed on a point.
+
+Note what this also rules out: the 78-column detail tower looks reachable, since
+S2GAIA ships B02/B03/B04/B08/B8A/B11/B12 and all seven of `CHANNELS_BASE`
+(blue, green, red, NIR, NDVI, NDWI, brightness) are derivable from them — but
+built fraction at five radii is an external product read by location, and the
+detail tower is off at serving anyway (S16–S18). There is no coordinate-free
+entry point into this model.
+
+### AA2 — the annotation is static; the only inter-year change is fire
+
+96.4% of 2018 masks appear **byte-identically** somewhere in 2024, and 96.2% do
+even across the 2017→2024 gap. Patch ids are per-year and the counts differ
+(4,331 in 2018, 4,387 in 2024), so alignment is recovered from unique mask
+hashes: anchors forced strictly increasing, gaps interpolated only where the
+offset matches at both ends. 4,263 of 4,331 patches align.
+
+Differencing the aligned years:
+
+| | |
+|---|---|
+| pixels changing class 2018→2024 | 1,732,158 of 279.4 M = **0.62%** |
+| patches with any changed pixel | **88** of 4,263 |
+| transitions observed | `X -> 22`, and only that |
+| pixels moving between two classes neither of which is 22 | **1** |
+
+Class 22 is `burned_areas` (confirmed against the repo's
+`data/metadata/classes.yaml`), and it is the **annual** burn, not a cumulative
+one: 2.95% of pixels in 2021 and 2.93% in 2023 — the Evia/Attica and Evros fire
+seasons — and ≤0.17% in every other year. The six largest transitions are
+`sparsely_vegetated_areas`, `natural_grasslands`, `dense_sclerophyllous_
+vegetation`, `broad_leaved_forest`, `permanent_agricultural_land` and
+`coniferous_forest`, each going to `burned_areas`.
+
+The multi-year structure is therefore one frozen land-cover map plus a burn
+overlay, and the sharpest way to state what that costs us is a direct count.
+The taxonomy has five built classes — `dense_urban_fabric`,
+`sparse_urban_fabric`, `industrial_and_commercial_units`,
+`road_asphalt_networks`, `photovoltaic_units`. Pixels entering any of them
+between 2018 and 2024:
+
+> **0**, of 279.4 M.
+
+No urbanisation, no new road, not one new photovoltaic unit — despite the
+release advertising national PV locations as one of its sources; class 21 is
+annotated once and never moves. The only pixels *leaving* a built class (42,678)
+leave by burning. So S2GAIA supplies **zero** examples of `Nature -> Artificial`
+and `Cropland -> Artificial`, and by the same token nothing for the two reverse
+classes: none of the four commissioned transitions
+(`twotower_lab.FOCUS_TRANSITIONS`) occurs in it even once.
+
+The verdict does not rest on the alignment being correct — it is *checked* by
+it. A wrong alignment pairs unrelated patches and scatters mass across the 22x22
+matrix. What comes back is a single column. A misalignment cannot produce that.
+
+### Section AA verdict
+
+**Negative on both asks, and closed.** Not a change pool: it has one kind of
+change and our legend does not see it. Not a state pool: even setting aside that
+it cannot be geolocated, it would be a Greece-only regional pool read against
+the standing V1 result, where a Europe-wide one failed on a legend offset that
+no reweighting, density control or fold count recovered — and V1's LUCAS at
+least had coordinates and 337,854 points across 8 blocks.
+
+Worth recording as the one thing that *would* have value if the authors publish
+geometry: the ~200 burned patches of 2021 and 2023 are curated annual fire
+perimeters paired with before/after Sentinel-2 at 10 m, which is a real
+disturbance-detection asset for a project about habitat loss — a different model
+from the deployed transition one, and scope the user would have to open
+deliberately. Geolocating them is not hopeless either (EFFIS publishes those two
+seasons' perimeters and both fires are enormous and distinctive), but it is a
+registration project of its own and it buys a fire dataset, not a transition one.
+
+
+## AB — SwissCrop25, and a dataset that clears every bar but the one that matters (2026-09-08)
+
+`src/probe_swisscrop25.py`. `huggingface.co/datasets/EOA-team/SwissCrop25`,
+arXiv 2608.09497 (Agroscope, TerraBytes II @ ECCV 2026) — a national Swiss
+benchmark: Sentinel-2 time series (10 bands, 10 m), daily GDD, and parcel-level
+labels for seven seasons **2019–2025**, 12.6 M labelled parcel-years over
+163,185 cubes of 128×128, on 73 crop + 5 non-crop classes with an 8-class top
+level (`Crop_Label_lv3`). Two of those eight are `Built-up` and `Arable Land`,
+so the taxonomy *can* express the commissioned transitions. The question asked
+was whether its class transitions help. **They do not, and the reason is worth
+recording because this dataset fails at a later stage than S2GAIA did.**
+
+The whole verdict rests on ~1 GB of HTTP Range reads against a **4.76 TB**
+repository, none of it downloaded. Each year ships a **kerchunk** index
+(`labels/{year}.tar.json`, 27–69 MB) mapping every zarr key to a
+(tar, offset, length) triple. A tile's entries are *contiguous* in the tar, so
+one ranged read per tile-year lifts the whole cube — ~22× fewer requests than
+per-chunk fetching, which is also the difference between finishing and being
+429'd off the host. That is the AA trick again, and it generalises: **a kerchunk
+index is a random-access map to any archive that is too big to fetch.**
+
+### AB1 — it is georeferenced, on this project's own grid
+
+Unlike S2GAIA this bar is cleared outright, and comfortably. Every tile carries
+`lat` and `lon` coordinate arrays; `lnf_code/.zattrs` names
+**`grid: EPSG:32632`**; the coordinates are exact multiples of 10 m
+(`lat 5120940 … step -10`, `lon 262620 … step 10`). That is the same CRS, the
+same resolution and the same origin convention as the deployed raster and as
+`src/label_cell.py`. An AlphaEarth vector could be built for any pixel here.
+The label cube is `(band, 128, 128) float32` where `band` lists the LNF codes
+present and the value is that code's **fractional cover** of the 10 m pixel, so
+an arg-max at fraction ≥ 0.5 reproduces this project's own labelling unit
+(majority cover of one Sentinel-2 pixel, AL11/AL12). The tile grid is fixed and
+pixel-aligned across years — 10,402 tiles common to 2019 and 2024 — so
+differencing needs no matching step, where AA needed a mask-hash alignment.
+
+**Everything about the extraction is easy. The content is what fails.**
+
+### AB2 — the non-crop frame is a base map, and it is frozen
+
+Every non-crop code is **swissTLM3D** (codes 19xx), the Swiss national
+topographic landscape model, backfilled around the declared agricultural
+parcels. `Built-up` is roads (1921), railway (1922), buildings (1923), sports
+fields (1924), dams, traffic and usage areas. Of 11 Built-up codes, 9 are
+swissTLM3D; the crop and grassland classes are 100% farmer declarations, 0%
+base map.
+
+On **1,336,745 pixels labelled in every one of 2019/2023/2024/2025** (120 tiles,
+`--stage consistency`), the Artificial share does not move:
+
+| year | Artificial share | px |
+|------|-----------------:|---:|
+| 2019 | 3.3221% | 44,408 |
+| 2023 | 3.3222% | 44,410 |
+| 2024 | 3.3291% | 44,501 |
+| 2025 | 3.3263% | 44,464 |
+
+Net **+56 pixels in six years**, and the movement is symmetric: 396 pixels enter
+Artificial over 2019→2025 and **340 leave it**; 2024→2025 is net *negative*
+(71 in, 108 out). Land does not un-build at 86% of the rate it builds. Only 788
+pixels of 1.34 M ever change Artificial state at all. So ~85% of every "into
+Artificial" event in this dataset is a **map edit**, and a pool of `-> Artificial`
+examples drawn from here would be mostly mislabelled.
+
+**The methodological trap is worth more than the verdict.** The *naive* form of
+this test — `--stage gap`, one co-labelled mask per year pair — reports change
+accumulating handsomely with the gap (55.6 per million at a 1-year gap, 797.6 at
+6 years, **8.45×** for a ≥5× longer gap) and reads as a real physical process.
+It is confounded: each pair scores a different denominator on a different pixel
+subset. It is caught by arithmetic, not by intuition — it reports 2019→2025 at
+nearly *twice* 2019→2024 plus 2024→2025, which no monotone process can do. On
+one fixed pixel set the additivity closes (362 + 71 = 433 vs 396 direct) and the
+accumulation disappears. **Both stages are kept in the script on purpose**: `gap`
+is the one that misleads, `consistency` is the one that answers, and the
+difference between them is the method. Any future "does this dataset carry
+change" probe must fix the pixel set before it compares two year pairs.
+
+### AB3 — the change that IS there is crop rotation, and the commissioned pairs are empty
+
+Over 2019→2024, 1.9% of lv3-labelled pixels change class — a real, large signal
+— and **two thirds of it is `Grassland ↔ Arable Land`**, ley rotation inside the
+agricultural register. In this project's legend that is `Cropland -> Cropland`:
+a stable class, invisible to `change_f1`, and not commissioned.
+
+The four commissioned transitions, per million co-labelled pixels (120 tiles,
+1.34 M px), with Grassland mapped both ways:
+
+| transition | Grassland→Cropland | Grassland→Nature |
+|---|---:|---:|
+| `Nature -> Artificial` | 136.5 | 298.4 |
+| `Cropland -> Artificial` | 202.9 | 41.0 |
+| `Artificial -> Nature` | 177.6 | 200.7 |
+| `Artificial -> Cropland` | **23.1** | **0.0** |
+
+`Arable Land` and `Built-up` barely exchange pixels in either direction — 31 px
+of 1.34 M for `Artificial -> Cropland`, 0 under the other mapping. And by AB2,
+~85% of what is there is map churn.
+
+**Land that is actually developed does not become Built-up here — it leaves the
+agricultural register** and reverts to fill value 0. That churn is real
+(12,660 px left, 245,584 entered over 2019→2024 — the latter mostly the dataset's
+own coverage growth, since 2019–2020 are documented as incomplete) and it is
+**352× every Artificial transition combined**. An unlabelled pixel is not a
+transition label, so the one place real land take might hide carries no class.
+
+### AB4 — the Grassland row is the LUCAS failure mode, quantified
+
+20 declaration codes — intensive/extensive/less-intensive meadow, pasture,
+alpine pasture, ley, litter meadow — have no clean home in a three-class legend.
+Mapping Grassland to Cropland gives **502,618** Cropland pixels; mapping it to
+Nature gives **219,775**. **56% of the Cropland mass is decided by that one
+arbitrary choice**, which is precisely why V1's LUCAS was negative (66% of
+RECOVER's Cropland came back as Nature). This is the same boundary the whole
+section keeps arriving at, now visible in a second independent European product:
+the ambiguity is not LUCAS's defect, it is the legend's.
+
+### AB5 — the verdict, and the two things that would have to be true
+
+**Negative for the transition task**, and — unlike AA — negative on content
+rather than on plumbing. Also note two frame mismatches that would matter even
+if the content were good: the deployed model's endpoints are **2018 and 2024**
+and this dataset starts in **2019**; and it is Switzerland only, against a
+Norwegian study area, which is a longer reach than LUCAS's already-failed one.
+
+It is not worthless — it is a genuinely good *crop-rotation* benchmark on a
+clean grid, and if this project ever grows a crop-type or a within-Cropland
+question, it is the first place to look. For the commissioned transitions it
+supplies nothing. Two things would have to become true before it is worth
+re-opening: the non-crop frame would have to be an annual observation rather
+than a swissTLM3D backfill, and the register would have to record *why* a parcel
+left rather than dropping it to fill value 0.
+
+**The reusable rule, now on two datasets:** a candidate must be checked for
+georeferencing *and* for whether its multi-year labels encode observed change —
+and AA and AB fail on opposite halves. S2GAIA had change semantics that were
+nearly frozen and no coordinates; SwissCrop25 has perfect coordinates and a
+frozen frame. Check both, on a fixed pixel set, before costing an extraction.
+
+
+## AC — SwissCrop25 as a *state* pool: the LUCAS result, reproduced with the legend axis measured (2026-09-08)
+
+Section AB closed SwissCrop25 for **transitions**. That verdict does not carry
+over to this phase and was not assumed to: a state pool needs one date and one
+class per location, which a declaration register plus a topographic base map
+supplies perfectly well, and AB1 established that the labels are georeferenced on
+this project's own grid. So the pool was built and run, on V1's protocol, as the
+question deserved. **It is negative, for the same measured reason as LUCAS, and
+the run adds one thing V1 could not: the legend boundary is an explicit arm
+rather than a diagnosis after the fact.**
+
+### AC0 — the pool, and why it is the right comparison to LUCAS
+
+`build_state_labels.py --sources swisscrop` (new), drawing from the 2022 season:
+**11,910 rows** against LUCAS's 12,360 — within 4%, which makes this close to a
+like-for-like restatement of V1 on a different region and a different legend.
+Three sampling decisions are load-bearing and are documented in
+`swisscrop_points`:
+
+* **Spread over tiles, not within them** — 6,000 separate 1.28 km cubes, at most
+  3 points per group per cube, ≥ 8 px apart. A pool drawn from a few cubes would
+  be correlated rows dressed as a sample.
+* **Homogeneous 3×3 or nothing**, on lv3, with cover ≥ 0.75. This is a real
+  filter: only **11.3%** of raw built-up pixels survive it, because swissTLM3D's
+  roads and railways are mixed pixels at 10 m rather than built-up ones. Built-up
+  is the binding constraint at ~0.5 usable px per tile — the other three groups
+  saturate long before it.
+* **Grassland is not resolved at build time.** The parquet carries `lv3` and
+  `group`, and `statepre.data.load_swiss` derives the state, so `swiss_crop` and
+  `swiss_nat` are the **same 11,910 rows with one column rewritten** — no
+  resampling, no re-extraction, identical geography and count. AB4 measured that
+  56% of the pool's Cropland mass turns on that choice, so it is the experiment,
+  not a detail of it.
+
+**Switzerland is one block and, at 20 folds, one fold.** LUCAS reached 8 of 83
+blocks; this reaches **1**, and `in_swisscrop` is 7 of 100 folds against LUCAS's
+16. Only 2 RECOVER plots fall inside Switzerland. The regional read is therefore
+*thinner* here than in V1, and nothing below leans on it.
+
+### AC1 — the numbers, at 20 folds and 50
+
+`mlp`, `llto`, `fold_ref=reference`, 5 seeds, seed-averaged.
+
+| arm | rows | `t1_all` | `t1_changed` | `t1_stable` | `cropland_as_nature` |
+| --- | --- | --- | --- | --- | --- |
+| `glance_endpoints` (U3's winner) | 25,946 | **0.7625** | 0.6029 | 0.7739 | **0.1709** |
+| `glance_swiss_crop_endpoints` | 37,856 | 0.7625 | 0.6023 | **0.7746** | 0.1805 |
+| `glance_chdup_endpoints` (control) | 37,856 | 0.7624 | **0.6160** | 0.7717 | 0.1828 |
+| `glance_swiss_nat_endpoints` | 37,856 | 0.7606 | 0.6019 | 0.7726 | 0.1699 |
+| `endpoints` | 12,828 | 0.7580 | 0.6144 | 0.7658 | 0.1986 |
+| `swiss_crop_endpoints` | 24,738 | 0.7548 | 0.6156 | 0.7630 | 0.2305 |
+| `swiss_nat_endpoints` | 24,738 | 0.7540 | 0.6164 | 0.7614 | 0.2013 |
+| `swiss_nat` alone | 11,910 | 0.5614 | 0.4770 | 0.5530 | 0.4517 |
+| `swiss_crop` alone | 11,910 | 0.5115 | 0.4393 | 0.5074 | 0.6341 |
+| `swiss_drop` alone | 8,910 | **0.4934** | 0.3920 | 0.5028 | **0.8165** |
+
+Paired, `--by-region --region-pool swisscrop`:
+
+| comparison | folds | all | `elsewhere` | `in_swisscrop` |
+| --- | --- | --- | --- | --- |
+| `glance_swiss_crop_endpoints` − `glance_endpoints` | 20 | −0.0026, 43/100 | −0.0029, 41/93 | +0.0009, 2/7 |
+| | 50 | −0.0006, 112/250 | −0.0008, 110/244 | +0.0078, 2/6 |
+| `glance_swiss_nat_endpoints` − `glance_endpoints` | 20 | −0.0037, 42/100 | −0.0041, 40/93 | +0.0005, 2/7 |
+| **− `glance_chdup_endpoints`** (control) | 20 | −0.0016, 46/100 | −0.0017, 43/93 | −0.0001, 3/7 |
+| | 50 | +0.0017, **125/250** | +0.0019, 123/244 | −0.0056, 2/6 |
+| `swiss_crop_endpoints` − `endpoints` | 20 | −0.0041, 39/100 | −0.0047, 36/93 | +0.0037, 3/7 |
+| | 50 | −0.0076, 109/250 | −0.0078, 108/244 | +0.0009, 1/6 |
+
+**The control line is the verdict.** `glance_chdup_endpoints` resamples GLanCE's
+own rows inside Switzerland's block up to the Swiss pool's count — same rows
+added, no new labels. Against it SwissCrop25 is −0.0016 at 46/100 folds and
++0.0017 at **125 of 250** folds, which is a coin flip to three digits. Eleven
+thousand nine hundred and ten points drawn from a national cadastre, on this
+project's own grid, are worth exactly what duplicating GLanCE's existing rows in
+the same block is worth. That is X's result in a new region, and it holds at both
+holdout radii — so it is not the fold-geometry artefact section X2 warns about.
+
+On the endogenous pool it is plainly harmful (−0.0041 at 20 folds, −0.0076 at
+50), and the `elsewhere` column carries every aggregate, exactly as in V1a.
+
+### AC2 — the mechanism is the same one, and it is bigger here
+
+Pooled out-of-fold over 5 seeds, 30,843 scored rows, row-normalised
+(`statepre.run --confusion`):
+
+```
+swiss_crop     accuracy=0.5626  macro_f1=0.5120
+truth \ pred    artificial    cropland      nature    recall
+artificial      5,357  67%    243   3%   2,445  30%   0.666
+cropland        1,735  19%  1,687  18%   5,922  63%   0.181
+nature          2,183  16%    964   7%  10,307  77%   0.766
+
+swiss_nat      accuracy=0.5901  macro_f1=0.5618
+truth \ pred    artificial    cropland      nature    recall
+artificial      6,185  77%    285   4%   1,575  20%   0.769
+cropland        2,381  25%  2,742  29%   4,221  45%   0.293
+nature          3,316  25%    865   6%   9,273  69%   0.689
+
+swiss_drop     accuracy=0.5689  macro_f1=0.4939
+truth \ pred    artificial    cropland      nature    recall
+artificial      4,638  58%     88   1%   3,319  41%   0.577
+cropland          668   7%  1,050  11%   7,626  82%   0.112
+nature          1,323  10%    271   2%  11,860  88%   0.882
+```
+
+**SwissCrop25 returns 63% of RECOVER's Cropland as Nature, and LUCAS returned
+66%.** Two independent European products, drawn by different institutions for
+different purposes, land on the same boundary in the same place. V1b called that
+the signature of a coarser legend rather than of noisy labels; a second instance
+with an entirely different provenance is the strongest evidence yet that the
+boundary is **this project's**, not theirs.
+
+And it propagates the same way. Adding LUCAS moved the union's
+`cropland_as_nature` from 0.1715 to 0.1797; adding SwissCrop25 moves it from
+**0.1709 to 0.1805** — the wrong way, by almost exactly the same amount, on the
+exact boundary the change-F1 ceiling sits on.
+
+### AC3 — what is new: the legend axis, priced
+
+V1 diagnosed the legend after the fact. Here it is an arm, on identical rows:
+
+* **`swiss_nat` beats `swiss_crop` by +0.0499 `t1_all`** (0.5614 vs 0.5115) and
+  halves `cropland_as_nature` (0.4517 vs 0.6341). Reading managed grassland as
+  Nature is the better of the two readings **by a wide margin** — wider than most
+  differences this ledger has argued over.
+* It is still not good enough to survive the union: `glance_swiss_nat_endpoints`
+  is −0.0037 against `glance_endpoints`, *worse* than the cropland reading's
+  −0.0026. A pool can be much better internally and no more useful.
+* **`swiss_drop` is the worst arm in the table** (0.4934, `cropland_as_nature`
+  **0.8165**). Removing the ambiguous rows removes 25% of the pool and sends 82%
+  of RECOVER's Cropland to Nature. The ambiguity cannot be dodged by deleting it,
+  because grassland is not noise between the two classes — it is most of what
+  distinguishes them in an agricultural landscape.
+
+That last line is the transferable one. **On this legend boundary, an ambiguous
+class is load-bearing: dropping it is worse than mapping it wrongly.**
+
+### AC4 — verdict
+
+**Negative, and it closes the dataset axis a second time.** SwissCrop25 is a
+denser, cleaner, better-georeferenced pool than LUCAS, drawn from a national
+cadastre onto this project's own grid, and it lands in the same place: worth what
+duplicating existing rows is worth, harmful to the endogenous pool, and pushing
+`cropland_as_nature` the wrong way. V1's conclusion was that the bottleneck is
+the Cropland/Nature legend rather than the pool; AC is the confirmation that
+prediction earns, because it was made before this pool existed and this pool was
+built to be as favourable as a public product gets.
+
+The one thing that would change the reading is the one V1 already named and this
+section can now price: a **legend-harmonised** European pool. AC3 shows the
+harmonisation is worth +0.05 internally and is not a matter of taste — but also
+that neither available mapping transfers, so the harmonisation would have to be
+done against RECOVER's own definition, which is a labelling task on the
+Cropland/Nature boundary. That ask is unchanged and should still be spent on
+RECOVER's own plots first.
+
+
 ## Status
 
 **The dataset axis is closed. Two recommendations are ready to test downstream.**
 
-Sections U1–U3, V and X have now tried, on this phase's own LLTO read, every pool
-the project has access to: year augmentation (negative as rows, neutral as a
+Sections U1–U3, V, X, AA and AB have now tried, on this phase's own LLTO read, every
+pool the project has access to: year augmentation (negative as rows, neutral as a
 sampler), pseudo-labelled middle years (negative), GLanCE (positive, and the
 recommendation), LUCAS (negative, with the cause named) and a global cropland map
-(redundant — its own class-density control matches it at both fold counts). Four
+(redundant — its own class-density control matches it at both fold counts), and
+two public multi-year 10 m releases vetted over HTTP Range without downloading
+either (S2GAIA, AA, no georeferencing and a frozen map; SwissCrop25, AB,
+perfectly georeferenced and a frozen frame) and, in AC, the one of those two that
+was worth building anyway, run to a negative verdict on V1's own protocol. Four
 consecutive iterations — V1, V2, V3, X — came back flat or negative on the
 headline read, which is `AUTORESEARCH.md` rule 6's stopping condition: **the
 bottleneck on this phase is the Cropland/Nature legend, not the pool and not the
@@ -1171,6 +1606,31 @@ Explicitly **not** worth another run, on this evidence:
   cropland" also covers the water, ice and barren that coarse3 has no home for
   and that GLanCE explicitly drops, so the set is wrong as well as unsupported.
   A set loss would import that leak, not fix it.
+* **S2GAIA, and any release shaped like it** (AA). Two independent blockers:
+  it ships no georeferencing at all, so no pool row and no AlphaEarth vector can
+  be built from it; and its multi-year annotation is one frozen map plus an
+  annual burn overlay, with exactly one pixel in 279 M moving between two
+  non-burn classes. Check a candidate dataset for *both* before costing an
+  extraction — a dataset can be dense, 10 m, multi-year and still carry no
+  change, and the mask-hash test in `src/probe_s2gaia.py` settles it over HTTP
+  Range without downloading the archive.
+* **SwissCrop25 as a state pool** (AC). Built and run on V1's protocol at 11,910
+  rows — within 4% of LUCAS — at 20 and 50 folds, 5 seeds. It ties its own
+  density control (−0.0016 at 46/100, +0.0017 at 125/250: a coin flip), is
+  negative on the endogenous pool at both radii, and returns **63% of RECOVER's
+  Cropland as Nature** where LUCAS returned 66%. Do not rebuild it with a
+  different year, purity or grassland mapping: AC3 already ran the grassland axis
+  on identical rows, and the best of the three readings is still negative in the
+  union.
+* **SwissCrop25 for transitions, and any agricultural-register product** (AB). It clears every
+  bar S2GAIA failed — georeferenced on EPSG:32632 at 10 m, pixel-aligned across
+  years, fractional cover that reproduces our own labelling unit — and still
+  supplies no commissioned transition, because its non-crop frame is a
+  swissTLM3D base map whose Artificial share moves +56 px in 1.34 M over six
+  years while 340 px move the wrong way. A register records what is *farmed*;
+  land that is developed leaves it rather than changing class. Before costing
+  any similar extraction, run `--stage consistency`, never `--stage gap`: the
+  confounded form of that test claims 8.45x accumulation on the same data.
 * **Any further global cropland product.** X's control result is not about
   *which* map, and Z2 shows it is not about which *objective* either: a pool that
   only adds cropland rows is matched by resampling the cropland already present,

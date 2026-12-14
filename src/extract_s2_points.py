@@ -255,6 +255,10 @@ def read_scene(item, lon: float, lat: float, cache_dir: Path | None = None):
     the 10 m grid -- the mask is coarser than the imagery, which is a property
     of the product, not a shortcut.
     """
+    # A handful of catalogue items ship without an asset (seen: no `scl`); skip the
+    # scene rather than let one KeyError kill a shard-sized thread pool.
+    if any(k not in item.assets for k in (SCL_BAND, *BANDS)):
+        return None
     scl = _read_window(item.assets[SCL_BAND].href, lon, lat, PATCH // 2, cache_dir)
     if scl is None:
         return None

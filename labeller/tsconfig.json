@@ -1,0 +1,42 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "noUncheckedIndexedAccess": true,
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "typeRoots": [
+      "/home/geethen.singh/.cache/labeller-node/node_modules/@types",
+      "/home/geethen.singh/.cache/labeller-node/node_modules"
+    ],
+    "types": [
+      "vite/client"
+    ],
+    "paths": {
+      "react-map-gl/maplibre": [
+        "/home/geethen.singh/.cache/labeller-node/node_modules/react-map-gl/dist/maplibre.d.ts"
+      ],
+      "onnxruntime-web/webgpu": [
+        "/home/geethen.singh/.cache/labeller-node/node_modules/onnxruntime-web/types.d.ts"
+      ],
+      "@developmentseed/deck.gl-raster/gpu-modules": [
+        "/home/geethen.singh/.cache/labeller-node/node_modules/@developmentseed/deck.gl-raster/dist/gpu-modules/index.d.ts"
+      ],
+      "*": [
+        "/home/geethen.singh/.cache/labeller-node/node_modules/@types/*",
+        "/home/geethen.singh/.cache/labeller-node/node_modules/*"
+      ]
+    }
+  },
+  "include": [
+    "src"
+  ]
+}

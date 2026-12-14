@@ -491,10 +491,42 @@ def _save_cached_entry(path: Path, metadata: dict, entry: dict) -> None:
     torch.save({"metadata": metadata, "entry": _serialise_entry(entry)}, path)
 
 
+def _with_extra_rows(s2_path: Path, extra: tuple[Path, Path], tmp: Path):
+    """Base AlphaEarth + S2 tables with extra labelled rows appended (WSF_POOL W6).
+
+    ``extra`` is ``(aef_parquet, s2_parquet)`` with the base tables' columns and
+    ``lc_2018``/``lc_2024`` labels. Written to ``tmp``, never over /data (CIFS).
+    """
+    base = pd.read_parquet(DEFAULT_INPUT)
+    add = pd.read_parquet(extra[0])
+    add = add[[c for c in base.columns if c in add.columns]]
+    assert not set(add.PLOTID) & set(base.PLOTID), "extra rows reuse base PLOTIDs"
+    s2 = pd.concat([pd.read_parquet(s2_path), pd.read_parquet(extra[1])],
+                   ignore_index=True)
+    for c in s2.columns:
+        if c != "PLOTID" and s2[c].dtype == object:
+            s2[c] = s2[c].astype("float64")
+    a_path, s_path = tmp / "aef_plus_extra.parquet", tmp / "s2_plus_extra.parquet"
+    pd.concat([base, add], ignore_index=True).to_parquet(a_path)
+    s2.to_parquet(s_path)
+    return a_path, s_path
+
+
 def fit_models(s2_path, seed, which, n_seeds=1, cache_dir: Path | None = None,
-               use_cache: bool = True):
-    """Fit each requested recipe on every labelled plot (no CV)."""
-    frame, aef_cols = build_frame(DEFAULT_INPUT)
+               use_cache: bool = True, extra: tuple[Path, Path] | None = None,
+               tag: str = ""):
+    """Fit each requested recipe on every labelled plot (no CV).
+
+    ``extra`` appends further labelled rows to training (see `_with_extra_rows`);
+    the fitted entry is then named ``<recipe>__<tag>`` so its rasters and its
+    cache entry can never be mistaken for the deployed recipe's.
+    """
+    input_path = DEFAULT_INPUT
+    if extra is not None:
+        import tempfile
+        tmp = Path(tempfile.mkdtemp(prefix="infer_extra_"))
+        input_path, s2_path = _with_extra_rows(Path(s2_path), extra, tmp)
+    frame, aef_cols = build_frame(input_path)
     frame = frame.copy()
     frame["aef_present"] = np.float32(1.0)
     frame, s2_stat, s2_texture, s2_patch, s2_names, s2_built = attach_s2(
@@ -889,6 +921,9 @@ def fit_models(s2_path, seed, which, n_seeds=1, cache_dir: Path | None = None,
         metadata = None
         if use_cache and cache_dir is not None:
             metadata = _cache_metadata(name, spec, Path(s2_path), seed, n_seeds)
+            if extra is not None:
+                metadata["recipe"] = f"{name}__{tag}"
+                metadata["extra"] = [_file_fingerprint(Path(p)) for p in extra]
             cache_file = _cache_path(cache_dir, metadata)
             cached = _load_cached_entry(cache_file, metadata)
             if cached is not None:
@@ -924,7 +959,7 @@ def fit_models(s2_path, seed, which, n_seeds=1, cache_dir: Path | None = None,
             _save_cached_entry(cache_file, metadata, entry)
             print(f"  saved {name} seed {seed}..{seed + n_seeds - 1} "
                   f"to {cache_file}", flush=True)
-        out[name] = entry
+        out[f"{name}__{tag}" if extra is not None else name] = entry
     return out, aef_cols, s2_stat, s2_built, detail
 
 
@@ -1469,7 +1504,8 @@ async def main_async(args):
 
     models, aef_cols, s2_stat, s2_built, detail = fit_models(
         args.s2, args.seed, args.models, args.seeds, args.model_cache_dir,
-        not args.no_model_cache)
+        not args.no_model_cache,
+        (args.extra_aef, args.extra_s2) if args.extra_aef else None, args.extra_tag)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = args.output_dir / f"s2_{stamp}"
@@ -1541,7 +1577,15 @@ def main() -> None:
     parser.add_argument("--no-model-cache", action="store_true",
                         help="refit the requested seed ensemble even if a matching "
                              "artifact exists")
+    parser.add_argument("--extra-aef", type=Path, default=None,
+                        help="extra labelled training rows (AlphaEarth table with "
+                             "lc_2018/lc_2024), e.g. a WSF pool; needs --extra-s2")
+    parser.add_argument("--extra-s2", type=Path, default=None)
+    parser.add_argument("--extra-tag", default="extra",
+                        help="suffix for the fitted model's name and rasters")
     args = parser.parse_args()
+    if bool(args.extra_aef) != bool(args.extra_s2):
+        parser.error("--extra-aef and --extra-s2 go together")
     asyncio.run(main_async(args))
 
 

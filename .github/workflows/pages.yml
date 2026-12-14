@@ -1,11 +1,9 @@
 name: Deploy labelling app
 
+# RETIRED as the automatic deploy (2026-12-14): the site now publishes the labeller
+# (pages-labeller.yml). This workflow is kept unchanged as the way back -- run it by
+# hand (Actions > Deploy labelling app > Run workflow) to put the old app back.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'app/**'
-      - '.github/workflows/pages.yml'
   workflow_dispatch:
 
 permissions:

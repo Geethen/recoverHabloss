@@ -4822,3 +4822,111 @@ def test_a_closed_round_shows_completed_for_everyone(browser, server):
         assert page.text_content("#pill-progress").strip() == "✓ Batch completed"
     finally:
         ctx.close()
+
+
+# ---------------------------------------------------------------------------
+# Wayback capture dates: the bake, and a failure that is not cached (2026-11-18)
+# ---------------------------------------------------------------------------
+def _wayback_batch(baked: bool) -> dict:
+    """BATCH, with every point carrying a build_batch_wayback.py bake for the
+    two fake releases when `baked`."""
+    b = json.loads(json.dumps(BATCH))
+    b["batch_id"] = "wb001"
+    if baked:
+        for p in b["points"]:
+            p["wayback"] = {
+                "v": "wbm1", "z": 15,
+                "meta": {"20180": {"date": "2017-03-01", "precision": "day",
+                                   "band": 8, "provider": "Maxar", "res": 0.5},
+                         "20240": {"date": "2023-05-05", "precision": "day",
+                                   "band": 8, "provider": "Maxar", "res": 0.3}},
+                "local": [20240, 20180], "local_z": 15, "local_hops": 14}
+    return b
+
+
+def _open_wayback_batch(browser, base, batch, meta_handler):
+    ctx = _new_context(browser)
+    stub_config(ctx, FIXTURE_CONFIG)
+    ctx.route("**/waybackconfig.json",
+              lambda route: route.fulfill(
+                  status=200, content_type="application/json",
+                  body=json.dumps(FAKE_WAYBACK_CONFIG)))
+    ctx.route("https://example.invalid/meta/**", meta_handler)
+    ctx.route("https://example.invalid/tile*/**",
+              lambda route: route.fulfill(status=200,
+                                          content_type="application/json",
+                                          body="{}"))
+    ctx.route("**/wbbatch.json", lambda route: route.fulfill(
+        status=200, content_type="application/json", body=json.dumps(batch)))
+    ctx.add_init_script(
+        "try { localStorage.setItem('recover-labels:seen-intro','1'); } catch (e) {}")
+    page = ctx.new_page()
+    page.goto(f"{base}/label_app.html?sheetUrl=/mock&batch=/wbbatch.json"
+              f"&campaign=test-campaign&manifest=/absent.json&expert=ida",
+              wait_until="load")
+    page.wait_for_function("typeof S !== 'undefined' && S.points.length > 0",
+                           timeout=30000)
+    page.evaluate("hideLoading()")
+    page.wait_for_function("typeof map !== 'undefined' && map.loaded()",
+                           timeout=30000)
+    _fake_wayback(page)
+    return page, ctx
+
+
+def test_a_baked_point_shows_its_capture_dates_without_asking_esri(browser, server):
+    base, _ = server
+    asked = []
+
+    def meta(route):
+        asked.append(route.request.url)
+        route.fulfill(status=200, content_type="application/json", body="{}")
+    page, ctx = _open_wayback_batch(browser, base, _wayback_batch(True), meta)
+    try:
+        page.check("#wb-on")
+        page.wait_for_function(
+            "document.getElementById('wb-meta').textContent.includes('2023-05-05')",
+            timeout=10000)
+        text = page.inner_text("#wb-meta")
+        assert "2017-03-01" in text and "2023-05-05" in text, text
+        # the next point is baked too: stepping on asks Esri for nothing either
+        page.evaluate("goTo(S.i + 1)")
+        page.wait_for_timeout(500)
+        assert "2023-05-05" in page.inner_text("#wb-meta")
+        assert asked == [], asked
+    finally:
+        ctx.close()
+
+
+def test_a_failed_lookup_says_so_and_retries(browser, server):
+    """Esri failing is "lookup failed" with a Retry -- never "no imagery
+    metadata here", which is a claim about the point -- and the failure is not
+    cached, so Retry asks again and gets the date."""
+    base, _ = server
+    state = {"fail": True}
+
+    def meta(route):
+        if state["fail"]:
+            route.fulfill(status=200, content_type="application/json",
+                          body=json.dumps({"error": {"code": 500,
+                                                     "message": "boom"}}))
+        else:
+            route.fulfill(status=200, content_type="application/json",
+                          body=json.dumps({"features": [{"attributes": {
+                              "SRC_DATE": 20170301, "NICE_DESC": "Maxar",
+                              "SRC_RES": 0.5}}]}))
+    page, ctx = _open_wayback_batch(browser, base, _wayback_batch(False), meta)
+    try:
+        page.check("#wb-on")
+        page.wait_for_function(
+            "document.getElementById('wb-meta').textContent.includes('lookup failed')",
+            timeout=20000)
+        text = page.inner_text("#wb-meta")
+        assert "no imagery metadata here" not in text, text
+        assert page.locator("#wb-meta-retry").count() == 1
+        state["fail"] = False
+        page.click("#wb-meta-retry")
+        page.wait_for_function(
+            "document.getElementById('wb-meta').textContent.includes('2017-03-01')",
+            timeout=20000)
+    finally:
+        ctx.close()

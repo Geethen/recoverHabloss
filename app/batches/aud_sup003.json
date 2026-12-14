@@ -1319,6 +1319,133 @@
       ]
      }
     }
+   },
+   "wayback": {
+    "v": "wbm1",
+    "z": 15,
+    "meta": {
+     "13045": {
+      "date": "2016-04-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe GE01",
+      "res": 0.46
+     },
+     "11060": {
+      "date": "2017-07-13",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "4222": {
+      "date": "2014-03-17",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "6049": {
+      "date": "2017-07-13",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "60013": {
+      "date": "2023-11-01",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "36557": {
+      "date": "2024-08-06",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar GE01",
+      "res": 0.46
+     },
+     "25982": {
+      "date": "2022-10-16",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV03",
+      "res": 0.31
+     },
+     "44873": {
+      "date": "2022-10-16",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV03",
+      "res": 0.31
+     },
+     "11334": {
+      "date": "2016-04-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe GE01",
+      "res": 0.46
+     },
+     "14829": {
+      "date": "2016-04-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe GE01",
+      "res": 0.46
+     },
+     "8249": {
+      "date": "2016-04-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe GE01",
+      "res": 0.46
+     },
+     "1858": {
+      "date": "2016-04-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe GE01",
+      "res": 0.46
+     },
+     "12428": {
+      "date": "2023-11-01",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "32553": {
+      "date": "2023-11-01",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "52930": {
+      "date": "2023-11-01",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     }
+    },
+    "built": "2026-11-18T09:54:08+00:00",
+    "local": [
+     22869,
+     36557,
+     60013,
+     25982,
+     44873,
+     16245,
+     6049,
+     11060,
+     13045,
+     4222,
+     10
+    ],
+    "local_z": 15,
+    "local_hops": 14
    }
   },
   {
@@ -7495,6 +7622,136 @@
       ]
      }
     }
+   },
+   "wayback": {
+    "v": "wbm1",
+    "z": 15,
+    "meta": {
+     "18063": {
+      "date": "2018-01-14",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV03",
+      "res": 0.31
+     },
+     "9598": {
+      "date": "2018-01-14",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV03",
+      "res": 0.31
+     },
+     "1052": {
+      "date": "2016-01-03",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "16062": {
+      "date": "2018-01-14",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV03",
+      "res": 0.31
+     },
+     "12457": {
+      "date": "2022-11-15",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "52304": {
+      "date": "2025-04-29",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar LG03",
+      "res": 0.34
+     },
+     "45134": {
+      "date": "2021-06-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar GE01",
+      "res": 0.46
+     },
+     "11334": {
+      "date": "2016-01-03",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "14829": {
+      "date": "2016-01-03",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "8249": {
+      "date": "2016-01-03",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "1858": {
+      "date": "2016-01-03",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "39767": {
+      "date": "2022-11-15",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "12428": {
+      "date": "2022-11-15",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "32553": {
+      "date": "2022-11-15",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "52930": {
+      "date": "2022-11-15",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     }
+    },
+    "built": "2026-11-18T09:56:21+00:00",
+    "local": [
+     10842,
+     52304,
+     56450,
+     12457,
+     45134,
+     5314,
+     5359,
+     32645,
+     16062,
+     9598,
+     18063,
+     1052,
+     30195,
+     10
+    ],
+    "local_z": 15,
+    "local_hops": 14
    }
   },
   {
@@ -10493,6 +10750,143 @@
       ]
      }
     }
+   },
+   "wayback": {
+    "v": "wbm1",
+    "z": 15,
+    "meta": {
+     "14765": {
+      "date": "2014-10-24",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe GE01",
+      "res": 0.46
+     },
+     "18966": {
+      "date": "2006-01-15",
+      "precision": "day",
+      "band": 8,
+      "provider": "CNES/Airbus DS SPOT 5 satellite imagery",
+      "res": 2.5
+     },
+     "21485": {
+      "date": "2017-04-30",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "15045": {
+      "date": "2017-04-30",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "37965": {
+      "date": "2017-04-30",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "27982": {
+      "date": "2017-04-30",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "44873": {
+      "date": "2017-04-30",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "22252": {
+      "date": "2017-04-30",
+      "precision": "day",
+      "band": 8,
+      "provider": "Vantor WV02",
+      "res": 0.5
+     },
+     "11334": {
+      "date": "2014-10-24",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe GE01",
+      "res": 0.46
+     },
+     "14829": {
+      "date": "2014-10-24",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe GE01",
+      "res": 0.46
+     },
+     "8249": {
+      "date": "2014-10-24",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe GE01",
+      "res": 0.46
+     },
+     "1858": {
+      "date": "2014-10-24",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe GE01",
+      "res": 0.46
+     },
+     "39767": {
+      "date": "2017-04-30",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "12428": {
+      "date": "2017-04-30",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "32553": {
+      "date": "2017-04-30",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "52930": {
+      "date": "2017-04-30",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     }
+    },
+    "built": "2026-11-18T09:57:48+00:00",
+    "local": [
+     64001,
+     22252,
+     27982,
+     37965,
+     44873,
+     48232,
+     16749,
+     9812,
+     20753,
+     15045,
+     21485,
+     14765,
+     18966,
+     30195
+    ],
+    "local_z": 15,
+    "local_hops": 14
    }
   },
   {
@@ -10680,6 +11074,136 @@
       ]
      }
     }
+   },
+   "wayback": {
+    "v": "wbm1",
+    "z": 15,
+    "meta": {
+     "13067": {
+      "date": "2017-02-12",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "9598": {
+      "date": "2018-02-11",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe GE01",
+      "res": 0.46
+     },
+     "32645": {
+      "date": "2019-10-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV03",
+      "res": 0.31
+     },
+     "9812": {
+      "date": "2020-04-14",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "32553": {
+      "date": "2023-04-19",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "64776": {
+      "date": "2023-04-19",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "52304": {
+      "date": "2025-05-01",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar LG01",
+      "res": 0.34
+     },
+     "64001": {
+      "date": "2025-05-01",
+      "precision": "day",
+      "band": 8,
+      "provider": "Vantor LG01",
+      "res": 0.34
+     },
+     "11334": {
+      "date": "2017-02-12",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "14829": {
+      "date": "2017-02-12",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "8249": {
+      "date": "2017-02-12",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "1858": {
+      "date": "2017-02-12",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "39767": {
+      "date": "2023-04-19",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "12428": {
+      "date": "2023-04-19",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "52930": {
+      "date": "2023-04-19",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     }
+    },
+    "built": "2026-11-18T09:58:25+00:00",
+    "local": [
+     63116,
+     32246,
+     10842,
+     22869,
+     64001,
+     52304,
+     32553,
+     64776,
+     45441,
+     16749,
+     9812,
+     32645,
+     9598,
+     13067
+    ],
+    "local_z": 15,
+    "local_hops": 14
    }
   },
   {
@@ -16862,6 +17386,115 @@
       ]
      }
     }
+   },
+   "wayback": {
+    "v": "wbm1",
+    "z": 15,
+    "meta": {
+     "14426": {
+      "date": "2011-10-27",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "18966": {
+      "date": "2010-11-19",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "21485": {
+      "date": "2018-06-28",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "49849": {
+      "date": "2024-07-30",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV03",
+      "res": 0.31
+     },
+     "56102": {
+      "date": "2023-07-06",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "45134": {
+      "date": "2022-08-22",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "11334": {
+      "date": "2011-10-27",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "14829": {
+      "date": "2011-10-27",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "39767": {
+      "date": "2023-07-06",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "12428": {
+      "date": "2023-07-06",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "32553": {
+      "date": "2023-07-06",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     },
+     "52930": {
+      "date": "2023-07-06",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV02",
+      "res": 0.5
+     }
+    },
+    "built": "2026-11-18T09:59:46+00:00",
+    "local": [
+     64001,
+     22252,
+     49849,
+     56102,
+     45134,
+     16749,
+     20753,
+     21485,
+     14426,
+     29387,
+     18966,
+     30195,
+     3026,
+     4230
+    ],
+    "local_z": 15,
+    "local_hops": 14
    }
   },
   {
@@ -18361,6 +18994,140 @@
       ]
      }
     }
+   },
+   "wayback": {
+    "v": "wbm1",
+    "z": 15,
+    "meta": {
+     "1296": {
+      "date": "2017-07-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV03_VNIR",
+      "res": 0.31
+     },
+     "14765": {
+      "date": "2013-08-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV02",
+      "res": 0.5
+     },
+     "9181": {
+      "date": "2017-07-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV03",
+      "res": 0.31
+     },
+     "15423": {
+      "date": "2017-07-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar WV03",
+      "res": 0.31
+     },
+     "49849": {
+      "date": "2023-04-21",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar GE01",
+      "res": 0.46
+     },
+     "56102": {
+      "date": "2023-04-21",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar GE01",
+      "res": 0.46
+     },
+     "11475": {
+      "date": "2022-06-03",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar GE01",
+      "res": 0.46
+     },
+     "49059": {
+      "date": "2025-04-13",
+      "precision": "day",
+      "band": 8,
+      "provider": "Vantor WV03",
+      "res": 0.31
+     },
+     "11334": {
+      "date": "2017-07-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV03_VNIR",
+      "res": 0.31
+     },
+     "14829": {
+      "date": "2017-07-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV03_VNIR",
+      "res": 0.31
+     },
+     "8249": {
+      "date": "2017-07-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV03_VNIR",
+      "res": 0.31
+     },
+     "1858": {
+      "date": "2017-07-04",
+      "precision": "day",
+      "band": 8,
+      "provider": "DigitalGlobe WV03_VNIR",
+      "res": 0.31
+     },
+     "39767": {
+      "date": "2023-04-21",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar GE01",
+      "res": 0.46
+     },
+     "12428": {
+      "date": "2023-04-21",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar GE01",
+      "res": 0.46
+     },
+     "32553": {
+      "date": "2023-04-21",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar GE01",
+      "res": 0.46
+     },
+     "52930": {
+      "date": "2023-04-21",
+      "precision": "day",
+      "band": 8,
+      "provider": "Maxar GE01",
+      "res": 0.46
+     }
+    },
+    "built": "2026-11-18T10:00:24+00:00",
+    "local": [
+     49059,
+     49849,
+     56102,
+     11475,
+     48232,
+     15423,
+     9181,
+     1296,
+     14765,
+     30195,
+     10
+    ],
+    "local_z": 15,
+    "local_hops": 14
    }
   },
   {

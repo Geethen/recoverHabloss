@@ -98,14 +98,19 @@ function wbMetaZoom() { return ZOOM; }
 function AnySignal(a, b) { return a || b; }
 function wbTimeoutSignal(ms, outer) { return { signal: outer, done: () => {} }; }
 const ASKED = [];
+function wbAbortError() { return new DOMException('Aborted', 'AbortError'); }
 async function _wbQueryLayer(rel, pt, layerId, signal) {
   ASKED.push(layerId);
-  return ROWS[String(layerId)] || null;
+  const row = ROWS[String(layerId)];
+  // "FAIL" is a band that did not answer: a timeout, a 5xx, an error body.
+  if (row === 'FAIL') throw new Error('Esri metadata HTTP 504');
+  if (row === 'ABORT') { wbMetaCtl.signal.aborted = true; throw wbAbortError(); }
+  return row || null;
 }
 """
 
 
-def _run(rows: dict, zoom: int = 15, expr: str = "out") -> dict:
+def _run(rows: dict, zoom: int = 15) -> dict:
     """Run `_wbFetchMeta` over recorded `rows` and return its answer.
 
     Also returns which sublayers were asked for, because the number of requests
@@ -122,9 +127,13 @@ def _run(rows: dict, zoom: int = 15, expr: str = "out") -> dict:
         _fn("wbDateWords"),
         _fn("_wbFetchMeta"),
         "(async () => {",
-        "  const out = await _wbFetchMeta({ num: 1, metaUrl: 'x' },"
-        "                                 { lng: 10.75, lat: 59.91 }, 'k');",
-        '  console.log(JSON.stringify({ out: out, asked: ASKED }));',
+        "  let out = null, error = null;",
+        "  try {",
+        "    out = await _wbFetchMeta({ num: 1, metaUrl: 'x' },"
+        "                             { lng: 10.75, lat: 59.91 }, 'k');",
+        "  } catch (e) { error = e.name === 'AbortError' ? 'abort' : e.message; }",
+        "  console.log(JSON.stringify({ out: out, asked: ASKED, error: error,",
+        "                               cached: 'k' in wbMetaCache }));",
         "})();",
     ])
     run = subprocess.run([NODE, "-e", code], capture_output=True, text=True,
@@ -228,6 +237,165 @@ def test_the_band_matched_to_the_working_zoom_wins():
     is the one that describes what is on screen -- picking the finest available
     would caption the picture with a scene the interpreter is not looking at."""
     assert _run(OSLO_2024)["out"]["band"] == 8
+
+
+# ---------------------------------------------------------------------------
+# A FAILED lookup is not an answer (2026-11-17)
+#
+# "no imagery metadata here" at 79.775E 15.975N, where every 2018 release's
+# band 8 carries 2011-05-05. The service is slow there (9-24 s cold on the 2018
+# releases, ~1 s on 2024), the old 12 s budget covered the whole lookup
+# including the queue, and every failure -- timeout, abort, error body -- was
+# read as "no feature in this band" and CACHED. So a slow lookup became a
+# permanent "no metadata" for the session.
+# ---------------------------------------------------------------------------
+INDIA_2018 = {"8": {"SRC_DATE": 20110505, "SRC_DATE2": None,
+                    "NICE_DESC": "DigitalGlobe", "SRC_DESC": None,
+                    "SRC_RES": 0.5, "SAMP_RES": 0.5},
+              "9": {"SRC_DATE": 20110505, "SRC_DATE2": None,
+                    "NICE_DESC": "DigitalGlobe", "SRC_DESC": None,
+                    "SRC_RES": 0.5, "SAMP_RES": 0.5},
+              "12": BASE, "13": BASE}
+
+
+def test_a_complete_answer_is_cached():
+    got = _run(INDIA_2018)
+    assert got["out"]["date"] == "2011-05-05"
+    assert got["cached"] is True
+
+
+def test_a_lookup_where_every_band_failed_is_an_error_and_not_cached():
+    """The exact shape of the report: nothing answered, and the app said there
+    was no metadata -- for the rest of the session."""
+    rows = {str(L): "FAIL" for L in range(14)}
+    got = _run(rows)
+    assert got["out"] is None and got["error"], got
+    assert got["cached"] is False
+
+
+def test_the_base_map_is_not_reported_when_the_dated_band_failed():
+    """Band 13 answering is only "no dated survey" if the finer bands answered
+    too. Here band 8 -- the one that holds the date -- timed out."""
+    got = _run({**INDIA_2018, "8": "FAIL", "9": "FAIL"})
+    assert got["error"], got
+    assert got["out"] is None
+    assert got["cached"] is False
+
+
+def test_a_failed_band_that_could_have_won_blocks_the_cache():
+    """Band 8 is the matched band and failed; band 9 answered. 9's date is
+    shown, but 8 might have carried a different scene, so it is not kept."""
+    got = _run({**INDIA_2018, "8": "FAIL"})
+    assert got["out"]["date"] == "2011-05-05" and got["out"]["band"] == 9
+    assert got["cached"] is False
+
+
+def test_a_failed_band_that_could_not_have_won_does_not():
+    """Band 11 failing is irrelevant once band 8 -- which beats it -- is dated."""
+    got = _run({**INDIA_2018, "11": "FAIL"})
+    assert got["out"]["band"] == 8
+    assert got["cached"] is True
+
+
+def test_an_abort_is_an_abort_and_is_not_cached():
+    """Leaving the point aborts its lookups. They used to resolve as null and
+    write that null to the cache, so coming BACK showed "no metadata"."""
+    got = _run({**INDIA_2018, "8": "ABORT"})
+    assert got["error"] == "abort", got
+    assert got["cached"] is False
+    # and no second wave went out on a dead signal
+    assert not set(got["asked"]) & {0, 1, 2, 3, 4, 5, 6, 7}, got["asked"]
+
+
+def _node(code: str) -> str:
+    run = subprocess.run([NODE, "-e", code], capture_output=True, text=True,
+                         check=False)
+    assert run.returncode == 0, run.stderr.strip()[:3000]
+    return run.stdout.strip()
+
+
+@pytest.mark.parametrize("status,body,want", [
+    (200, {"features": [{"attributes": {"SRC_DATE": 20110505}}]}, "row"),
+    (200, {"features": []}, "none"),
+    (200, {"error": {"code": 500, "message": "Unable to complete operation."}},
+     "throw"),
+    (504, {}, "throw"),
+])
+def test_error_bodies_and_http_errors_are_failures(status, body, want):
+    """ArcGIS reports its own failures as HTTP 200 with an `error` body."""
+    code = "\n".join([
+        f"globalThis.fetch = async () => ({{ ok: {str(status < 400).lower()},"
+        f" status: {status}, json: async () => ({json.dumps(body)}) }});",
+        _fn("wbMercator"), _fn("_wbQueryLayerNow"),
+        "(async () => {",
+        "  try {",
+        "    const a = await _wbQueryLayerNow({ metaUrl: 'x' },"
+        "      { lng: 1, lat: 2 }, 8, undefined);",
+        "    console.log(a ? 'row' : 'none');",
+        "  } catch (e) { console.log('throw'); }",
+        "})();",
+    ])
+    assert _node(code) == want
+
+
+def test_queue_time_does_not_count_against_the_timeout():
+    """The budget is per request and starts when the request holds a slot.
+    One slot, three 40 ms requests, a 60 ms budget: 120 ms in the queue, but no
+    single request is slow, so all three must answer. Under the old whole-lookup
+    budget the third would have been aborted while still waiting."""
+    src = _fn("_wbQueryLayer")
+    assert src.index("wbMetaSlot(") < src.index("wbTimeoutSignal"), src
+    assert "wbTimeoutSignal" not in _fn("_wbFetchMeta")
+    code = "\n".join([
+        "const WB_META_CONCURRENCY = 1, WB_META_LOW_MAX = 1;",
+        "const WB_META_QUERY_MS = 60;",
+        "let wbMetaActive = 0, wbMetaActiveLow = 0; const wbMetaQueue = [];",
+        _fn("wbMetaCanRun"), _fn("wbMetaPump"), _fn("wbMetaSlot"),
+        _fn("AnySignal"),
+        _fn("wbTimeoutSignal"), _fn("wbAbortError"),
+        "async function _wbQueryLayerNow(rel, pt, L, signal) {",
+        "  await new Promise((ok, no) => {",
+        "    const t = setTimeout(ok, 40);",
+        "    signal.addEventListener('abort', () => { clearTimeout(t);",
+        "      no(new Error('timed out')); });",
+        "  });",
+        "  return { L };",
+        "}",
+        _fn("_wbQueryLayer"),
+        "Promise.allSettled([8, 9, 13].map(L => _wbQueryLayer({}, {}, L)))",
+        "  .then(r => console.log(r.map(x => x.status).join(',')));",
+    ])
+    assert _node(code) == "fulfilled,fulfilled,fulfilled"
+
+
+def test_one_callers_abort_does_not_cancel_the_shared_lookup():
+    """The read-out aborts its previous ask on every refresh. The shared lookup
+    used to carry that caller's signal, so the refine waiting on the SAME
+    lookup got the cancelled answer too."""
+    code = "\n".join([
+        "const wbMetaCache = {}; const wbMetaInflight = {};",
+        "const wbMetaCtl = new AbortController(), wbPrefetchCtl = new AbortController();",
+        "function wbMetaPump() {}",
+        _fn("wbAbortError"), _fn("wbMetaKey"),
+        "let opened = 0;",
+        "function _wbFetchMeta(rel, pt, key, ctx) { opened++;",
+        "  return new Promise(ok => setTimeout(() => ok({ date: '2011-05-05' }), 30)); }",
+        _fn("wbFetchMeta"),
+        "(async () => {",
+        "  const rel = { num: 1, metaUrl: 'x' }, pt = { lng: 79.7754, lat: 15.9753 };",
+        "  const ctl = new AbortController();",
+        "  const first = wbFetchMeta(rel, pt, ctl.signal).then(() => 'ok', e => e.name);",
+        "  const second = wbFetchMeta(rel, pt);",
+        "  ctl.abort();",
+        "  console.log(JSON.stringify([await first, await second, opened]));",
+        "})();",
+    ])
+    assert json.loads(_node(code)) == ["AbortError", {"date": "2011-05-05"}, 1]
+
+
+def test_the_readout_says_failed_rather_than_no_metadata():
+    assert "failed" in _words({"failed": True, "date": None})
+    assert _words(None) == "no imagery metadata here"
 
 
 # ---------------------------------------------------------------------------

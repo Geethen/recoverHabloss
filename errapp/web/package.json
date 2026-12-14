@@ -1,0 +1,29 @@
+{
+  "name": "errapp-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "errapp viewer (M1). node_modules is NOT here: CIFS has no symlinks and is slow. See ../README.md; setup.sh installs into ~/.cache/errapp-node.",
+  "scripts": {
+    "dev": "node \"${ERRAPP_NODE_MODULES:-$HOME/.cache/errapp-node/node_modules}/vite/bin/vite.js\"",
+    "build": "node \"${ERRAPP_NODE_MODULES:-$HOME/.cache/errapp-node/node_modules}/vite/bin/vite.js\" build",
+    "preview": "node \"${ERRAPP_NODE_MODULES:-$HOME/.cache/errapp-node/node_modules}/vite/bin/vite.js\" preview",
+    "typecheck": "node \"${ERRAPP_NODE_MODULES:-$HOME/.cache/errapp-node/node_modules}/typescript/bin/tsc\" --noEmit"
+  },
+  "dependencies": {
+    "@deck.gl/core": "^9.4.2",
+    "@deck.gl/layers": "^9.4.2",
+    "@deck.gl/mapbox": "^9.4.2",
+    "geotiff": "^2.1.3",
+    "maplibre-gl": "^5.24.1",
+    "proj4": "^2.1.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.2",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^7.0.2",
+    "vite": "^7.3.8"
+  }
+}
