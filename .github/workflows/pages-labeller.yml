@@ -1,0 +1,82 @@
+name: Deploy labeller
+
+# The site (geethen.github.io/recoverHabloss/) serves the labeller (labeller/). The old
+# labelling app's deploy is pages.yml, now manual-only: running it puts that app back.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'labeller/**'
+      - '.github/workflows/pages-labeller.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # node_modules lives OUTSIDE labeller/ (vite.config.mjs resolves every bare import from
+      # $LABELLER_NODE_MODULES), exactly as labeller/setup.sh installs it on the project drive.
+      - name: Install dependencies
+        run: |
+          NM_ROOT="$RUNNER_TEMP/labeller-node"
+          mkdir -p "$NM_ROOT"
+          cp labeller/package.json labeller/package-lock.json "$NM_ROOT/"
+          (cd "$NM_ROOT" && npm ci --no-audit --no-fund)
+          echo "LABELLER_NODE_MODULES=$NM_ROOT/node_modules" >> "$GITHUB_ENV"
+
+      # A project site lives under /<repo>/, so every asset URL carries that prefix.
+      - name: Build
+        working-directory: labeller
+        env:
+          LABELLER_BASE: /recoverHabloss/
+        run: node "$LABELLER_NODE_MODULES/vite/bin/vite.js" build
+
+      # The labeller reads the Earth Engine token broker (sheetUrl) and the cribsheet link
+      # from app-config.js, which the dev server serves from app/config.js. Here it comes
+      # from the same secret the old app's deploy used, so the two stay one setting.
+      - name: Write app-config.js
+        env:
+          APP_CONFIG_JS: ${{ secrets.LABEL_APP_CONFIG_JS }}
+        run: |
+          if [[ -z "$APP_CONFIG_JS" ]]; then
+            echo "::error::LABEL_APP_CONFIG_JS is not set: the labeller would deploy with no"
+            echo "::error::Earth Engine broker, and its Earth Engine layers would not draw."
+            exit 1
+          fi
+          printf '%s\n' "$APP_CONFIG_JS" > labeller/dist/app-config.js
+          node --check labeller/dist/app-config.js \
+            || { echo "::error::LABEL_APP_CONFIG_JS is not valid JavaScript"; exit 1; }
+          grep -q 'LABEL_APP_CONFIG' labeller/dist/app-config.js \
+            || { echo "::error::the secret does not set window.LABEL_APP_CONFIG"; exit 1; }
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: labeller/dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

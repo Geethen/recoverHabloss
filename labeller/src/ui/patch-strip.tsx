@@ -1,4 +1,4 @@
-// The patch strip at the bottom of the map: one dot per W1ac25 patch. PORTED from the deployed app's sample
+// The patch strip at the bottom of the map: one dot per H_p13a05 patch. PORTED from the deployed app's sample
 // strip (the dots of a batch):
 //   markup      app/label_app.html 502            <div id="strip" role="toolbar" ...>
 //   paintDot    app/js/app.js 2330-2349           class / title / aria-label / roving tabindex / aria-current / number
@@ -17,6 +17,8 @@ export type StripPatch = {
   name: string;
   /** saved labels inside its bounding box */
   labels: number;
+  /** marked as looked over by this expert (Y), labelled or not */
+  checked?: boolean;
 };
 
 export function PatchStrip({ patches, current, onGo }: { patches: StripPatch[]; current: number; onGo: (i: number) => void }) {
@@ -50,7 +52,7 @@ export function PatchStrip({ patches, current, onGo }: { patches: StripPatch[]; 
   };
 
   return (
-    <div id="strip" ref={ref} role="toolbar" aria-label="Patches (W1ac25 maps)" data-testid="strip"
+    <div id="strip" ref={ref} role="toolbar" aria-label="Patches (H_p13a05 maps)" data-testid="strip"
       onClick={(e) => { const dot = (e.target as HTMLElement).closest(".dot") as HTMLElement | null; if (dot) onGo(Number(dot.dataset.i)); }}
       onKeyDown={onKeyDown}>
       {patches.map((p, i) => {
@@ -59,11 +61,12 @@ export function PatchStrip({ patches, current, onGo }: { patches: StripPatch[]; 
         const tab = cur || (current < 0 && i === 0);
         const done = p.labels > 0;
         // paintDot (app.js 2330-2349)
-        const title = p.name + (done ? ` — ${p.labels} saved label${p.labels === 1 ? "" : "s"}` : " — no saved labels");
+        const title = p.name + (done ? ` — ${p.labels} saved label${p.labels === 1 ? "" : "s"}` : " — no saved labels")
+          + (p.checked ? " — checked" : "");
         return (
-          <div key={p.name} className={"dot" + (done ? " done" : "") + (cur ? " cur" : "")} role="button" data-i={i}
+          <div key={p.name} className={"dot" + (done ? " done" : "") + (p.checked ? " checked" : "") + (cur ? " cur" : "")} role="button" data-i={i}
             title={title} aria-label={title} tabIndex={tab ? 0 : -1} aria-current={cur ? "true" : "false"}
-            data-testid={`strip-dot-${p.name}`}>{done ? "" : String(i + 1)}</div>
+            data-testid={`strip-dot-${p.name}`}>{p.checked ? "✓" : done ? "" : String(i + 1)}</div>
         );
       })}
     </div>

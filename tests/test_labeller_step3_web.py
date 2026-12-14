@@ -1,12 +1,13 @@
+# ruff: noqa: F811  -- pytest fixtures imported from test_labeller_step2_web are used by name as arguments
 """labeller step 3 in a browser (same harness as test_labeller_step2_web.py): the "Stable only" filter with real pixels,
 the patch strip and its keys, the Change mode against NumPy, and the 2018 + difference features through the app.
 """
 from __future__ import annotations
 
 import base64
+import os
 import re
 import sys
-import os
 import time
 from pathlib import Path
 
@@ -15,7 +16,17 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_labeller_step2_web import (  # noqa: E402,F401  (fixtures are used by name)
-    BUILT, PIL, SHOTS, _free_port, Session, _cell_lonlat, _mapspec, _qml, browser, rasterio, server,
+    BUILT,
+    PIL,
+    SHOTS,
+    Session,
+    _cell_lonlat,
+    _free_port,
+    _mapspec,
+    _qml,
+    browser,
+    rasterio,
+    server,
 )
 
 hexrgb = lambda c: tuple(int(c[i:i + 2], 16) for i in (1, 3, 5))
@@ -638,3 +649,45 @@ def test_a_patch_without_a_probability_map_disables_the_probability_controls_and
         assert p.locator("[data-testid=patch-layer] input[value=class]").is_checked()
     finally:
         sess.finish()
+
+
+# ---------------------------------------------------------------------------------------------------------
+# the checked mark: a patch looked over, with or without labels
+# ---------------------------------------------------------------------------------------------------------
+def test_checked_mark_without_labels_persists_and_exports(s):
+    p = s.page
+    p.wait_for_selector("#strip .dot", timeout=60000)
+    first = p.locator("#strip .dot").first
+    name = re.match(r"^(\S+)", first.get_attribute("title")).group(1)
+    first.click()
+    p.wait_for_function("n => document.querySelector('[data-testid=patch-status]').textContent.startsWith(n + ' · ') "
+                        "&& / · EPSG:/.test(document.querySelector('[data-testid=patch-status]').textContent)", arg=name, timeout=60000)
+    dot = p.locator(f"[data-testid=strip-dot-{name}]")
+    assert "checked" not in dot.get_attribute("class") and "done" not in dot.get_attribute("class")
+    p.evaluate("document.activeElement && document.activeElement.blur()")
+    p.keyboard.press("y")                                                          # no label needed
+    p.wait_for_function("n => document.querySelector(`[data-testid=strip-dot-${n}]`).classList.contains('checked')", arg=name)
+    assert dot.text_content() == "\u2713" and "done" not in dot.get_attribute("class")
+    assert "1 checked" in p.locator("[data-testid=counts]").text_content()
+    stored = p.evaluate("Object.keys(localStorage).filter(k => k.startsWith('labeller:checked:v1:')).map(k => JSON.parse(localStorage[k]))")
+    rec = [r for st in stored for r in st.values() if r["patch"] == name]
+    assert rec and rec[0]["labels_at_check"] == 0
+    with p.expect_download() as dl:
+        p.locator("[data-testid=export-checked]").click()
+    text = Path(dl.value.path()).read_text()
+    assert text.splitlines()[0] == "campaign,patch_id,block,run,expert_id,labeller,checked_at,labels_at_check"
+    assert f",{name}," in text and text.strip().endswith(",0")
+    # the button clears it again
+    p.locator("[data-testid=mark-checked]").click()
+    p.wait_for_function("n => !document.querySelector(`[data-testid=strip-dot-${n}]`).classList.contains('checked')", arg=name)
+    assert "0 checked" in p.locator("[data-testid=counts]").text_content()
+
+
+def test_class_definitions_link(s):
+    """the LUCAS cribsheet, linked as the deployed app's `#legend-crib` (CRIBSHEET_URL, app/js/app.js 139-140)"""
+    a = s.page.locator("[data-testid=cribsheet-link]")
+    a.wait_for(timeout=30000)
+    app_js = (Path(__file__).parent.parent / "app" / "js" / "app.js").read_text()
+    default = re.search(r"\|\|\s*'(https://docs\.google\.com/document/[^']+)'", app_js).group(1)
+    assert a.get_attribute("href") == default and a.get_attribute("target") == "_blank"
+    assert "noopener" in a.get_attribute("rel") and a.is_visible()

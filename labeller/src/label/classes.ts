@@ -63,3 +63,12 @@ export function transitionRgb(t: string, uninterpretable = false): [number, numb
   return TRANSITION_RGB[t] ?? [160, 160, 160];
 }
 export const TRANSITION_LEGEND = Object.entries(TRANSITION_RGB);
+
+/** The campaign's full class definitions (the LUCAS-based cribsheet): CRIBSHEET_URL in app/js/app.js 136-140, same
+ *  default, same override (`cribsheetUrl` in app/config.js, which the dev server serves at /app-config.js and which
+ *  sets `window.LABEL_APP_CONFIG` once it has loaded). Read at render, so the override applies once it arrives. */
+export const CRIBSHEET_DEFAULT = "https://docs.google.com/document/d/1tofoeCzcGfMgpGNCG296d0eoi5a6TuqzoXpDJkNVOA8/edit";
+export function cribsheetUrl(): string {
+  const cfg = (globalThis as { LABEL_APP_CONFIG?: { cribsheetUrl?: string } }).LABEL_APP_CONFIG;
+  return cfg?.cribsheetUrl || CRIBSHEET_DEFAULT;
+}

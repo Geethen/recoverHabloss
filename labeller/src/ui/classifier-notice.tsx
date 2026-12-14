@@ -35,7 +35,7 @@ export function ClassifierNotice({
       transform="translateX(-50%)"
       width="max-content"
       maxWidth="min(500px, calc(100% - 40px))"
-      bg="white"
+      bg="var(--surface)"
       textAlign="center"
       px="4"
       py="3"
@@ -43,10 +43,10 @@ export function ClassifierNotice({
       boxShadow="md"
       pointerEvents="none"
     >
-      <Text fontWeight="semibold" color="gray.800">
+      <Text fontWeight="semibold" color="var(--ink)">
         {title}
       </Text>
-      <Text fontSize="xs" color="gray.500">
+      <Text fontSize="xs" color="var(--muted)">
         {detail} The classifier draws nothing until it has at least one of each.
       </Text>
     </Box>

@@ -21,6 +21,24 @@ npm run typecheck          # tsc --noEmit
 npm run build              # vite build -> labeller/dist
 ```
 
+**Norway classification map (optional second server).** The country mosaic (XPc2, `data/inference/engine_southnorway_XPc2_cp/mosaic/`,
+122k x 154k px) is too big for the patch picker, so `labeller/server/norway_tiles.py` serves its COG overviews as XYZ PNG tiles
+(coloured from the `.qml`) and the dev/preview server proxies `/norway/*` to it (`LABELLER_NORWAY_TILES`, default
+`http://127.0.0.1:5181`). Start it beside `npm run dev`:
+`/home/geethen.singh/.pixi/envs/geo/bin/python labeller/server/norway_tiles.py [--dir MOSAIC_DIR] [--port 5181]`.
+It shows up in *Basemap & overlays* as a checkbox with a product picker (9class, 4class, their unsharpened versions,
+change gate), an opacity slider, a legend and the class at the selected cell; Space hides it. Without the tile server the
+section stays hidden.
+
+**Published site (GitHub Pages).** `.github/workflows/pages-labeller.yml` builds this app with
+`LABELLER_BASE=/recoverHabloss/` on every push to `main` that touches `labeller/`, and writes `app-config.js`
+from the `LABEL_APP_CONFIG_JS` secret. There is no data server there: the patch picker shows *Open map
+folder…*, and the user picks a run folder under `data/inference` on the project drive. The files are read in the
+browser (`src/patchmap/local.ts`, same listing rules as `server/maps.mjs` via `server/runs.mjs`) and never
+uploaded. The Norway mosaic layer needs `norway_tiles.py` and so stays hidden on the published site. Labels
+are per browser *and per site*: labels made on `localhost:5180` must be exported and imported to appear there.
+The old labelling app's deploy (`pages.yml`) is manual-only now; running it by hand puts that app back.
+
 `node_modules` is outside the repo, resolved by one plugin in `vite.config.mjs` and by `paths` in
 `tsconfig.json` (the approach of `errapp/web/vite.config.mjs`). Override with
 `LABELLER_NODE_MODULES`; the port with `LABELLER_PORT`.
@@ -80,12 +98,13 @@ is a guide to where to look, the cell is what you label.
 | `←` `→` | **previous / next patch** of the strip at the bottom (step 3; as the deployed app's ←/→ walk its points) |
 | `Shift`+`←` `→` | previous / next saved label (flies to it and selects it) |
 | `Backspace` | back to the previously selected cell (while drawing a polygon: drop the last vertex) |
+| `Y` | mark the loaded patch as **checked** (looked over), labels or not; again to clear (*Checked patches*, below) |
 | `V` / `B` | *step 2.* Show the **2018** / **2024** imagery of the active source (below) |
 | `P` | *step 2.* Draw a polygon: click vertices; `Enter` or double-click closes, `Backspace` drops the last vertex, `Esc` cancels |
 | `Delete` | *step 2.* Delete the selected saved label (cell or polygon), after a confirm |
 | Alt+click | *step 2.* Select the 10 m cell under a saved polygon (a plain click there selects the polygon) |
-| hold `Space` | hide the embedding overlay (the patch map and the labels stay) |
-| `Esc` | cancel a polygon being drawn, else blur the focused control (or close help) |
+| `Space` | hide every layer but the basemap imagery; press again to restore (*drawing tools and theme*, below) |
+| `Esc` | back to the hand tool (cancels a polygon or box being drawn), else blur the focused control (or close help) |
 | `?` | help |
 
 Keys are ignored while typing in text inputs, textareas, selects and contentEditable. Unlike the
@@ -102,8 +121,9 @@ example in Classifier mode, kept.
 The **Map controls** card (top, left of the labelling panel) is the deployed app's `#ctrl-right`:
 
 * **Basemap**: the app's list (Esri World Imagery, Esri + place labels, EOX Sentinel-2 cloudless 2017-2025
-  with 2018 and 2024 marked, OpenStreetMap) plus the labeller's own dark map, which stays the default. The
-  checkbox below it shows or hides the AlphaEarth embedding overlay (as does holding Space).
+  with 2018 and 2024 marked, OpenStreetMap) plus the example's own dark map. **Esri World Imagery is the default** (the app's first option); Carto's
+  boundaries and labels are hidden over imagery and come back with the dark map. The checkbox below it shows
+  or hides the AlphaEarth embedding overlay (Space hides far more, below).
 * **Esri Wayback**: the release list, the *only releases with new imagery here* filter (on by default),
   the capture-date read-out (two probe waves, dated rows only, band nearest the working zoom; `no dated
   survey` is an answer, not a failure), the swipe split snapped to 2018 and 2024 in two passes, and the
@@ -145,6 +165,9 @@ and the map flies to it and draws it. The maps are `data/inference/nature4_*_202
 by `server/maps.mjs` at every request and served read-only at `/maps/index.json` and
 `/maps/<run>/<file>` (Range supported; a whitelist of the globbed names, so nothing outside the maps and
 their `.qml` is reachable). The hard-negative refits (`H_*_W1ac25`) are not listed.
+Comparison runs (`EXTRA_RUNS` in `server/maps.mjs`) appear as extra seed blocks of the same patch: the labm100/labm10
+refits, and the XP13 arms (EXTERNAL_POOLS.md: `XP13 base·s0`/`·s5`, `LF_fscsd20`, `LF_mix`, `LF_ancmixs`, `LF_ancmix`,
+`LF_fscs1`, `LF_anc1`, 17 patches each). The list is read at server start: restart the dev server after editing it.
 
 * **Codes and colours come from the `.qml`** and from nothing else (CLAUDE.md: codes follow the sorted
   class list, not the palette order). "Change only" means from != to, decided from the *name*.
@@ -221,6 +244,16 @@ polygons together. They live in the same per-expert localStorage as cell labels.
   pixels, the strip and its keys, Change and the diff features against NumPy on a recorded tile) and
   `tests/bench_labeller_step3.py` (the slowdown benchmark).
 
+## Checked patches
+
+A patch with no polygon is ambiguous on its own: the model may be right there, or nobody looked. `Y` (or *Mark patch
+checked* in the row under the strip) records that the loaded patch was looked over, **with or without labels**; `Y` again
+clears it. Marks are per expert in localStorage (`labeller:checked:v1:<expert_id>`, beside the labels). A checked dot shows
+a ✓ (outlined if it has no labels, filled if it has), and the counts row adds "K checked". *Checked CSV* writes
+`labeller_explore_checked_patches.csv`: `campaign, patch_id, block, run, expert_id, labeller, checked_at, labels_at_check`
+(labels inside the patch's bounding box when it was marked; 0 = judged correct as mapped). `patch_id` is the name
+`src/labfix.py` keys its area table on. Not restored by *Import CSV*.
+
 ## Export
 
 `Export CSV` writes `labeller_explore_labels.csv` with the deployed app's `EXPORT_COLS`
@@ -281,3 +314,39 @@ Not ported (and why): the capture-date prefetch and bake (`wbSeed*`, `wbPrefetch
 strip and the pixel inspector (they need `s2Chip` and the batch's evidence), the 5 km footprint / 100 m
 scale-box overlays (no batch cell), Space-flicker of the swipe (Space already hides the embedding overlay
 here). `Backspace` stays "back to the previous cell" outside polygon drawing, as in the app.
+
+## Drawing tools, Space and the theme
+
+* **Opens in Change mode** (it was Similarity) **on Esri World Imagery** (it was the Carto dark map).
+* **Toolbar** (top right of the map, just left of the Map controls card; it follows the two right-hand panels'
+  widths through `--rpanel-w` / `--ctrl-w` in `layers/layers.css`): hand, polygon, box, in the manner of Earth
+  Engine's drawing tools. Exactly one is active; `Esc` returns to the hand. `P` and the panel's *Draw polygon*
+  button go through the same state (`setTool` in `App.tsx`), so they cannot disagree with the toolbar.
+* **Box tool.** A rectangle starting at 40% of the map's width and height, centred in the free space between the
+  panels. Drag an edge or corner to size it, its inside to move it (the wheel still zooms; the map is held
+  north-up while it is on). The bar under it says how many 10 m cells and hectares it holds; *Label these cells*
+  or `Enter` makes it the selection, and the label panel then assigns its class pair exactly as for a polygon. A
+  box *is* a polygon label: a 4-vertex ring through `polygonCells` (same cell rule, `MAX_POLY_CELLS` guard and
+  seam clipping), saved by `buildPolygonRecord` as one row with `channel = explore_polygon` and exported in the
+  labels CSV, polygons GeoJSON and cells CSV like any polygon.
+  **Not done: "only the cells where the current mode's mask is on".** A polygon label stores only its ring and
+  derives its cells from it (`cellsOfRecord`), so a filtered subset cannot be stored without a schema change
+  (a stored run list per label, its CSV column, and the three exporters reading it), and the mask itself is a
+  per-pixel GPU output on the AlphaEarth grid, which would have to be sampled at each UTM cell centre. The
+  polygon path has no such filter either, so nothing was mirrored.
+* **Space** hides every layer but the basemap imagery: the embedding overlay, the model map, saved cell and
+  polygon fills, the selection and drawing outlines, Wayback and its swipe, Earth Engine and its legend, place
+  labels and the V/B pill. A pill at the bottom says `layers hidden - Space`. A second Space (or a click on the
+  pill) restores exactly what was on. A Space *held* for 450 ms or more is a peek, which keeps the old
+  hold-to-hide behaviour: the layers return on release. It follows `keys.ts` precedence: not in a text field, not
+  while a Tab-focused button/checkbox/strip dot owns Space, not while help is open. Nothing else was bound to
+  Space in the labeller (the help overlay's "Space" is the strip dot's own key).
+* **Theme.** The *Dark* / *Light* button in the left panel's header; stored in `localStorage`
+  (`recover-labels:theme`, the deployed app's key), light by default, the OS preference is not followed (as the
+  app). `label.css` now carries the whole of `app/app.css`'s dark token block; `theme/theme.ts` is
+  `applyTheme` from `app.js` plus the `dark` class Chakra's own controls key off. It applies to all three
+  panels, the toolbar, the box bar and the notices.
+* **Left panel.** Same card as the right ones. Sections: Location & year, Model map, Mode, *<Mode>* settings,
+  Display & overlay (colormap, result opacity, embeddings underneath), Engine & diagnostics (collapsed by
+  default). Each slider/select/checkbox is a row with its own label and its current value; open/closed is
+  remembered per section. Nothing was removed.

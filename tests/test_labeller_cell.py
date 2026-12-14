@@ -1,4 +1,7 @@
-"""The labeller's cell (labeller/src/label/cell.ts) against src/label_cell.py.
+"""The labeller's cell (labeller/src/label/cell.ts) against src/label_cell.py's ``aef_cell``.
+
+The labeller labels the ALPHAEARTH pixel (standard UTM zone, no MGRS exceptions), not the deployed
+app's Sentinel-2/MGRS cell: in 32V and on Svalbard the two are different squares.
 
 Same contract and the same method as tests/test_label_cell.py, which checks the deployed app's
 app/js/cell.js: the TypeScript is bundled with esbuild (the one in the labeller's node_modules),
@@ -17,7 +20,6 @@ import random
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -35,6 +37,9 @@ ESBUILD = NM / "esbuild" / "bin" / "esbuild"
 pyproj = pytest.importorskip("pyproj")
 
 PLACES = [
+    (5.99999, 60.0),         # 1 m west of a zone meridian: the snapped cell's centre is in the next zone (re-snapped there)
+    (11.99996, 59.5),        # the same at 12 E
+    (-0.00002, 51.48),       # and at the prime meridian
     (10.7522, 59.9139),      # Oslo
     (5.3221, 60.3913),       # Bergen -- inside 32V, zone 31 by the naive rule
     (5.7331, 58.9700),       # Stavanger -- 32V's southern half
@@ -98,7 +103,7 @@ def test_the_cell_is_one_pixel_in_both_languages(bundle):
 
     edge_skips = 0
     for (lon, lat), js in zip(pts, got):
-        py = LC.cell(lon, lat)
+        py = LC.aef_cell(lon, lat)
         assert js["epsg"] == py["epsg"], f"zone disagreement at {lon},{lat}"
         fwd = pyproj.Transformer.from_crs("EPSG:4326", f"EPSG:{py['epsg']}", always_xy=True)
         x, y = fwd.transform(lon, lat)

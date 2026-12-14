@@ -43,19 +43,13 @@ export const WGS_A = 6378137.0, WGS_F = 1 / 298.257223563;
 export const WGS_E2 = WGS_F * (2 - WGS_F), WGS_EP2 = WGS_E2 / (1 - WGS_E2);
 export const UTM_K0 = 0.9996, DEG = Math.PI / 180;
 
-/** The EPSG code of the UTM zone MGRS puts this point in — including the 32V
- *  and Svalbard exceptions, which are not academic here: the study area is
- *  Norway, and getting the zone wrong snaps to a grid Sentinel-2 does not use. */
+/** The EPSG code of the UTM zone ALPHAEARTH puts this point in: the standard 6-degree zone, with NO
+ *  MGRS exceptions (`aef_epsg` in src/label_cell.py). The labeller's cell is the AlphaEarth pixel the
+ *  model is trained and mapped on -- every AlphaEarth tile sits in its standard zone on the 10 m lattice,
+ *  and inference writes its maps in the covering tile's CRS -- so this is NOT the deployed app's
+ *  Sentinel-2/MGRS cell: the two differ in the 32V strip (south-west Norway) and the Svalbard row. */
 export function utmEpsg(lon: number, lat: number): number {
-  let z = Math.floor((lon + 180) / 6) + 1;
-  if (lat >= 56 && lat < 64 && lon >= 3 && lon < 12) z = 32;
-  else if (lat >= 72 && lat < 84) {
-    if (lon >= 0 && lon < 9) z = 31;
-    else if (lon >= 9 && lon < 21) z = 33;
-    else if (lon >= 21 && lon < 33) z = 35;
-    else if (lon >= 33 && lon < 42) z = 37;
-  }
-  z = Math.min(Math.max(z, 1), 60);
+  const z = Math.min(Math.max(Math.floor((lon + 180) / 6) + 1, 1), 60);
   return (lat >= 0 ? 32600 : 32700) + z;
 }
 
@@ -123,9 +117,23 @@ export function utmInverse(x: number, y: number, epsg: number): [number, number]
 
 export interface S2Cell { epsg: number; x0: number; y0: number; ring: [number, number][]; }
 
-/** The Sentinel-2 pixel containing (lon, lat), as a lon/lat ring. */
+/** The AlphaEarth pixel containing (lon, lat), as a lon/lat ring (the name is the deployed app's). Without a zone given,
+ *  a cell whose CENTRE lands across a zone meridian is taken in the centre's zone (no tile of the click's zone reaches
+ *  it): `aef_cell` in src/label_cell.py. */
 export function s2Cell(lon: number, lat: number, epsgIn?: number | string): S2Cell {
-  const epsg = Number(epsgIn) || utmEpsg(lon, lat);
+  if (!Number(epsgIn)) {
+    // ... if THAT cell's centre is on its own side; in the few-metre sliver where neither is, the click's zone is kept
+    const centreZone = (c: S2Cell): number => {
+      const [clon, clat] = utmInverse(c.x0 + LABEL_CELL_M / 2, c.y0 + LABEL_CELL_M / 2, c.epsg);
+      return utmEpsg(clon, clat);
+    };
+    const c = s2Cell(lon, lat, utmEpsg(lon, lat));
+    const z = centreZone(c);
+    if (z === c.epsg) return c;
+    const c2 = s2Cell(lon, lat, z);
+    return centreZone(c2) === z ? c2 : c;
+  }
+  const epsg = Number(epsgIn);
   const [x, y] = utmForward(lon, lat, epsg);
   const x0 = Math.floor(x / LABEL_CELL_M) * LABEL_CELL_M;
   const y0 = Math.floor(y / LABEL_CELL_M) * LABEL_CELL_M;

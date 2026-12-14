@@ -24,7 +24,7 @@ export const LOCATIONS: readonly Location[] = [
   // Norway first: the campaign's own study area (Oslo is the default view).
   { id: "oslo", label: "Oslo (city, fjord and forest edge)", longitude: 10.7522, latitude: 59.9139, zoom: 14 },
   { id: "jaeren", label: "Jæren, Rogaland (cropland and sprawl)", longitude: 5.62, latitude: 58.76, zoom: 14 },
-  { id: "bergen", label: "Bergen (west coast city, zone 32V)", longitude: 5.3221, latitude: 60.3913, zoom: 14 },
+  { id: "bergen", label: "Bergen (west coast city, MGRS 32V; AlphaEarth zone 31)", longitude: 5.3221, latitude: 60.3913, zoom: 14 },
   { id: "trondheim", label: "Trondheim (fjord, farmland)", longitude: 10.3951, latitude: 63.4305, zoom: 14 },
   { id: "tromso", label: "Tromsø (arctic city)", longitude: 18.9553, latitude: 69.6492, zoom: 14 },
   { id: "longyearbyen", label: "Longyearbyen, Svalbard (zone 33X)", longitude: 15.6469, latitude: 78.2232, zoom: 13 },

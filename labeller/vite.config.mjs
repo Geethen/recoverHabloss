@@ -30,9 +30,14 @@ const data = labellerData({
   appConfig: process.env.LABELLER_APP_CONFIG || path.join(REPO, "app", "config.js"),
 });
 
+// The country-scale Norway mosaic: XYZ tiles from labeller/server/norway_tiles.py (start it beside `npm run dev`).
+const NORWAY_TILES = process.env.LABELLER_NORWAY_TILES || "http://127.0.0.1:5181";
+const proxy = { "/norway": { target: NORWAY_TILES, changeOrigin: true } };
+
 export default {
   root: HERE,
-  base: "/",
+  // "/" locally; the Pages workflow sets LABELLER_BASE=/recoverHabloss/ (a project site lives under the repo name)
+  base: process.env.LABELLER_BASE || "/",
   // LABELLER_VITE_CACHE: a second dev server (the tests start their own) must not share the user's
   // dependency cache, which vite rewrites while it optimises.
   cacheDir: process.env.LABELLER_VITE_CACHE || path.join(os.homedir(), ".cache", "labeller-node", "vite-cache"),
@@ -41,7 +46,7 @@ export default {
   optimizeDeps: { include: ["geotiff", "proj4"] },
   plugins: [externalNodeModules, data, react()],
   worker: { format: "es" },
-  server: { host: "127.0.0.1", port: Number(process.env.LABELLER_PORT || 5180), strictPort: true, fs: { allow: [NM, HERE, path.join(REPO, "errapp")] } },
-  preview: { host: "127.0.0.1", port: Number(process.env.LABELLER_PORT || 5180), strictPort: true },
+  server: { host: "127.0.0.1", port: Number(process.env.LABELLER_PORT || 5180), strictPort: true, proxy, fs: { allow: [NM, HERE, path.join(REPO, "errapp")] } },
+  preview: { host: "127.0.0.1", port: Number(process.env.LABELLER_PORT || 5180), strictPort: true, proxy },
   build: { chunkSizeWarningLimit: 6000 },
 };

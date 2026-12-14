@@ -17,12 +17,12 @@ export interface FieldProps {
 export function Field({ label, helperText, children }: FieldProps) {
   return (
     <ChakraField.Root>
-      <ChakraField.Label fontSize="xs" color="gray.600">
+      <ChakraField.Label fontSize="xs" color="var(--muted)" width="100%">
         {label}
       </ChakraField.Label>
       {children}
       {helperText ? (
-        <ChakraField.HelperText fontSize="xs" color="gray.600">
+        <ChakraField.HelperText fontSize="xs" color="var(--muted)">
           {helperText}
         </ChakraField.HelperText>
       ) : null}

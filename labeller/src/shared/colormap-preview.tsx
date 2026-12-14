@@ -43,7 +43,7 @@ export function ColormapPreview({
       height={`${height}px`}
       borderRadius="sm"
       borderWidth="1px"
-      borderColor="gray.200"
+      borderColor="var(--line)"
       backgroundImage={`url(${spriteUrl})`}
       backgroundRepeat="no-repeat"
       backgroundSize={`100% ${rowCount * height}px`}

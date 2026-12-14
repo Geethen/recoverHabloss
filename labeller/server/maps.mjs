@@ -13,10 +13,10 @@
 import fs from "node:fs";
 import path from "node:path";
 
-/** The only runs served: the W1ac25 ensemble of the 20261118b label-policy arm, seed blocks 0 and 5.
- *  (H_*_W1ac25 runs are the hard-negative refits, a different model, and are deliberately not matched.) */
-export const RUN_RE = /^nature4_\d{8}_\d{6}_20261118b_W1ac25_s(0|5)$/;
-export const NINE_RE = /^(.+)_nature4_nine\.tif$/;
+// The run list and the file pattern live in runs.mjs (no node imports) so the browser's folder picker
+// (src/patchmap/local.ts) labels runs exactly as this server does.
+import { EXTRA_RUNS, NINE_RE, RUN_RE } from "./runs.mjs";
+export { EXTRA_RUNS, NINE_RE, RUN_RE };
 
 /** Every `*_nature4_nine.tif` of every matching run, with the geometry its sidecar json carries. */
 export function discoverMaps(inferenceDir) {
@@ -25,7 +25,8 @@ export function discoverMaps(inferenceDir) {
   try { runs = fs.readdirSync(inferenceDir); } catch { return out; }
   for (const run of runs.sort()) {
     const m = RUN_RE.exec(run);
-    if (!m) continue;
+    const extra = Object.hasOwn(EXTRA_RUNS, run) ? EXTRA_RUNS[run] : null;
+    if (!m && !extra) continue;
     const dir = path.join(inferenceDir, run);
     let files = [];
     try { files = fs.readdirSync(dir); } catch { continue; }
@@ -35,13 +36,14 @@ export function discoverMaps(inferenceDir) {
       const patch = n[1];
       const qml = file.replace(/\.tif$/, ".qml");
       // step 3: the 9-band posterior x 250 beside the class map, served by the same whitelist (loaded lazily by the client)
-      const probs = file.replace(/_nine\.tif$/, "_nine_probs.tif");
+      // (shared by the sharpened map: sharpening moves the arg-max only, the posterior is the same)
+      const probs = `${patch}_nature4_nine_probs.tif`;
       if (!files.includes(qml)) continue;                      // no legend, no map: codes come from the qml
       let meta = null;
       try { meta = JSON.parse(fs.readFileSync(path.join(dir, `${patch}_nature4.json`), "utf8")); } catch { /* geometry is read from the tif by the client */ }
       const [h, w] = meta?.shape ?? [null, null];
       out.push({
-        run, block: `s${m[1]}`, patch, file, qml, probs: files.includes(probs) ? probs : null,
+        run, block: (extra ?? `s${m[1]}`) + (n[2] ? " sharp" : ""), patch, file, qml, probs: files.includes(probs) ? probs : null,
         bounds: meta?.bbox ?? null,                            // [west, south, east, north], lon/lat
         epsg: meta?.epsg ?? null,
         size: w != null ? [w, h] : null,                       // [width, height] in 10 m cells

@@ -158,7 +158,9 @@ def test_labeller_end_to_end(server, browser, tmp_path):
     p = s.page
     # 1. similarity runs (CPU backend asserted in Session; WebGPU really is off)
     assert p.evaluate("navigator.gpu ? navigator.gpu.requestAdapter().then(a => a === null) : true")
-    p.wait_for_function("document.body.innerText.includes('Last pass')", timeout=180000)
+    # (the Engine & diagnostics section is collapsed by default, so read its status line by textContent; the default
+    # Change mode has its task before the tiles, so each tile runs as it loads and the line says that, not 'Last pass')
+    p.wait_for_function("/Last pass|as they loaded/.test(document.querySelector('[data-testid=engine-status]')?.textContent || '')", timeout=180000)
     p.screenshot(path=str(SHOTS / "01_similarity_cpu.png"))
 
     # 2. a click selects the cell label_cell.py names for that lon/lat

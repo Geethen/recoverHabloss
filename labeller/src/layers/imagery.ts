@@ -154,6 +154,27 @@ const WAYBACK_CONFIG_URL =
   'https://s3-us-west-2.amazonaws.com/config.maptiles.arcgis.com/waybackconfig.json';
 const WB_SOURCE = 'wayback-src';
 const WB_LAYER  = 'wayback-layer';
+// NEW (labeller): the archive is DOUBLE-BUFFERED. One source retiled in place (`setTiles`) dropped every tile on
+// screen at each V / B press and refilled it, so flipping years flashed the basemap through, and B did it twice
+// (the release-date pick, then the capture-date pick in the same millisecond). Now there are two slots: the next
+// release loads into the back one at opacity 0 and the two swap only once its tiles are in, so the old picture
+// stays up until the new one can replace it, and flipping back to the year just left is an instant swap.
+const WB_SLOTS = [{ src: WB_SOURCE, layer: WB_LAYER, url: null }, { src: WB_SOURCE + '-2', layer: WB_LAYER + '-2', url: null }];
+let wbFront = 0, wbSwapGen = 0;
+/** Both slots' layers, for whatever must apply to the archive as a whole (on/off, opacity). */
+function wbEachLayer(fn) { for (const sl of WB_SLOTS) if (map.getLayer(sl.layer)) fn(sl.layer); }
+/** Run `fn` once `src` has its tiles for this view (or after `capMs`, so a slow server cannot freeze the switch). */
+function wbWhenLoaded(src, fn, capMs = 6000) {
+  const t0 = performance.now();
+  let frames = 0;
+  const tick = () => {
+    frames++;   // give setTiles a couple of frames to queue its requests before "loaded" can mean anything
+    let ok = false;
+    try { ok = frames > 2 && map.isSourceLoaded(src); } catch (e) { ok = true; }
+    if (ok || performance.now() - t0 > capMs) fn(); else requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
 
 //: The two dates the label is about. Mid-year, because a release or a capture
 //: is a point in time and "2018" as a target should not favour January.
@@ -171,8 +192,18 @@ const wb = {
   year: null,        // NEW (labeller): 2018 / 2024 while a V / B single view is on
   pt: null,          // the point being labelled — what the record describes
   clickPt: null,     // wherever the interpreter last clicked, for inspection
-  metaA: null, metaB: null, onPointChange: null
+  metaA: null, metaB: null, onPointChange: null,
+  // NEW (labeller): which release and point each capture-date answer is FOR. A V / B press changes the
+  // release at once and the lookup lands seconds later; until then metaA is the PREVIOUS release's date,
+  // and the pill and a label saved in that window named it as this year's capture (read through wbMeta).
+  metaAFor: null, metaBFor: null
 };
+/** The capture-date answer for one side, or null while the one held belongs to another release / point. */
+function wbMeta(side) {
+  const m = side === 'a' ? wb.metaA : wb.metaB, f = side === 'a' ? wb.metaAFor : wb.metaBFor;
+  const idx = side === 'a' ? wb.idx : wbCmp.idxB;
+  return f && f.idx === idx && f.pt === wb.pt ? m : null;
+}
 const wbCmp = { map: null, on: false, idxB: 0, f: 0.5, els: null, onResize: null,
                 everSet: false };
 
@@ -206,7 +237,7 @@ function wbDateWords(m) {
 }
 
 function wbCaptureNote(side) {
-  const m = side === 'a' ? wb.metaA : wb.metaB;
+  const m = wbMeta(side);
   const r = side === 'a' ? wb.releases[wb.idx] : wb.releases[wbCmp.idxB];
   if (!wb.on || !r) return '';
   const rel = 'release ' + r.date;
@@ -755,21 +786,42 @@ function initWayback() {
     if (wbCmp.on) fillSelect(selB, wbCmp.idxB);
   }
 
-  function applyRelease() {
-    const r = wb.releases[wb.idx];
-    if (!r) return;
-    const src = map.getSource(WB_SOURCE);
-    if (src && src.setTiles) {
-      src.setTiles([r.tileUrl]);   // in-place retile: no flicker, marker untouched
-    } else {
-      map.addSource(WB_SOURCE, { type: 'raster', tiles: [r.tileUrl], tileSize: 256,
+  /** Put `url` on screen through the two slots (see WB_SLOTS). */
+  function wbShowUrl(url) {
+    const op = opacity.value / 100;
+    for (const sl of WB_SLOTS) {
+      if (map.getSource(sl.src)) continue;
+      sl.url = sl === WB_SLOTS[wbFront] ? url : null;
+      map.addSource(sl.src, { type: 'raster', tiles: [sl.url || url], tileSize: 256,
         maxzoom: 23, attribution: 'Esri World Imagery Wayback' });
       // ANCHOR_IMAGERY, not ANCHOR_OVERLAY: the archive is the basemap and
       // belongs under every overlay whichever was turned on first.
-      map.addLayer({ id: WB_LAYER, type: 'raster', source: WB_SOURCE,
-        paint: { 'raster-opacity': opacity.value / 100 } }, ANCHOR_IMAGERY);
+      map.addLayer({ id: sl.layer, type: 'raster', source: sl.src,
+        paint: { 'raster-opacity': sl === WB_SLOTS[wbFront] ? op : 0, 'raster-fade-duration': 0 } }, ANCHOR_IMAGERY);
+      if (sl.url == null) sl.url = url;
     }
-    map.setLayoutProperty(WB_LAYER, 'visibility', wb.on ? 'visible' : 'none');
+    wbEachLayer(id => map.setLayoutProperty(id, 'visibility', wb.on ? 'visible' : 'none'));   // the V/B imagery: Space leaves it alone
+    const front = WB_SLOTS[wbFront], back = WB_SLOTS[1 - wbFront];
+    const gen = ++wbSwapGen;   // a newer press supersedes a swap still waiting for its tiles
+    if (front.url === url) {
+      map.setPaintProperty(front.layer, 'raster-opacity', op);
+      map.setPaintProperty(back.layer, 'raster-opacity', 0);
+      return;
+    }
+    if (back.url !== url) { map.getSource(back.src).setTiles([url]); back.url = url; }
+    const swap = () => {
+      if (gen !== wbSwapGen) return;
+      wbFront = 1 - wbFront;
+      map.setPaintProperty(back.layer, 'raster-opacity', opacity.value / 100);
+      map.setPaintProperty(front.layer, 'raster-opacity', 0);
+    };
+    if (!wb.on) swap(); else wbWhenLoaded(back.src, swap);
+  }
+
+  function applyRelease() {
+    const r = wb.releases[wb.idx];
+    if (!r) return;
+    wbShowUrl(r.tileUrl);
     sel.value = String(wb.idx);
     const pos = viewPos(wb.idx);
     prev.disabled = pos >= wb.view.length - 1;   // older = later in the view
@@ -907,6 +959,7 @@ function initWayback() {
         if (err.name === 'AbortError') throw err;
         return { failed: true, date: null, error: err.message };
       });
+      const idxA = wb.idx, idxB = wbCmp.idxB;
       const [a, bm] = await Promise.all([
         side(wb.releases[wb.idx]),
         wbCmp.on ? side(wb.releases[wbCmp.idxB]) : Promise.resolve(null)
@@ -914,6 +967,8 @@ function initWayback() {
       if (gen !== wbMetaGen) return;
       wb.metaA = a;
       wb.metaB = wbCmp.on ? bm : null;
+      wb.metaAFor = { idx: idxA, pt };
+      wb.metaBFor = wbCmp.on ? { idx: idxB, pt } : null;
       let html = (wbCmp.on ? '◀ ' : '') + 'captured ' + fmtM(a);
       if (wbCmp.on) html += '<br>▶ captured ' + fmtM(bm);
       if ((a && a.failed) || (bm && bm.failed))
@@ -971,8 +1026,8 @@ function initWayback() {
     // CHANGED (labeller): in a V / B single view the one picture is measured against ITS year's target
     // (2024 -> B), not always against 2018: a correct 2024 view must not warn of a 4-year gap.
     const single = !wbCmp.on && wb.year != null;
-    one('a', wb.idx, wb.metaA, single && wb.year === 2024 ? WB_TARGET_B : WB_TARGET_A, 'left');
-    if (wbCmp.on) one('b', wbCmp.idxB, wb.metaB, WB_TARGET_B, 'right');
+    one('a', wb.idx, wbMeta('a'), single && wb.year === 2024 ? WB_TARGET_B : WB_TARGET_A, 'left');
+    if (wbCmp.on) one('b', wbCmp.idxB, wbMeta('b'), WB_TARGET_B, 'right');
     return out;
   }
 
@@ -1138,8 +1193,8 @@ function initWayback() {
       }
     } else {
       wb.on = false;
-      if (map.getLayer(WB_LAYER))
-        map.setLayoutProperty(WB_LAYER, 'visibility', 'none');
+      wbSwapGen++;
+      wbEachLayer(id => map.setLayoutProperty(id, 'visibility', 'none'));
       sel.disabled = prev.disabled = next_.disabled = opacity.disabled = true;
       localBox.disabled = cmpBox.disabled = snapBtn.disabled = true;
       if (cmpBox.checked) {
@@ -1154,7 +1209,7 @@ function initWayback() {
     }
   });
 
-  sel.addEventListener('change', () => { wb.touch++; wb.year = null; yearLabel = null; wb.idx = Number(sel.value); applyRelease(); });
+  sel.addEventListener('change', () => { sel.blur(); wb.touch++; wb.year = null; yearLabel = null; wb.idx = Number(sel.value); applyRelease(); });
   prev.addEventListener('click', () => {
     const p = viewPos(wb.idx);
     if (p < wb.view.length - 1) { wb.touch++; wb.year = null; yearLabel = null; wb.idx = wb.view[p + 1]; applyRelease(); }
@@ -1164,6 +1219,7 @@ function initWayback() {
     if (p > 0) { wb.touch++; wb.year = null; yearLabel = null; wb.idx = wb.view[p - 1]; applyRelease(); }
   });
   selB.addEventListener('change', () => {
+    selB.blur();
     wb.touch++; wbCmp.idxB = Number(selB.value); applyReleaseB();
   });
   prevB.addEventListener('click', () => {
@@ -1175,8 +1231,8 @@ function initWayback() {
     if (p > 0) { wb.touch++; wbCmp.idxB = wb.view[p - 1]; applyReleaseB(); }
   });
   opacity.addEventListener('input', () => {
-    if (map.getLayer(WB_LAYER))
-      map.setPaintProperty(WB_LAYER, 'raster-opacity', opacity.value / 100);
+    if (map.getLayer(WB_SLOTS[wbFront].layer))
+      map.setPaintProperty(WB_SLOTS[wbFront].layer, 'raster-opacity', opacity.value / 100);   // the back slot stays at 0
     if (wbCmp.map && wbCmp.map.getLayer('wayback-b'))
       wbCmp.map.setPaintProperty('wayback-b', 'raster-opacity', opacity.value / 100);
   });
@@ -1266,11 +1322,15 @@ function initWayback() {
   // NEW (labeller, V / B): the single view of one target year. In app style: two stages like
   // `wbSnapToTargets` (release date at once, then the release whose CAPTURE date at the point is
   // nearest), and the swipe is switched OFF, not torn down -- the checkbox stays in the card.
+  const wbBestKnown = {};   // year -> { pt, idx }: the capture-date pick, valid while the point is the same
   wb.showYear = async year => {
     const target = year === 2018 ? WB_TARGET_A : WB_TARGET_B;
     if (!wb.loaded) { const ok = await ensureLoaded(); if (!ok) return false; }
     if (cmpBox.checked) { cmpBox.checked = false; cmpBox.dispatchEvent(new Event('change')); }
-    wb.idx = wbNearestRelease(target);
+    // The capture-date pick already made for this point and year is stage one when there is one: otherwise every
+    // press showed the release-date pick first and swapped to the same capture-date pick a moment later.
+    const known = wbBestKnown[year];
+    wb.idx = known && known.pt === wb.pt && wb.view.includes(known.idx) ? known.idx : wbNearestRelease(target);
     wb.year = year;
     refreshSelects(); applyRelease();
     if (wb.pt) {
@@ -1279,6 +1339,7 @@ function initWayback() {
       const gen = ++refineGen, pt = wb.pt;
       const alive = () => gen === refineGen && pt === wb.pt && wb.year === year;
       wbBestRelease(wb.view, target, pt, null, alive).then(i => {
+        if (i != null && pt === wb.pt) wbBestKnown[year] = { pt, idx: i };
         if (alive() && i != null && i !== wb.idx) { wb.idx = i; refreshSelects(); applyRelease(); }
       }).catch(() => { /* the release-date pick stands */ });
     }
@@ -2237,25 +2298,39 @@ function eeDiagnose(err) {
 // The mapid is minted per point, so the collection reductions run over a 7 km
 // box rather than over the globe at every tile. It is also re-minted when the
 // point changes, which is why the layer is torn down rather than hidden.
-const eeActive = { key: null, layerId: null, forPoint: null, gen: 0 };
+const eeActive = { key: null, layerId: null, forPoint: null, gen: 0, slot: 0, retire: null };
+// NEW (labeller): a V / B swap between the two members of a pair (dw18 <-> dw24, esri18 <-> esri24) used to remove the
+// layer at once and mint the other from scratch, so every press blanked the overlay for a getMap round trip and a
+// tile load. Now the new layer goes in the other slot over the old one, which is removed once the new tiles are in
+// (`retire`), and a mint for the same layer and point is reused for EE_MINT_TTL_MS.
+const eeMintCache = new Map();
+const EE_MINT_TTL_MS = 20 * 60 * 1000;
 
-function eeLayerId() { return 'ee-active'; }
-
-function eeClearLayer() {
-  const id = eeLayerId();
+function eeLayerId() { return eeActive.slot ? 'ee-active-2' : 'ee-active'; }
+function eeRemove(id) {
   if (map && map.getLayer(id)) map.removeLayer(id);
   if (map && map.getSource(id)) map.removeSource(id);
+}
+
+function eeClearLayer() {
+  eeRemove(eeLayerId());
+  if (eeActive.retire) { eeRemove(eeActive.retire); eeActive.retire = null; }
   eeActive.layerId = null;
   eeActive.forPoint = null;
 }
 
-function eeSelectLayer(key) {
+/** @param keep  a V / B swap: keep the current layer on screen until its replacement has tiles */
+function eeSelectLayer(key, keep = false) {
   // Radio, not checkbox: two semi-transparent global rasters stacked on the
   // imagery is not two priors, it is a colour soup.
   eeActive.key = (eeActive.key === key) ? null : key;
   document.querySelectorAll('[data-ee]').forEach(b =>
     b.classList.toggle('on', b.dataset.ee === eeActive.key));
-  eeClearLayer();
+  if (keep && eeActive.key && map.getLayer(eeLayerId())) {
+    if (eeActive.retire) eeRemove(eeActive.retire);
+    eeActive.retire = eeLayerId();
+    eeActive.forPoint = null;
+  } else eeClearLayer();
   renderEELegend();
   // And the same argument one level up: a 70%-opaque global class raster over
   // a 0.5 m aerial survey is not two readings either. Picking a layer turns the
@@ -2289,8 +2364,11 @@ function eeShowLayer(point) {
   const { image, vis } = built;
   // getMap is the SDK's alias for getMapId and survives minification; the
   // callback carries `urlFormat`, which is already an {z}/{x}/{y} template.
-  image.getMap(vis, (m, failure) => {
+  const cacheKey = key + '|' + p.id;
+  const cached = eeMintCache.get(cacheKey);
+  const minted = (m, failure) => {
     if (gen !== eeActive.gen) return;   // newer point asked
+    if (m && m.urlFormat) eeMintCache.set(cacheKey, { url: m.urlFormat, at: Date.now() });
     if (!m || !m.urlFormat) {
       // An empty answer is NOT "no disturbance here". Say which it is -- and
       // "outside coverage" is the WRONG half of that for a permission denial,
@@ -2302,17 +2380,28 @@ function eeShowLayer(point) {
         + eeFailureAdvice(String(failure || '')));
       return;
     }
-    eeClearLayer();
+    const old = eeActive.retire;
+    if (old) {
+      // the swap: the new layer goes in the OTHER slot, on top of the old one, which goes once the new tiles are in
+      eeActive.retire = null;
+      eeActive.slot = old === 'ee-active' ? 1 : 0;
+      eeRemove(eeLayerId());           // a third press can land here before the second one's old layer went
+      // unless a later swap has made `old` the active layer again
+      wbWhenLoaded(eeLayerId(), () => { if (eeActive.layerId !== old) eeRemove(old); });
+    } else eeClearLayer();
     map.addSource(eeLayerId(), { type: 'raster', tiles: [m.urlFormat],
                                  tileSize: 256 });
     map.addLayer({ id: eeLayerId(), type: 'raster', source: eeLayerId(),
-      paint: { 'raster-opacity': $('ee-opacity').value / 100 } }, ANCHOR_OVERLAY);
+      layout: { visibility: eeHiddenBySpace() ? 'none' : 'visible' },   // Space may have been pressed while getMap was in flight
+      paint: { 'raster-opacity': $('ee-opacity').value / 100, 'raster-fade-duration': 0 } }, ANCHOR_OVERLAY);
     eeActive.layerId = eeLayerId();
     eeActive.forPoint = p.id;
     eeActive.minted = p;
     eeActive.tiles = m.urlFormat;     // kept so a tile error can be read back
     eeLayerNote('');
-  });
+  };
+  if (cached && Date.now() - cached.at < EE_MINT_TTL_MS) { minted({ urlFormat: cached.url }, null); return; }
+  image.getMap(vis, minted);
 }
 
 /** Provenance and legend for the active layer. Nothing goes on screen without
@@ -2321,6 +2410,8 @@ function eeShowLayer(point) {
  *  choosing another layer shows its legend again. */
 var legendDismissedFor = null;
 function renderEELegend() {
+  // the legend's Space state follows the ACTIVE layer, which can change while hidden (a paired V/B layer stays shown)
+  document.documentElement.classList.toggle('layers-hidden', eeHiddenBySpace());
   const el = $('ee-legend'), box = $('ee-legend-box');
   if (!el || !box) return;
   const spec = EE_LAYERS[eeActive.key];
@@ -2621,22 +2712,35 @@ function initEE() {
 // NEW (labeller): the stack, the card chrome, the point, V / B
 // ════════════════════════════════════════════════════════════════════════════
 
-/** The app declares its rasters in the map style (`buildMap`, 2662-2680). The labeller's style is the
- *  Carto dark map the example shipped, so the same layers are added to it once it has loaded, all of them
+/** The app declares its rasters in the map style (`buildMap`, 2662-2680). The labeller's style is still the
+ *  Carto dark map the example shipped (it supplies the style's glyphs/sprites and the `boundary_country_outline`
+ *  anchor), but it is no longer what is SEEN: Esri World Imagery is the default basemap (`DEFAULT_BASE`) and
+ *  covers it, Carto's boundaries and labels are hidden unless the "Dark map" option is picked. The
+ *  same layers as before are added to it once it has loaded, all of them
  *  BELOW the `deck-floor` sentinel. deck.gl's ZarrLayer is given `beforeId: 'deck-floor'` and the other
  *  deck layers sit at the top of the style, so the order is: Carto, basemaps, `imagery-slot` (Wayback),
  *  `labels`, Earth Engine, [deck-floor], embeddings, Carto's boundaries and labels, deck's own layers. */
 export const DECK_FLOOR = 'deck-floor';
+//: NEW (labeller): the Carto layers that sit ABOVE the floor (country/state boundaries and every place
+//: label). Over the dark map they are the map's furniture; over imagery they are white-on-dark clutter that
+//: the deck layers would have to draw under, so they are shown only with the dark map (`applyBase`) and the
+//: "Esri imagery + place labels" option brings its own labels back.
+let CARTO_TOP = [];
+/** The basemap shown on first paint: Esri World Imagery, which is what the deployed app opens on
+ *  (`base-select`'s first, and so selected, option in app/label_app.html 219-224). */
+export const DEFAULT_BASE = 'esri';
 function addStack() {
   if (map.getLayer(DECK_FLOOR)) return;
   const before = map.getLayer('boundary_country_outline') ? 'boundary_country_outline' : undefined;
   map.addLayer({ id: DECK_FLOOR, type: 'background', layout: { visibility: 'none' },
                  paint: { 'background-opacity': 0 } }, before);
+  { const ls = map.getStyle().layers || [], at = ls.findIndex(l => l.id === DECK_FLOOR);
+    CARTO_TOP = at < 0 ? [] : ls.slice(at + 1).filter(l => l.type !== 'custom' && !/^deck|^base-|^labels$|^wayback|^ee-active$|^imagery-slot$/.test(l.id)).map(l => l.id); }
   for (const [k, b] of Object.entries(BASES)) {
     map.addSource('base-' + k, { type: 'raster', tiles: b.tiles, tileSize: 256,
                                  maxzoom: b.maxzoom, attribution: b.attribution });
     map.addLayer({ id: 'base-' + k, type: 'raster', source: 'base-' + k,
-                   layout: { visibility: 'none' } }, DECK_FLOOR);
+                   layout: { visibility: 'none' }, paint: { 'raster-fade-duration': 0 } }, DECK_FLOOR);
   }
   // The Wayback slot: declared with the rest, not reached for at insertion time (see ANCHOR_IMAGERY).
   map.addLayer({ id: ANCHOR_IMAGERY, type: 'background', layout: { visibility: 'none' },
@@ -2644,6 +2748,24 @@ function addStack() {
   map.addSource('labels', { type: 'raster', tiles: LABEL_TILES, tileSize: 256, maxzoom: 19 });
   map.addLayer({ id: 'labels', type: 'raster', source: 'labels',
                  layout: { visibility: 'none' } }, DECK_FLOOR);
+  applyBase(DEFAULT_BASE);
+}
+
+/** Show one basemap: the `base-select` change handler's body, factored out so first paint and the picker
+ *  are one code path. 'carto' = the style's own dark map (every `base-*` raster off). */
+const S2C_PAIR = { s2c2018: 's2c2024', s2c2024: 's2c2018' };
+function applyBase(v) {
+  const base = v === 'esri-labels' ? 'esri' : v;
+  // NEW (labeller): the other V / B year of Sentinel-2 cloudless is kept loaded at opacity 0, so V / B is an
+  // opacity swap over tiles already in, not a layer switched on from nothing and faded in over the basemap.
+  const partner = S2C_PAIR[base];
+  for (const k of Object.keys(BASES)) {
+    map.setLayoutProperty('base-' + k, 'visibility', k === base || k === partner ? 'visible' : 'none');
+    map.setPaintProperty('base-' + k, 'raster-opacity', k === base ? 1 : 0);
+  }
+  map.setLayoutProperty('labels', 'visibility', !hidden && v === 'esri-labels' ? 'visible' : 'none');
+  for (const id of CARTO_TOP)
+    if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', !hidden && v === 'carto' ? 'visible' : 'none');
 }
 
 /** CARDS_OPEN_BY_DEFAULT .. initChrome (app.js 8893-8921, theme part not ported). */
@@ -2673,6 +2795,34 @@ function initChrome() {
   });
 }
 
+// ── Space: hide everything but the imagery (the basemap and whatever V / B shows) ─────────────────────────────────────────────────
+// NEW (labeller; the deployed app binds Space to no hide). The deck layers are hidden by App.tsx (`visible`
+// props, so the embedding tiles stay loaded). Here ONE flag, `hidden`, is read by every place that shows
+// something (applyBase, applyRelease, the Earth Engine getMap callback, `syncHidden`) and the DOM furniture
+// (the Earth Engine legend) is hidden by an `html.layers-hidden`
+// class in layers.css. Nothing is snapshotted: restoring re-derives what is shown from the CURRENT model
+// (mapSource, wb.on, the active Earth Engine layer, the picker), so a switch made while hidden is honoured.
+let hidden = false;
+/** An Earth Engine layer with a 2018/2024 pair (Dynamic World, ESRI land cover) is a V/B view: Space leaves it
+ *  on screen. Any other Earth Engine layer is an overlay and Space hides it. */
+function eeHiddenBySpace() { return hidden && !!eeActive.key && !EE_YEAR_PAIR[eeActive.key]; }
+function syncHidden() {
+  if (!map) return;
+  document.documentElement.classList.toggle('layers-hidden', eeHiddenBySpace());   // the legend goes with its layer
+  // Wayback (single view or the 2018/2024 swipe) is the V/B imagery and is NOT hidden: V and B own it, Space does not.
+  if (map.getLayer(eeLayerId()))
+    map.setLayoutProperty(eeLayerId(), 'visibility', eeHiddenBySpace() ? 'none' : 'visible');
+  norSync();                                          // the Norway map is an overlay: Space hides it
+  applyBase($('base-select').value);                  // place labels + Carto's furniture
+  updateYearNote();
+}
+/** @param {boolean} on  hide (true) or restore (false); idempotent either way. */
+function setLayersHidden(on) {
+  if (hidden === !!on) return;
+  hidden = !!on;
+  syncHidden();
+}
+
 /** The basemap picker: initLayerControls (app.js 3078-3101), minus the batch overlays. */
 function initLayerControls() {
   initLegendBox();
@@ -2689,11 +2839,8 @@ function initLayerControls() {
 
   $('base-select').addEventListener('change', e => {
     const v = e.target.value;
-    const base = v === 'esri-labels' ? 'esri' : v;
-    for (const k of Object.keys(BASES))
-      map.setLayoutProperty('base-' + k, 'visibility', k === base ? 'visible' : 'none');
-    map.setLayoutProperty('labels', 'visibility',
-      v === 'esri-labels' ? 'visible' : 'none');
+    e.target.blur();   // a focused <select> is a typing field to keys.ts and would own Space (the other panels blur theirs)
+    applyBase(v);
     // Picking a basemap is asking to SEE it, and both of the layers above it
     // are opaque enough to make this control look broken otherwise. Wayback
     // especially: it covers every basemap completely, so choosing the 2018
@@ -2738,7 +2885,7 @@ function describeScreen() {
     }
     if (!r) return { text: 'Wayback', year: null };
     const a = g.find(x => x.side === 'left');
-    const cap = wbIso(wb.metaA);
+    const cap = wbIso(wbMeta('a'));
     const target = wb.year === 2018 ? WB_TARGET_A : wb.year === 2024 ? WB_TARGET_B : null;
     const date = cap || r.date;
     return { text: 'Wayback ' + (cap ? 'capture ' + cap + ' (release ' + r.date + ')' : 'release ' + r.date)
@@ -2780,7 +2927,7 @@ async function showYear(year) {
     } else if (!EE.ready) {
       msg = 'Earth Engine is not connected.';
     } else if (eeActive.key !== pair[year]) {
-      eeSelectLayer(pair[year]);
+      eeSelectLayer(pair[year], true);
     }
   } else if (/^s2c\d{4}$/.test($('base-select').value)) {
     const sel = $('base-select');
@@ -2797,8 +2944,72 @@ async function showYear(year) {
 /** A new selected point, or a new place to look at. The app's `flyToPoint` tail (2875-2881): the
  *  capture-date read-out and the archive's local filter follow the point, and so does the Earth Engine
  *  overlay (`eeOnPointChange`, called from goTo). The labeller does not recentre the map here. */
+// ── NEW (labeller): the country-scale Norway classification mosaic ──────────────────────────────────────────
+// Served as XYZ PNG tiles by labeller/server/norway_tiles.py (proxied at /norway by vite), because the mosaic
+// (122k x 154k px) cannot go through the patch picker's whole-GeoTIFF path. One raster layer just under
+// `deck-floor` (above basemaps, Wayback and Earth Engine), hidden by Space, and a class read-out at the
+// selected cell from the full-resolution pixel. Absent tile server -> the section stays hidden.
+const NOR = { layers: [], id: null, pt: null, seq: 0 };
+const NOR_SRC = 'norway-map';
+function norSync() {
+  if (!map || !map.getLayer(NOR_SRC)) return;
+  map.setLayoutProperty(NOR_SRC, 'visibility', $('nor-on').checked && !hidden ? 'visible' : 'none');
+  map.setPaintProperty(NOR_SRC, 'raster-opacity', Number($('nor-op').value));
+}
+function norSetLayer(id) {
+  const L = NOR.layers.find(l => l.id === id);
+  if (!L) return;
+  NOR.id = id;
+  if (map.getLayer(NOR_SRC)) map.removeLayer(NOR_SRC);
+  if (map.getSource(NOR_SRC)) map.removeSource(NOR_SRC);
+  map.addSource(NOR_SRC, { type: 'raster', tiles: [`${location.origin}/norway/${id}/{z}/{x}/{y}.png`], tileSize: 256,
+                           bounds: L.bounds, minzoom: 0, maxzoom: 22, attribution: `${L.name} (${L.file})` });
+  map.addLayer({ id: NOR_SRC, type: 'raster', source: NOR_SRC, layout: { visibility: 'none' },
+                 paint: { 'raster-fade-duration': 0, 'raster-resampling': 'nearest' } }, DECK_FLOOR);
+  $('nor-name').textContent = `— ${L.name}`;
+  $('nor-legend').innerHTML = L.legend.map(e =>
+    `<div><span style="display:inline-block;width:10px;height:10px;margin-right:5px;vertical-align:-1px;background:${esc(e.color)}"></span>${e.code} ${esc(e.label)}</div>`).join('');
+  norSync();
+  norReadout();
+}
+async function norReadout() {
+  const el = $('nor-val');
+  if (!el) return;
+  if (!NOR.id || !NOR.pt || !$('nor-on').checked) { el.textContent = ''; return; }
+  const seq = ++NOR.seq;
+  try {
+    const r = await fetch(`/norway/${NOR.id}/value?lon=${NOR.pt.lon}&lat=${NOR.pt.lat}`);
+    const j = await r.json();
+    if (seq !== NOR.seq) return;
+    el.textContent = j.label ? `at the cell: ${j.label} [code ${j.code}]` : 'at the cell: outside the map';
+  } catch { if (seq === NOR.seq) el.textContent = ''; }
+}
+async function initNorway() {
+  let layers;
+  try {
+    const r = await fetch('/norway/layers.json');
+    if (!r.ok) return;
+    layers = await r.json();
+  } catch { return; }
+  if (!Array.isArray(layers) || !layers.length) return;
+  NOR.layers = layers;
+  const sel = $('nor-layer');
+  sel.innerHTML = layers.map(l => `<option value="${esc(l.id)}">${esc(l.id.replace(/_/g, ' '))}</option>`).join('');
+  sel.addEventListener('change', e => { norSetLayer(e.target.value); e.target.blur(); });
+  $('nor-on').addEventListener('change', e => {
+    $('nor-legend').style.display = e.target.checked ? '' : 'none';
+    norSync(); norReadout(); e.target.blur();
+  });
+  $('nor-op').addEventListener('input', () => norSync());
+  $('nor-op').addEventListener('change', e => e.target.blur());
+  $('nor-box').style.display = '';
+  norSetLayer(layers[0].id);
+}
+
 function setPoint(p) {
   if (!p) return;
+  NOR.pt = { lon: p.lon, lat: p.lat };
+  norReadout();
   wb.pt = { lng: p.lon, lat: p.lat };
   wb.clickPt = null;
   if ($('wb-click')) $('wb-click').style.display = 'none';
@@ -2831,7 +3042,8 @@ async function loadAppConfig() {
     if (!window.LABEL_APP_CONFIG) {
       await new Promise((ok, bad) => {
         const el = document.createElement('script');
-        el.src = '/app-config.js';
+        // under the site's base path on GitHub Pages (the workflow writes it from the LABEL_APP_CONFIG_JS secret)
+        el.src = `${import.meta.env.BASE_URL}app-config.js`;
         el.onload = () => ok(); el.onerror = () => bad(new Error('no /app-config.js'));
         document.head.appendChild(el);
       });
@@ -2857,6 +3069,8 @@ export type ImageryApi = {
   showYear: (year: 2018 | 2024) => Promise<string>;
   /** imagery_a / imagery_b for a saved label: the capture notes of the imagery on screen (app.js 1483). */
   captureNotes: () => { a: string; b: string };
+  /** Space: hide (true) or restore (false) everything in the map style / DOM except the basemap imagery. */
+  setHidden: (on: boolean) => void;
   /** For the Playwright test: the module's own state, read-only by convention. */
   debug: () => unknown;
 };
@@ -2865,10 +3079,11 @@ export async function mountImagery(m, h): Promise<ImageryApi> {
   map = m; host = h;
   // React StrictMode mounts the map twice in development: whatever a first mount left behind (the
   // swipe's second map, an open archive, a layer id) belongs to a map that is gone.
-  wb.on = false; wb.loaded = false; wb.idx = 0; wb.year = null; wb.metaA = wb.metaB = null;
+  wb.on = false; wb.loaded = false; wb.idx = 0; wb.year = null; wb.metaA = wb.metaB = wb.metaAFor = wb.metaBFor = null;
+  for (const sl of WB_SLOTS) sl.url = null; wbFront = 0; wbSwapGen++;
   wbCmp.map = null; wbCmp.els = null; wbCmp.on = false; wbCmp.everSet = false;
-  mapSource = 'base'; mapSourceBusy = false; yearLabel = null;
-  eeActive.key = null; eeActive.layerId = null; eeActive.forPoint = null; eeActive.minted = null;
+  mapSource = 'base'; mapSourceBusy = false; yearLabel = null; hidden = false; document.documentElement.classList.remove('layers-hidden');
+  eeActive.key = null; eeActive.layerId = null; eeActive.forPoint = null; eeActive.minted = null; eeActive.slot = 0; eeActive.retire = null; eeMintCache.clear();
   EE.ready = false; EE.loading = false;
   await loadAppConfig();
   const root = document.createElement('div');
@@ -2890,15 +3105,17 @@ export async function mountImagery(m, h): Promise<ImageryApi> {
   initLayerControls();
   initWayback();
   initEE();
+  NOR.layers = []; NOR.id = null; NOR.pt = null;
+  initNorway();
   updateYearNote();
   idle(() => { if (wb.warm) wb.warm(); });
   return {
-    setPoint, showYear,
+    setPoint, showYear, setHidden: setLayersHidden,
     // b only while the swipe is on: with one picture on screen there is no second imagery to record
     captureNotes: () => ({ a: wbCaptureNote('a'), b: wbCmp.on ? wbCaptureNote('b') : '' }),
     debug: () => ({ mapSource, wbYear: wb.year, wbOn: wb.on, wbCmpOn: wbCmp.on, wbIdx: wb.idx, wbIdxB: wbCmp.idxB,
                     release: wb.releases[wb.idx]?.date, releaseB: wb.releases[wbCmp.idxB]?.date,
                     ee: { ready: EE.ready, key: eeActive.key, layer: eeActive.layerId },
-                    base: $('base-select').value, yearLabel: yearLabel && yearLabel.text }),
+                    base: $('base-select').value, hidden, yearLabel: yearLabel && yearLabel.text }),
   };
 }

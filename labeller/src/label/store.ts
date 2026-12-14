@@ -5,8 +5,8 @@
 // export directly; the four columns that only this app has (epsg, cell_x, cell_y, year_shown)
 // come after them.
 import { LABEL_CELL_M, type S2Cell, utmForward, utmInverse } from "./cell.js";
-import type { LonLat, PolyCells } from "./polygon.js";
-import { wktOfRing } from "./polygon.js";
+import type { LonLat, PolyCells, Run } from "./polygon.js";
+import { runsToText, wktOfRing } from "./polygon.js";
 import { isChange, transitionLabel, UNINTERP_REASONS } from "./classes.js";
 
 export const APP_VERSION = "labeller-0.1.0";
@@ -26,6 +26,9 @@ export const EXPORT_COLS = [
   "assigned", "blind_transition", "mismatch_reason",
   // this app only:
   "epsg", "cell_x", "cell_y", "year_shown",
+  // a polygon/box saved in classifier mode: ONLY the cells the classifier showed inside it carry the label
+  // (runs, as `runsToText`). Empty = every cell of the geometry.
+  "cell_mask",
   // step 2: a polygon label is ONE row (point_id = polygon id, lon/lat = centroid) with its ring here as
   // WKT (EPSG:4326, lon lat); empty on a cell label. Always the last column.
   "geometry",
@@ -70,6 +73,9 @@ export type LabelRecord = {
   year_shown: number;
   /** WKT POLYGON of a polygon label, "" (or absent in labels stored by step 1) for a cell label. */
   geometry?: string;
+  /** Polygon label saved in a model mode: the cells that carry the label, `row:c0-c1;...` (absolute cell indices on
+   *  the label's UTM lattice). "" / absent = every cell of `geometry`. */
+  cell_mask?: string;
 };
 
 export type Draft = {
@@ -147,7 +153,7 @@ export function buildRecord(cell: S2Cell, d: Draft, yearShown: number, expert: s
     uninterpretable_reason: un ? (d.reason === "other" ? "other: " + d.reasonText.trim() : d.reason ?? "") : "",
     imagery_a: imagery.a, imagery_b: imagery.b, app_version: APP_VERSION,
     assigned: "", blind_transition: "", mismatch_reason: "",
-    epsg: cell.epsg, cell_x: cell.x0, cell_y: cell.y0, year_shown: yearShown, geometry: "",
+    epsg: cell.epsg, cell_x: cell.x0, cell_y: cell.y0, year_shown: yearShown, geometry: "", cell_mask: "",
   };
 }
 
@@ -157,13 +163,15 @@ export const isPolygonRecord = (r: Pick<LabelRecord, "geometry">): boolean => !!
  *  centroid; its cells are DERIVED from `geometry` (polygonCells), never stored. `id` re-saves an
  *  existing polygon under its own id (editing a label must not mint a second one). */
 export function buildPolygonRecord(ring: LonLat[], pc: PolyCells, d: Draft, yearShown: number, expert: string,
-                                   secondsOnPoint: number, id?: string, imagery?: { a: string; b: string }): LabelRecord {
+                                   secondsOnPoint: number, id?: string, imagery?: { a: string; b: string },
+                                   mask?: { runs: Run[] } | null): LabelRecord {
   const [lon, lat] = pc.centroid;
   const [cx, cy] = utmForward(lon, lat, pc.epsg);
   const cell = { epsg: pc.epsg, x0: Math.floor(cx / LABEL_CELL_M) * LABEL_CELL_M, y0: Math.floor(cy / LABEL_CELL_M) * LABEL_CELL_M, ring: [] as [number, number][] };
   const rec = buildRecord(cell, d, yearShown, expert, secondsOnPoint, imagery);
   return { ...rec, point_id: id ?? `poly_${pc.epsg}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-           lon, lat, channel: "explore_polygon", geometry: wktOfRing(ring) };
+           lon, lat, channel: mask ? "explore_polygon_masked" : "explore_polygon", geometry: wktOfRing(ring),
+           cell_mask: mask ? runsToText(mask.runs) : "" };
 }
 
 /** loadForm() in app/js/app.js: `<key>` or `other: <what they typed>` back apart. */
@@ -310,6 +318,7 @@ export function recordFromExport(r: Record<string, string>): LabelRecord | null 
     app_version: r.app_version ?? "", assigned: r.assigned ?? "", blind_transition: r.blind_transition ?? "",
     mismatch_reason: r.mismatch_reason ?? "",
     epsg, cell_x: cx, cell_y: cy, year_shown: Number(r.year_shown || 0), geometry: r.geometry ?? "",
+    cell_mask: r.cell_mask ?? "",
   };
 }
 
@@ -322,4 +331,53 @@ export function downloadText(filename: string, text: string, type = "text/csv;ch
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+// ── Checked patches ─────────────────────────────────────────────────────────
+// A patch the labeller has looked over and judged, whether or not it got a label. "No polygons" alone cannot
+// tell "the model is right here" from "never looked": the mark is what says the first. Kept per expert, beside
+// the labels (same namespacing), and exported as its own CSV (one row per patch).
+const lsCheckedKey = (expertId: string): string => `labeller:checked:v1:${expertId}`;
+
+export type CheckedPatch = {
+  patch: string;
+  /** the seed block / run shown when it was marked (what was judged) */
+  block: string;
+  run: string;
+  expert_id: string;
+  labeller: string;
+  checked_at: string;
+  /** saved labels inside the patch's bounding box at the time it was marked (0 = judged correct as mapped) */
+  labels_at_check: number;
+};
+
+export function loadChecked(expert: string): Record<string, CheckedPatch> {
+  try {
+    const raw = localStorage.getItem(lsCheckedKey(slugExpert(expert)));
+    return raw ? (JSON.parse(raw) as Record<string, CheckedPatch>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** `null` on success, else why it was not stored (as persistLabels). */
+export function persistChecked(expert: string, checked: Record<string, CheckedPatch>): string | null {
+  try {
+    localStorage.setItem(lsCheckedKey(slugExpert(expert)), JSON.stringify(checked));
+    return null;
+  } catch (e) {
+    console.warn("localStorage write failed", e);
+    return e instanceof DOMException && (e.name === "QuotaExceededError" || e.code === 22)
+      ? "browser storage is full" : "browser storage is unavailable";
+  }
+}
+
+export const CHECKED_COLS = ["campaign", "patch_id", "block", "run", "expert_id", "labeller", "checked_at", "labels_at_check"] as const;
+
+export function checkedCsv(rows: CheckedPatch[]): string {
+  const q = (v: unknown): string => { const s = String(v ?? ""); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const out = [CHECKED_COLS.join(",")];
+  for (const r of [...rows].sort((a, b) => a.patch.localeCompare(b.patch)))
+    out.push([CAMPAIGN, r.patch, r.block, r.run, r.expert_id, r.labeller, r.checked_at, r.labels_at_check].map(q).join(","));
+  return out.join("\n") + "\n";
 }

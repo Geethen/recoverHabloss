@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import "../label/label.css";
 import type { S2Cell } from "../label/cell.js";
 import {
-  CHANGE_YEARS, CLASSES, FLAGS, isChange, TRANSITION_LEGEND, transitionLabel, UNINTERP_REASONS,
+  CHANGE_YEARS, CLASSES, cribsheetUrl, FLAGS, isChange, TRANSITION_LEGEND, transitionLabel, UNINTERP_REASONS,
 } from "../label/classes.js";
 import type { Draft } from "../label/store.js";
 import { saveable } from "../label/store.js";
@@ -20,6 +20,9 @@ export type LabelPanelProps = {
   poly: PolyInfo | null;
   /** step 2: vertices so far while a polygon is being drawn, else null */
   drawing: number | null;
+  /** the box tool is active (its rectangle is on the map; Enter labels its cells) */
+  boxing: boolean;
+  onBox: () => void;
   /** step 2: Google Earth and Wayback links for the selection (app.js 2167-2171) */
   links: PanelLinks | null;
   /** step 2: what the loaded patch map says at the selection, one line each */
@@ -28,6 +31,7 @@ export type LabelPanelProps = {
   onDraw: () => void;
   onDelete: () => void;
   onExportGeo: () => void;
+  onExportPoints: () => void;
   onExportCells: () => void;
   cell: S2Cell | null;
   cellId: string | null;
@@ -118,7 +122,9 @@ export function LabelPanel(p: LabelPanelProps) {
         </div>
         <div className="cellbox" style={{ marginTop: 8 }}>
           {p.drawing != null ? (
-            <span data-testid="draw-status">Drawing a polygon: {p.drawing} vertice{p.drawing === 1 ? "" : "s"}. Click to add one; Enter or double-click closes; Backspace drops the last; Esc cancels.</span>
+            <span data-testid="draw-status" style={{ wordBreak: "normal" }}>Drawing a polygon: {p.drawing} vertice{p.drawing === 1 ? "" : "s"}. Click to add one; Enter or double-click closes; Backspace drops the last; Esc cancels.</span>
+          ) : p.boxing ? (
+            <span data-testid="box-status" style={{ wordBreak: "normal" }}>Box tool: drag its edges or corners to size it, its inside to move it. Every 10 m cell in it is one label. Enter labels them, Esc cancels.</span>
           ) : p.poly ? (
             <>
               <b data-testid="cell-id">{p.poly.id ?? "new polygon"}</b><br />
@@ -135,7 +141,7 @@ export function LabelPanel(p: LabelPanelProps) {
               {p.links && <ExtLinks links={p.links} />}<br />
               {p.isSaved ? "saved (editing re-saves)" : "not saved"} · embedding year on screen: {p.yearShown}
             </>
-          ) : "Click the map to select a 10 m cell, or press P to draw a polygon."}
+          ) : "Click the map to select a 10 m cell (O: the point tool, for a run of point samples), or press P to draw a polygon (or use the box tool)."}
           {p.modelRead.length > 0 && (
             <div data-testid="model-read" style={{ marginTop: 4 }}>
               {p.modelRead.map((l, i) => <div key={i}>{l}</div>)}
@@ -145,7 +151,12 @@ export function LabelPanel(p: LabelPanelProps) {
 
         {([["2018", "Land cover in 2018", "ASD", "c2018"], ["2024", "Land cover in 2024", "ZXC", "c2024"]] as const).map(([year, title, keys, field]) => (
           <div className="sec" key={year}>
-            <div className="lab" role="heading" aria-level={2}>{title} <span className="kbd-hint">{[...keys].map((k) => <kbd key={k}>{k}</kbd>)}</span></div>
+            <div className="lab" role="heading" aria-level={2}>{title} <span className="kbd-hint">{[...keys].map((k) => <kbd key={k}>{k}</kbd>)}</span>
+              {year === "2018" && (
+                // app/label_app.html 417-419 (`#legend-crib`): the full definitions one click from the class buttons
+                <a className="crib" data-testid="cribsheet-link" href={cribsheetUrl()} target="_blank" rel="noopener"
+                  title="Open the campaign's full LUCAS class definitions, with the worked cases">Class definitions (LUCAS) ↗</a>
+              )}</div>
             <div className="choices">
               {CLASSES.map((c) => (
                 <button key={c.key} className={`choice ${c.css}${d[field] === c.key ? " on" : ""}${un ? " dim" : ""}`}
@@ -234,6 +245,8 @@ export function LabelPanel(p: LabelPanelProps) {
         <div className="row" style={{ marginTop: 6 }}>
           <button className="mini" data-testid="draw-polygon" onClick={(e) => { p.onDraw(); e.currentTarget.blur(); }}
             title="Draw a polygon on the map and label it like a cell (P)">{p.drawing != null ? "Cancel polygon" : "Draw polygon"} <kbd>P</kbd></button>
+          <button className="mini" data-testid="draw-box" onClick={(e) => { p.onBox(); e.currentTarget.blur(); }}
+            title="Draw a box on the map and label every 10 m cell in it as one label (the toolbar's box tool)">{p.boxing ? "Cancel box" : "Draw box"}</button>
           <button className="mini" data-testid="delete-label" disabled={!p.canDelete} onClick={(e) => { p.onDelete(); e.currentTarget.blur(); }}
             title="Delete the selected saved label (asks first)">Delete label <kbd>Del</kbd></button>
         </div>
@@ -242,6 +255,8 @@ export function LabelPanel(p: LabelPanelProps) {
           <button className="mini" onClick={() => fileRef.current?.click()}>Import CSV</button>
           <button className="mini" onClick={p.onExportGeo} disabled={p.savedCount === 0} data-testid="export-geojson"
             title="Saved polygon labels as GeoJSON (EPSG:4326)">Polygons GeoJSON</button>
+          <button className="mini" onClick={p.onExportPoints} disabled={p.savedCount === 0} data-testid="export-points"
+            title="Saved point samples (single 10 m cell labels) as GeoJSON points at the cell centre (EPSG:4326), with the cell's UTM grid position">Points GeoJSON</button>
           <button className="mini" onClick={p.onExportCells} disabled={p.savedCount === 0} data-testid="export-cells"
             title="Every labelled 10 m cell, with the model's read where a patch map is loaded: the file src/build_hard_negatives.py --cells reads">Cells CSV</button>
           <input ref={fileRef} type="file" accept=".csv,text/csv" hidden data-testid="import-file"

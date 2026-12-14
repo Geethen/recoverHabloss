@@ -41,7 +41,7 @@ import type { Backend } from "./onnx/runtime.js";
 import { backendName, onBackendChange } from "./onnx/runtime.js";
 import { ClassifierNotice } from "./ui/classifier-notice.js";
 import type { S2Cell } from "./label/cell.js";
-import { s2Cell } from "./label/cell.js";
+import { s2Cell, utmInverse } from "./label/cell.js";
 import { transitionRgb } from "./label/classes.js";
 import type { KeyActions } from "./label/keys.js";
 import { useLabelKeys } from "./label/keys.js";
@@ -49,7 +49,8 @@ import type { Draft, LabelRecord } from "./label/store.js";
 import {
   BATCH_ID, buildPolygonRecord, buildRecord, CAMPAIGN, cellCentre, cellId, cellRing, downloadText, draftFromRecord,
   emptyDraft, isPolygonRecord, loadExpert, loadLabels, mergeImport, normaliseDraft, orderedIds, parseCSV,
-  persistLabels, recordFromExport, saveable, saveExpert, toCSV,
+  persistLabels, recordFromExport, saveable, saveExpert, slugExpert, toCSV,
+  checkedCsv, loadChecked, persistChecked, type CheckedPatch,
 } from "./label/store.js";
 import { secondsOnPoint, startPoint } from "./label/timer.js";
 import { HelpOverlay } from "./ui/help-overlay.js";
@@ -57,25 +58,47 @@ import { LabelPanel } from "./ui/label-panel.js";
 import type { ClusterFit, FitMethod, LabeledPoint, Mode } from "./ui/control-panel.js";
 import { ControlPanel } from "./ui/control-panel.js";
 import { ZoomNotice } from "./ui/zoom-notice.js";
+import type { Theme } from "./theme/theme.js";
+import { currentTheme, setTheme } from "./theme/theme.js";
+import type { Tool } from "./ui/draw-toolbar.js";
+import { DrawToolbar } from "./ui/draw-toolbar.js";
+import type { BoxB } from "./ui/box-tool.js";
+import { BoxTool, boxRing, initialBox } from "./ui/box-tool.js";
 // ── step 2 ──
 import "./layers/layers.css";
 import type { ImageryApi } from "./layers/imagery.js";
 import { DECK_FLOOR, mountImagery } from "./layers/imagery.js";
 import { googleEarthUrl, waybackSiteUrl } from "./layers/links.js";
-import { cellsCsv, cellsOfRecord, polygonsGeoJSON } from "./label/export.js";
-import type { LonLat, PolyCells } from "./label/polygon.js";
-import { cellsOfRuns, pointInRing, polygonCells, ringFromWkt } from "./label/polygon.js";
+import { cellsCsv, cellsOfRecord, pointsGeoJSON, polygonsGeoJSON } from "./label/export.js";
+import type { LonLat, PolyCells, Run } from "./label/polygon.js";
+import { cellCentreUtm, cellsOfRuns, MAX_MASK_RUNS, MAX_POLY_CELLS, MAX_SCAN_CELLS, pointInRing, polygonCells, ringFromWkt, runCount, runsFromText, runsOfCells } from "./label/polygon.js";
 import { PatchPicker } from "./ui/patch-picker.js";
 import type { StripPatch } from "./ui/patch-strip.js";
 import { PatchStrip } from "./ui/patch-strip.js";
 import type { IndexEntry, PatchMap } from "./patchmap/load.js";
 import { classAt, classAtUtmCell, fetchIndex, loadPatch, loadProbs, NODATA, PROB_SCALE } from "./patchmap/load.js";
+import { indexFromFiles } from "./patchmap/local.js";
+/** The served run's block label (server/maps.mjs RUN_RE); comparison runs carry their own labels. */
+const SERVED_BLOCK = "s0";
+/** The block a "differs from" comparison reads against, or null for the served block itself. */
+const refBlockFor = (block: string): string | null =>
+  block === SERVED_BLOCK ? null : block === `${SERVED_BLOCK} sharp` ? SERVED_BLOCK
+    : block.endsWith(" sharp") ? `${SERVED_BLOCK} sharp` : SERVED_BLOCK;
 import type { QuadImage } from "./patchmap/render.js";
-import type { PatchFilter, PatchLayerKind } from "./patchmap/render.js";
+import type { BlendStyle, PatchFilter, PatchLayerKind } from "./patchmap/render.js";
 import { buildQuadImages, closeQuadImages, probColor } from "./patchmap/render.js";
 
 const DEFAULT_LOCATION = LOCATIONS[0]!;
 const DEFAULT_YEAR_IDX = 8; // 2025
+/** deck parameters for layers drawn flat on the map: no depth test and no depth writes, so the stacking order
+ *  (the layer list, and beforeId for the embeddings) is all that decides what is on top. */
+const FLAT_2D = { depthCompare: "always", depthWriteEnabled: false } as const;
+/** A Space held at least this long (ms) is a peek: the layers come back on release. A tap toggles. */
+const PEEK_MS = 450;
+/** The box tool needs at least this zoom: below it a 40%-of-the-screen box is millions of 10 m cells. */
+const BOX_MIN_ZOOM = 12;
+/** "Seed the classifier": at most this many positive and this many negative examples. */
+const SEED_PER_CLASS = 100;
 /** Zoom used when a saved label is flown to: a 10 m cell is a few pixels wide here. */
 const CELL_ZOOM = 17;
 const DEFAULT_RGB: RgbSettings = {
@@ -114,7 +137,20 @@ const KMEANS_SEED = 7;
 /** A polygon that is the current selection: saved (id) or not yet (null). Its cells are DERIVED from the ring. */
 const wrapLon = (lon: number): number => ((((lon + 180) % 360) + 360) % 360) - 180;
 
-type PolySel = { id: string | null; ring: LonLat[]; pc: PolyCells };
+/** `mask`: a polygon/box saved in a model mode carries ONLY the cells the model showed inside it (see `modelMask`). */
+type PolyMask = { runs: Run[] };
+type PolySel = { id: string | null; ring: LonLat[]; pc: PolyCells; mask?: PolyMask | null };
+/** The cells a polygon selection labels: its mask when it has one, else every cell of the geometry. */
+const selRuns = (ps: PolySel): Run[] => ps.mask?.runs ?? ps.pc.runs;
+/** One lon/lat ring per run of cells (a row strip), for drawing a mask without one polygon per cell. */
+function runRings(epsg: number, runs: Run[]): LonLat[][] {
+  return runs.map(([r, c0, c1]) => {
+    const x0 = c0 * 10, x1 = (c1 + 1) * 10, y0 = r * 10, y1 = (r + 1) * 10;
+    const ring = ([[x0, y0], [x1, y0], [x1, y1], [x0, y1]] as [number, number][]).map(([x, y]) => utmInverse(x, y, epsg) as LonLat);
+    ring.push(ring[0]!);
+    return ring;
+  });
+}
 
 export default function App() {
   const mapRef = useRef<MapRef>(null);
@@ -135,7 +171,7 @@ export default function App() {
     DEFAULT_LOCATION.zoom < MIN_ZOOM,
   );
 
-  const [mode, setMode] = useState<Mode>("similarity");
+  const [mode, setMode] = useState<Mode>("change");
   // Which ONNX Runtime execution provider this browser gets; `null` until known
   const [backend, setBackend] = useState<Backend | null>(null);
   const [colormapName, setColormapName] =
@@ -156,6 +192,9 @@ export default function App() {
   const [clusterFit, setClusterFit] = useState<ClusterFit | null>(null);
 
   const [points, setPoints] = useState<LabeledPoint[]>([]);
+  // Clusters mode: the clusters (segments) that count towards labels -- a box saved in this mode labels only their
+  // cells -- and that "Seed the classifier" turns into positive examples. Ids belong to ONE fit: a refit clears them.
+  const [segSel, setSegSel] = useState<number[]>([]);
   const [nextLabel, setNextLabel] = useState<0 | 1>(1);
   const [probabilityThreshold, setProbabilityThreshold] = useState(0.5);
   const [logisticOptions, setLogisticOptions] = useState<LogisticOptions>(
@@ -324,6 +363,7 @@ export default function App() {
       }
       loss = cos / sampleCount;
     }
+    setSegSel([]);                      // cluster ids belong to one fit
     setClusterFit({
       centroids,
       bias,
@@ -350,6 +390,11 @@ export default function App() {
       fitClusters();
     }
   }, [mode, tileCount, status, clusterFit, clusterCount, featureSet, fitMethod, fitClusters, analysis]);
+
+  useEffect(() => { setSegSel([]); }, [clusterFit]);
+  const toggleSegment = useCallback((j: number) => {
+    setSegSel((s) => (s.includes(j) ? s.filter((x) => x !== j) : [...s, j].sort((a, b) => a - b)));
+  }, []);
 
   // The feature space changed: a query or examples of the other dimension mean nothing
   useEffect(() => {
@@ -387,6 +432,20 @@ export default function App() {
     [analysis, source, featureSet, mode],
   );
 
+  /** The cluster of one feature vector under the CURRENT fit: argmax of centroids . v + bias, first index on a tie --
+   *  the `clusters` / `clusters_diff` graph's own rule (models/make_models.py), so it is the colour on screen. -1: no fit. */
+  const clusterOf = useCallback((v: Float32Array): number => {
+    if (!clusterFit || clusterFit.feature !== featureSet) return -1;
+    const { centroids, bias, k } = clusterFit, d = v.length;
+    let best = -1, bestScore = -Infinity;
+    for (let j = 0; j < k; j++) {
+      let sc = bias[j]!;
+      for (let c = 0; c < d; c++) sc += centroids[j * d + c]! * v[c]!;
+      if (sc > bestScore) { bestScore = sc; best = j; }
+    }
+    return best;
+  }, [clusterFit, featureSet]);
+
   // Until the user clicks, similarity searches for a pixel near the middle of
   // the map, so the mode opens with something to look at. `status` changes
   // whenever a tile loads, which runs this again.
@@ -419,6 +478,21 @@ export default function App() {
       const { lng: longitude, lat: latitude } = event.lngLat;
       // Step 2: while a polygon is being drawn a click is a vertex (and only a click: a drag pans).
       if (live.current.draw) { addVertex(longitude, latitude); return; }
+      // The box tool owns the map: a click outside the box neither selects a cell nor feeds the mode
+      if (live.current.box) return;
+      // The point tool: the click is a point sample, nothing else -- the cell under it even inside a saved
+      // polygon (no Alt needed), and no Similarity query or Classifier example taken from it.
+      if (live.current.pointTool) { selectAt(longitude, latitude); return; }
+      // Clusters mode: shift-click adds/removes the cluster under the pointer (the cell selection is left alone) --
+      // before the saved-polygon test, which would otherwise swallow it anywhere inside a saved box
+      if (mode === "clusters" && event.originalEvent.shiftKey) {
+        const v = pixelAt(longitude, latitude);
+        const j = typeof v === "string" ? -1 : clusterOf(v);
+        if (j < 0) { setNotice(v === "no-data" ? "That pixel has no data." : "No clusters there yet."); return; }
+        setNotice(null);
+        toggleSegment(j);
+        return;
+      }
       // A click inside a saved polygon selects the polygon; Alt+click reaches the cell under it.
       if (!event.originalEvent.altKey && selectPolyAt(longitude, latitude)) return;
       // Every click selects the 10 m cell, whatever the mode then does with it.
@@ -448,7 +522,7 @@ export default function App() {
       ]);
     },
     // biome-ignore lint/correctness/useExhaustiveDependencies: selectAt reads refs
-    [mode, nextLabel, pixelAt],
+    [mode, nextLabel, pixelAt, clusterOf, toggleSegment],
   );
 
   // pair views pin the layer to 2018 (and the tile carries 2024 beside it)
@@ -521,13 +595,32 @@ export default function App() {
   const [drawCursor, setDrawCursor] = useState<LonLat | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [expert, setExpert] = useState(loadExpert);
+  /** patches marked as looked over (per expert), labelled or not */
+  const [checked, setChecked] = useState<Record<string, CheckedPatch>>(() => loadChecked(loadExpert()));
   const [toast, setToast] = useState<string | null>(null);
   const [help, setHelp] = useState(false);
-  const [flicker, setFlicker] = useState(false);
-  const [zoom, setZoom] = useState(DEFAULT_LOCATION.zoom);
+  // Space: hide every layer but the basemap imagery (a toggle; a hold longer than PEEK_MS is a peek and
+  // restores on release, which is what the old hold-Space did to the embedding overlay alone)
+  const [layersHidden, setLayersHidden] = useState(false);
+  const spaceDownAt = useRef<{ at: number; wasHidden: boolean } | null>(null);
+  const hiddenRef = useRef(false);
+  // L: hide only the saved labels (cells, point dots, polygons and their masks); everything else stays
+  const [labelsHidden, setLabelsHidden] = useState(false);
+  // step 2+: the box tool's rectangle (lon/lat bounds) while that tool is the active one
+  const [box, setBox] = useState<BoxB | null>(null);
+  // the point-sample tool: no geometry of its own, so it survives a save, a patch step and a jump to a label
+  const [pointTool, setPointTool] = useState(false);
+  /** Leave the polygon / box tool without a word: the map is about to go somewhere else (a saved label, a patch). */
+  const dropTools = () => { setDraw(null); setDrawCursor(null); setBox(null); };
+  const [theme, setThemeState] = useState<Theme>(currentTheme);
+  const changeTheme = useCallback((t: Theme) => { setTheme(t); setThemeState(t); }, []);
+  // Only which side of zoom 16 and 17 the map is on matters (the saved-point dots, the selection ring). Kept as that
+  // band, not the zoom: a zoom in state re-rendered the whole app and rebuilt every deck layer on every animation frame.
+  const zoomBandOf = (z: number): 0 | 1 | 2 => (z < 16 ? 0 : z < 17 ? 1 : 2);
+  const [zoomBand, setZoomBand] = useState(() => zoomBandOf(DEFAULT_LOCATION.zoom));
   // Cells visited, most recent last: Backspace goes back along it.
   const history = useRef<{ lon: number; lat: number }[]>([]);
-  const live = useRef<{ labels: Record<string, LabelRecord>; selected: S2Cell | null; poly: PolySel | null; draw: LonLat[] | null;
+  const live = useRef<{ labels: Record<string, LabelRecord>; selected: S2Cell | null; poly: PolySel | null; draw: LonLat[] | null; box: BoxB | null; pointTool: boolean;
     draft: Draft; yearIdx: number; expert: string; help: boolean; patch: PatchMap | null }>(null!);
   const imagery = useRef<ImageryApi | null>(null);
   const [layersReady, setLayersReady] = useState(false);
@@ -537,6 +630,8 @@ export default function App() {
   // ── the patch picker's state ──
   const [patchIndex, setPatchIndex] = useState<IndexEntry[] | null>(null);
   const [patchIndexErr, setPatchIndexErr] = useState<string | null>(null);
+  /** No /maps/ server (the published site): the maps come from a folder the user picks (patchmap/local.ts). */
+  const [patchNoServer, setPatchNoServer] = useState(false);
   const [patchEntry, setPatchEntry] = useState<IndexEntry | null>(null);
   const [patch, setPatch] = useState<PatchMap | null>(null);
   const [patchStatus, setPatchStatus] = useState("");
@@ -545,10 +640,15 @@ export default function App() {
   const [patchFilter, setPatchFilter] = useState<PatchFilter>("all");
   // step 3: the layer (class map / max-class probability) and the low-confidence filter (null = off)
   const [patchLayer, setPatchLayer] = useState<PatchLayerKind>("class");
+  const [patchBlend, setPatchBlend] = useState<BlendStyle>("suppress");
   const [lowConf, setLowConf] = useState<number | null>(null);
+  // comparison runs: draw only the pixels whose class differs from the served block's map of the same patch
+  const [diffOn, setDiffOn] = useState(false);
+  const [refPatch, setRefPatch] = useState<PatchMap | null>(null);
   const [patchOn, setPatchOn] = useState(true);
   const [quads, setQuads] = useState<QuadImage[]>([]);
-  live.current = { labels, selected, poly, draw, draft, yearIdx, expert, help, patch };
+  hiddenRef.current = layersHidden;
+  live.current = { labels, selected, poly, draw, box, pointTool, draft, yearIdx, expert, help, patch };
 
   const showCell = useCallback((cell: S2Cell, saved: LabelRecord | undefined) => {
     setSelected(cell);
@@ -580,7 +680,11 @@ export default function App() {
   }, []);
   const polyOfRecord = useCallback((r: LabelRecord): PolySel | null => {
     const ring = ringOf(r);
-    return ring ? { id: r.point_id, ring, pc: polygonCells(ring) } : null;
+    if (!ring) return null;
+    // a malformed mask is NO cells (never "every cell of the geometry"); indices are on the saved zone r.epsg
+    const mask = r.cell_mask ? { runs: runsFromText(r.cell_mask) ?? [] } : null;
+    const pc = polygonCells(ring);
+    return { id: r.point_id, ring, pc: mask ? { ...pc, epsg: r.epsg } : pc, mask };
   }, [ringOf]);
 
   /** The smallest saved polygon under a point, selected; false when there is none. */
@@ -617,6 +721,7 @@ export default function App() {
   const goToLabel = useCallback(
     (rec: LabelRecord, record = true) => {
       const map = mapRef.current;
+      dropTools();
       if (isPolygonRecord(rec)) {
         const ps = polyOfRecord(rec);
         if (ps && map) {
@@ -653,6 +758,7 @@ export default function App() {
   );
 
   const back = useCallback(() => {
+    dropTools();
     history.current.pop(); // the current cell
     const previous = history.current.pop();
     if (!previous) {
@@ -725,7 +831,7 @@ export default function App() {
       return;
     }
     const rec = ps
-      ? buildPolygonRecord(ps.ring, ps.pc, d, YEAR_ORIGIN + yi, who, secondsOnPoint(), ps.id ?? undefined, imagery.current?.captureNotes())
+      ? buildPolygonRecord(ps.ring, ps.pc, d, YEAR_ORIGIN + yi, who, secondsOnPoint(), ps.id ?? undefined, imagery.current?.captureNotes(), ps.mask)
       : buildRecord(sel!, d, YEAR_ORIGIN + yi, who, secondsOnPoint(), imagery.current?.captureNotes());
     // a new polygon now has an id: saving again edits it rather than minting a second label
     if (ps && !ps.id) setPoly({ ...ps, id: rec.point_id });
@@ -765,7 +871,10 @@ export default function App() {
     // If the selected cell's label was just replaced, show the restored values (app.js 4959-4960).
     if (sel && m.replacedIds.includes(cellId(sel))) setDraft(draftFromRecord(m.next[cellId(sel)]!));
     const ps = live.current.poly;
-    if (ps?.id && m.replacedIds.includes(ps.id)) setDraft(draftFromRecord(m.next[ps.id]!));
+    if (ps?.id && m.replacedIds.includes(ps.id)) {
+      setDraft(draftFromRecord(m.next[ps.id]!));
+      setPoly(polyOfRecord(m.next[ps.id]!));     // its geometry and mask may have changed too: never save the old mask over it
+    }
     setToast(`Restored from ${file.name}: ${m.added} added, ${m.replaced} replaced, ${m.older} skipped as older, ${m.rejected} rejected.`
       + (failure ? ` Not stored: ${failure}.` : ""));
   }, []);
@@ -776,7 +885,9 @@ export default function App() {
     saveExpert(name);
     const mine = loadLabels(name);
     setLabels(mine);
+    setChecked(loadChecked(name));
     const sel = live.current.selected;
+    setPoly(null);                                // another expert's polygon (and mask) must not be saved into this workspace
     setDraft(sel && mine[cellId(sel)] ? draftFromRecord(mine[cellId(sel)]!) : emptyDraft());
   }, []);
 
@@ -787,9 +898,19 @@ export default function App() {
     save,
     step,
     patchStep: (d) => patchStepRef.current(d),
+    toggleChecked: () => toggleCheckedRef.current(),
     back,
-    flicker: setFlicker,
+    flicker: (down) => {
+      // hiddenRef is written here as well as on render: two Space events before React commits must not read a stale value
+      if (down) { const next = !hiddenRef.current; spaceDownAt.current = { at: performance.now(), wasHidden: hiddenRef.current }; hiddenRef.current = next; setLayersHidden(next); return; }
+      const d = spaceDownAt.current;
+      spaceDownAt.current = null;
+      // a hold is a peek: put back what was there at key-down (not a blind toggle: the pill or the card may have
+      // changed the state in between, and then there is nothing to put back)
+      if (d && performance.now() - d.at >= PEEK_MS && hiddenRef.current !== d.wasHidden) { hiddenRef.current = d.wasHidden; setLayersHidden(d.wasHidden); }
+    },
     toggleHelp: () => setHelp((h) => !h),
+    toggleLabels: () => setLabelsHidden((h) => !h),
     helpOpen: () => live.current.help,
     closeHelp: () => {
       if (!live.current.help) return false;
@@ -798,10 +919,11 @@ export default function App() {
     },
     year: (y) => { if (imagery.current) void imagery.current.showYear(y); else flash("The layer controls are still loading."); },
     togglePolygon: () => togglePolygon(),
+    togglePoint: () => setTool(live.current.pointTool ? "hand" : "point"),
     del: () => deleteSelected(),
-    drawing: () => !!live.current.draw,
+    drawing: () => !!live.current.draw || !!live.current.box,
     closePoly: () => finishDraw(),
-    dropVertex: () => setDraw((d) => d && d.slice(0, -1)),
+    dropVertex: () => { if (live.current.draw) setDraw((d) => d && d.slice(0, -1)); },
     cancelDraw: () => cancelDraw(),
   };
   useLabelKeys(keyActions, save);
@@ -811,6 +933,7 @@ export default function App() {
       Object.values(labels).filter((r) => !isPolygonRecord(r)).map((r) => ({
         id: r.point_id,
         ring: cellRing(r.epsg, r.cell_x, r.cell_y),
+        at: [r.lon, r.lat] as [number, number],
         rgb: transitionRgb(r.transition, r.flags.includes("uninterpretable")),
       })),
     [labels],
@@ -821,10 +944,27 @@ export default function App() {
   const savedPolys = useMemo(
     () => Object.values(labels).filter(isPolygonRecord).flatMap((r) => {
       const ring = ringOf(r);
-      return ring ? [{ id: r.point_id, ring, rgb: transitionRgb(r.transition, r.flags.includes("uninterpretable")) }] : [];
+      return ring ? [{ id: r.point_id, ring, masked: !!r.cell_mask, rgb: transitionRgb(r.transition, r.flags.includes("uninterpretable")) }] : [];
     }),
     [labels, ringOf],
   );
+  // a masked polygon is drawn as its cells (one strip per run), its outline unfilled; so is the selection's mask
+  const maskStrips = useMemo(() => {
+    const out: { ring: LonLat[]; rgb: [number, number, number] }[] = [];
+    for (const r of Object.values(labels)) {
+      if (!isPolygonRecord(r) || !r.cell_mask) continue;
+      const runs = runsFromText(r.cell_mask);
+      if (!runs) continue;
+      const rgb = transitionRgb(r.transition, r.flags.includes("uninterpretable"));
+      for (const ring of runRings(r.epsg, runs)) out.push({ ring, rgb });
+    }
+    return out;
+  }, [labels]);
+  const selMaskStrips = useMemo(() => (poly?.mask && !poly.id ? runRings(poly.pc.epsg, poly.mask.runs) : []), [poly]);
+  // the same array object between renders unless the selection changed: a new `[x]` every render makes deck re-tessellate
+  const polyData = useMemo(() => (poly ? [poly] : []), [poly]);
+  const selData = useMemo(() => (selected ? [selected] : []), [selected]);
+  const selRingData = useMemo(() => (selected && zoomBand < 1 ? [selected] : []), [selected, zoomBand]);
 
   /** One more vertex. A click within 3 px of the last vertex is dropped: a double-click is two clicks and
    *  a `dblclick`, and the second click would otherwise leave a zero-length edge. */
@@ -842,31 +982,195 @@ export default function App() {
     });
   }, []);
   const cancelDraw = useCallback((): boolean => {
+    // Esc: the active drawing tool goes back to the hand
+    if (live.current.box) {
+      setBox(null);
+      flash("Box cancelled.");
+      return true;
+    }
+    if (live.current.pointTool) {
+      setPointTool(false);
+      flash("Point tool off.");
+      return true;
+    }
     if (!live.current.draw) return false;
     setDraw(null);
     setDrawCursor(null);
     flash("Polygon cancelled.");
     return true;
   }, [flash]);
+  /** The box is axis-aligned on screen only on a north-up, flat map. */
+  const setMapBearingNorth = () => { const m = mapRef.current; if (m && (m.getBearing() !== 0 || m.getPitch() !== 0)) m.easeTo({ bearing: 0, pitch: 0, duration: 0 }); };
+  /** The toolbar's one active tool (ui/draw-toolbar.tsx): exactly one of hand / polygon / box. The polygon is
+   *  `draw !== null`, the box is `box !== null`, the hand is neither, so the P key, the panel's button, the
+   *  toolbar and Esc cannot disagree. Leaving a tool drops its unfinished geometry. */
+  const setTool = useCallback((t: Tool) => {
+    const cur: Tool = live.current.draw ? "polygon" : live.current.box ? "box" : live.current.pointTool ? "point" : "hand";
+    if (t === cur) return;
+    if (t === "box" && (mapRef.current?.getZoom() ?? 0) < BOX_MIN_ZOOM) {
+      flash(`Zoom in to zoom ${BOX_MIN_ZOOM} or closer to use the box (at this scale it would hold millions of 10 m cells).`);
+      return;
+    }
+    setDraw(null);
+    setDrawCursor(null);
+    setBox(null);
+    setPointTool(t === "point");
+    window.clearTimeout(toastTimer.current);          // an old "cancelled" timer must not erase this tool's hint
+    if (t === "hand") setToast(null);
+    if (t === "point") {
+      setToast("Point samples: click a 10 m cell, label it, Enter saves; the tool stays on for the next. O or Esc ends it.");
+    } else if (t === "polygon") {
+      setDraw([]);
+      setToast("Click the vertices. Enter or double-click closes, Backspace drops the last, Esc cancels.");
+    } else if (t === "box" && mapRef.current) {
+      setMapBearingNorth();
+      setBox(initialBox(mapRef.current));
+      setToast("Drag the box's edges or corners to size it and its inside to move it. Enter labels every 10 m cell in it, Esc cancels.");
+    }
+  }, [flash]);
+  // The box is axis-aligned on screen only on a flat north-up map: while it is on, undo any rotation or pitch at once
+  // (keyboard Shift+arrows and touch gestures included, which `dragRotate` alone does not stop).
+  useEffect(() => {
+    const m = mapRef.current?.getMap();
+    if (!box || !m) return;
+    const f = () => { if (m.getBearing() !== 0 || m.getPitch() !== 0) m.jumpTo({ bearing: 0, pitch: 0 }); };
+    m.on("move", f);
+    return () => { m.off("move", f); };
+  }, [!!box]);
   const togglePolygon = useCallback(() => {
     if (live.current.draw) { cancelDraw(); return; }
-    setDraw([]);
+    setTool("polygon");
+  }, [cancelDraw, setTool]);
+  const toggleBox = useCallback(() => {
+    if (live.current.box) { cancelDraw(); return; }
+    setTool("box");
+  }, [cancelDraw, setTool]);
+  /** A closed ring (a polygon's, or the box's four corners) becomes the selection: the same checks, wording
+   *  and save path for both. @return true when it became the selection. */
+  /** Classifier mode: the cells of `pc` the classifier SHOWS (p >= the threshold, the overlay's own rule), each judged
+   *  at its centre's AlphaEarth mosaic pixel with the fitted weights. A string is why there is no mask. */
+  const modelMask = useCallback((pc: PolyCells): PolyMask | string => {
+    let keep: (v: Float32Array) => boolean;
+    let none: string;
+    // Change mode reads both years whatever the feature set: the overlay's 1 - cos(e2018, e2024), shown at >= the threshold
+    let read: (lon: number, lat: number) => Float32Array | "not-loaded" | "no-data" = pixelAt;
+    if (mode === "change") {
+      const thr = changeThreshold;
+      read = (lon, lat) => {
+        const loc = source && locatePixel(source, lon, lat);
+        const tile = loc ? analysis.getTile(loc.key) : undefined;
+        if (!loc || !tile || !analysis.isCurrent(tile) || !tile.embeddings2) return "not-loaded";
+        return readPixelFeature(tile, loc.row, loc.col, "diff") ?? "no-data";   // [e2018, e2024 - e2018]
+      };
+      keep = (v) => {
+        const n = v.length / 2;
+        let dot = 0, na = 0, nb = 0;
+        for (let i = 0; i < n; i++) { const a = v[i]!, b = a + v[n + i]!; dot += a * b; na += a * a; nb += b * b; }
+        return 1 - dot / (Math.sqrt(na) * Math.sqrt(nb) + 1e-12) >= thr;
+      };
+      none = `None of its ${pc.count.toLocaleString("en")} cells shows change at 1 − cos ≥ ${thr.toFixed(2)}: nothing to label.`;
+    } else if (mode === "clusters") {
+      if (!clusterFit || clusterFit.feature !== featureSet) return "The clusters are not fitted yet.";
+      if (!segSel.length) return "Pick the clusters that count first: click their swatches in the panel, or shift-click them on the map.";
+      const sel = new Set(segSel);
+      keep = (v) => sel.has(clusterOf(v));
+      none = `None of its ${pc.count.toLocaleString("en")} cells is in the picked cluster${segSel.length > 1 ? "s" : ""}: nothing to label.`;
+    } else {
+      if (!classifier) return "Classifier mode has no fitted classifier yet: click at least one positive and one negative (shift-click) example.";
+      const w = classifier.weights, b = classifier.bias, thr = probabilityThreshold;
+      keep = (v) => {
+        let z = b;
+        for (let i = 0; i < v.length; i++) z += w[i]! * v[i]!;
+        return 1 / (1 + Math.exp(-z)) >= thr;
+      };
+      none = `The classifier shows none of its ${pc.count.toLocaleString("en")} cells at p ≥ ${thr.toFixed(2)}: nothing to label.`;
+    }
+    const kept: [number, number][] = [];
+    let notLoaded = 0;
+    let tooMany = false;
+    for (const [cx, cy] of cellsOfRuns(pc.runs)) {
+      const [x, y] = cellCentreUtm(cx, cy);
+      const [lon, lat] = utmInverse(x, y, pc.epsg);
+      const v = read(lon, lat);
+      if (v === "not-loaded") { notLoaded++; break; }           // the answer is "no" already: stop scanning
+      if (v === "no-data") continue;
+      if (keep(v)) { kept.push([cx, cy]); if (kept.length > MAX_POLY_CELLS) { tooMany = true; break; } }
+    }
+    const what = mode === "clusters" ? "picked clusters hold" : mode === "change" ? "change overlay shows" : "classifier shows";
+    if (notLoaded) return `Part of it has no AlphaEarth tile loaded, so the ${mode === "clusters" ? "clusters are" : mode === "change" ? "change is" : "classifier output is"} unknown there. Keep the whole shape on screen (zoom ≥ ${MIN_ZOOM}) and wait for the tiles.`;
+    if (tooMany) return `The ${what} more than ${MAX_POLY_CELLS.toLocaleString("en")} cells in it; that is the most one label can hold. Make it smaller${mode === "clusters" ? " or pick fewer clusters" : " or raise the threshold"}.`;
+    if (!kept.length) return none;
+    const runs = runsOfCells(kept);
+    if (runs.length > MAX_MASK_RUNS) return `The ${what} ${kept.length.toLocaleString("en")} cells in ${runs.length.toLocaleString("en")} separate pieces: too speckled to store as one label (limit ${MAX_MASK_RUNS.toLocaleString("en")}). Make it smaller${mode === "clusters" ? "" : " or raise the threshold"}.`;
+    return { runs };
+  }, [mode, clusterFit, featureSet, segSel, clusterOf, classifier, probabilityThreshold, pixelAt, changeThreshold, source, analysis]);
+
+  /** Clusters -> classifier: examples on a regular grid over the open box (else the map view), positive where the
+   *  pixel is in a picked cluster and negative elsewhere, up to SEED_PER_CLASS of each spread evenly; then
+   *  Classifier mode. They are ordinary examples (same feature space), so more can be clicked or cleared. */
+  const seedClassifier = useCallback(() => {
+    const map = mapRef.current;
+    if (!clusterFit || clusterFit.feature !== featureSet) { flash("The clusters are not fitted for these features yet."); return; }
+    if (!segSel.length || !map) { flash("Pick at least one cluster first."); return; }
+    const bx = live.current.box;
+    const b = map.getBounds();
+    const [w, s, e, n] = bx ? [bx.w, bx.s, bx.e, bx.n] : [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+    const sel = new Set(segSel);
+    const pos: LabeledPoint[] = [], neg: LabeledPoint[] = [];
+    const G = 80;
+    for (let i = 0; i < G; i++) for (let j = 0; j < G; j++) {
+      const lon = w + ((i + 0.5) / G) * (e - w), lat = s + ((j + 0.5) / G) * (n - s);
+      const v = pixelAt(lon, lat);
+      if (typeof v === "string") continue;
+      const inSel = sel.has(clusterOf(v));
+      (inSel ? pos : neg).push({ longitude: lon, latitude: lat, vector: v, label: inSel ? 1 : 0, seeded: true });
+    }
+    if (!pos.length || !neg.length) { flash(pos.length ? "Every loaded pixel there is in the picked clusters: nothing to contrast them with." : "No loaded pixel there is in the picked clusters."); return; }
+    const thin = (a: LabeledPoint[]) => (a.length <= SEED_PER_CLASS ? a : Array.from({ length: SEED_PER_CLASS }, (_, k) => a[Math.floor((k * a.length) / SEED_PER_CLASS)]!));
+    const add = [...thin(pos), ...thin(neg)];
+    setPoints((prev) => [...prev.filter((p) => !p.seeded), ...add]);   // a re-seed replaces the last seeds, keeps clicks
+    setMode("classifier");
+    flash(`Classifier seeded from cluster${segSel.length > 1 ? "s" : ""} ${segSel.join(", ")}: ${thin(pos).length} positive and ${thin(neg).length} negative examples${bx ? " from the box" : " from the map view"}.`);
+  }, [clusterFit, featureSet, segSel, pixelAt, clusterOf, flash]);
+
+  const commitRing = useCallback((ring: LonLat[], what: "polygon" | "box"): boolean => {
+    // classifier / clusters / change mode label only what the overlay shows (or the picked clusters), so the shape is merely
+    // scanned and may be much larger
+    const masked = mode === "classifier" || mode === "clusters" || mode === "change";
+    const cap = masked ? MAX_SCAN_CELLS : MAX_POLY_CELLS;
+    const pc = polygonCells(ring, cap);
+    if (pc.tooBig) { flash(`That ${what} is ${pc.count.toLocaleString("en")} 10 m cells; the limit is ${cap.toLocaleString("en")} (${cap / 10_000} km²)${masked ? " to scan" : ""}. ${what === "box" ? "Make it smaller." : "Draw a smaller one."}`); return false; }
+    if (pc.count === 0) { flash(`No 10 m cell centre falls inside that ${what}: ${what === "box" ? "make it larger" : "draw it larger"}.`); return false; }
+    // In classifier mode the label goes on what the classifier shows inside the shape, never the whole shape.
+    let mask: PolyMask | null = null;
+    if (masked) {
+      const m = modelMask(pc);
+      if (typeof m === "string") { flash(m); return false; }
+      mask = m;
+    }
+    setDraw(null);
     setDrawCursor(null);
-    setToast("Click the vertices. Enter or double-click closes, Backspace drops the last, Esc cancels.");
-  }, [cancelDraw]);
+    setBox(null);
+    showPoly({ id: null, ring, pc, mask });
+    const note = !mask ? "" : mode === "change"
+      ? `Change mask: ${runCount(mask.runs).toLocaleString("en")} of ${pc.count.toLocaleString("en")} cells shown at 1 − cos ≥ ${changeThreshold.toFixed(2)} carry the label.`
+      : mode === "clusters"
+      ? `Cluster mask: ${runCount(mask.runs).toLocaleString("en")} of ${pc.count.toLocaleString("en")} cells in cluster${segSel.length > 1 ? "s" : ""} ${segSel.join(", ")} carry the label.`
+      : `Classifier mask: ${runCount(mask.runs).toLocaleString("en")} of ${pc.count.toLocaleString("en")} cells shown at p ≥ ${probabilityThreshold.toFixed(2)} carry the label.`;
+    if (pc.crossesSeam) flash(`The ${what} crosses a UTM zone seam: its cells are clipped to zone ${pc.epsg % 100} (EPSG:${pc.epsg}). ${note}`);
+    else if (note) flash(note);
+    return true;
+  }, [flash, showPoly, mode, modelMask, probabilityThreshold, segSel, changeThreshold]);
   const finishDraw = useCallback(() => {
+    const bx = live.current.box;
+    if (bx) { commitRing(boxRing(bx), "box"); return; }
     const verts = live.current.draw;
     if (!verts) return;
     if (verts.length < 3) { flash("A polygon needs at least 3 vertices."); return; }
-    const ring: LonLat[] = [...verts, verts[0]!];
-    const pc = polygonCells(ring);
-    if (pc.tooBig) { flash(`That polygon is ${pc.count.toLocaleString("en")} 10 m cells; the limit is 250,000 (25 km²). Draw a smaller one.`); return; }
-    if (pc.count === 0) { flash("No 10 m cell centre falls inside that polygon: draw it larger."); return; }
-    setDraw(null);
-    setDrawCursor(null);
-    showPoly({ id: null, ring, pc });
-    if (pc.crossesSeam) flash(`The polygon crosses a UTM zone seam: its cells are clipped to zone ${pc.epsg % 100} (EPSG:${pc.epsg}).`);
-  }, [flash, showPoly]);
+    commitRing([...verts, verts[0]!], "polygon");
+  }, [flash, commitRing]);
+  const boxCap = mode === "classifier" || mode === "clusters" || mode === "change" ? MAX_SCAN_CELLS : MAX_POLY_CELLS;
+  const boxCells = useMemo(() => (box ? polygonCells(boxRing(box), boxCap) : null), [box, boxCap]);
 
   /** Delete the selected saved label, after a confirm. Cell or polygon. */
   const deleteSelected = useCallback(() => {
@@ -889,6 +1193,11 @@ export default function App() {
     if (recs.length === 0) { flash("No polygon labels to export."); return; }
     downloadText(`${CAMPAIGN}_${BATCH_ID}_polygons.geojson`, JSON.stringify(polygonsGeoJSON(recs), null, 1), "application/geo+json;charset=utf-8");
   }, [flash]);
+  const exportPoints = useCallback(() => {
+    const recs = orderedIds(live.current.labels).map((id) => live.current.labels[id]!).filter((r) => !isPolygonRecord(r));
+    if (recs.length === 0) { flash("No point labels to export."); return; }
+    downloadText(`${CAMPAIGN}_${BATCH_ID}_points.geojson`, JSON.stringify(pointsGeoJSON(recs), null, 1), "application/geo+json;charset=utf-8");
+  }, [flash]);
   const exportCells = useCallback(() => {
     const recs = orderedIds(live.current.labels).map((id) => live.current.labels[id]!);
     const r = cellsCsv(recs, live.current.patch);
@@ -899,13 +1208,28 @@ export default function App() {
 
   // ── step 2: the patch picker ───────────────────────────────────────────────
   useEffect(() => {
-    fetchIndex().then(setPatchIndex).catch((e: Error) => setPatchIndexErr(e.message));
+    // On the published site there is no /maps/ server: that is not an error, it is the cue to pick a folder.
+    fetchIndex().then(setPatchIndex).catch(() => setPatchNoServer(true));
+  }, []);
+  const pickMapFolder = useCallback(async (files: File[]) => {
+    try {
+      const found = await indexFromFiles(files);
+      if (!found.length) { setPatchIndexErr("no nine-class maps (*_nature4_nine.tif with its .qml) in that folder"); return; }
+      setPatchIndexErr(null);
+      // a second pick adds runs; the same run picked again replaces its entries
+      setPatchIndex((prev) => {
+        const runs = new Set(found.map((m) => m.run));
+        return [...(prev ?? []).filter((m) => !runs.has(m.run)), ...found];
+      });
+    } catch (e) { setPatchIndexErr((e as Error).message); }
   }, []);
   const patchToken = useRef(0);
+  const shownPatchName = useRef<string | null>(null);
   const pickPatch = useCallback(async (entry: IndexEntry | null) => {
+    dropTools();
     const token = ++patchToken.current;
     setPatchEntry(entry);
-    if (!entry) { setPatch(null); setPatchStatus(""); return; }
+    if (!entry) { setPatch(null); setPatchStatus(""); shownPatchName.current = null; return; }
     setPatchStatus(`Loading ${entry.patch} (${entry.block})…`);
     try {
       const p = await loadPatch(entry);
@@ -913,6 +1237,10 @@ export default function App() {
       setPatch(p);
       setPatchStatus(`${entry.patch} · ${entry.block} · EPSG:${p.grid.epsg} · ${p.grid.w} × ${p.grid.h} cells · run ${entry.run.slice(8, 23)}`);
       const [w, s, e, n] = p.bounds;
+      // switching seed block on the same patch keeps the view, so two runs can be compared in place
+      const samePatch = shownPatchName.current === entry.patch;
+      shownPatchName.current = entry.patch;
+      if (samePatch) return;
       // The panels cover the two sides of the map: fit the patch into what is left between them.
       mapRef.current?.fitBounds([[w, s], [e, n]], { padding: { top: 40, bottom: 40, left: 400, right: 440 }, duration: 0, maxZoom: 18 });
       const km = Math.max(p.grid.w, p.grid.h) * 10 / 1000;
@@ -932,9 +1260,9 @@ export default function App() {
     return [...seen.values()].map((m) => {
       const b = m.bounds;
       const n = b ? recs.filter((r) => r.lon >= b[0] && r.lon <= b[2] && r.lat >= b[1] && r.lat <= b[3]).length : 0;
-      return { name: m.patch, labels: n, entry: m };
+      return { name: m.patch, labels: n, checked: !!checked[m.patch], entry: m };
     });
-  }, [patchIndex, labels]);
+  }, [patchIndex, labels, checked]);
   const stripCurrent = stripPatches.findIndex((p) => p.name === patchEntry?.patch);
   /** Load patch `i` of the strip exactly as the picker does, keeping the picker's seed block where the patch has it. */
   const goPatch = useCallback((i: number) => {
@@ -955,11 +1283,34 @@ export default function App() {
   }, [stripPatches, stripCurrent, goPatch]);
   const patchStepRef = useRef(patchStep);
   patchStepRef.current = patchStep;
+  /** Y / the button: mark the loaded patch as checked (or clear the mark). A patch with no labels is a valid answer:
+   *  "looked at, the model is right here", which no label can say. */
+  const toggleChecked = useCallback(() => {
+    if (!patchEntry) { flash("Load a patch first (the strip below, or the picker)."); return; }
+    const name = patchEntry.patch;
+    const who = live.current.expert;
+    const next = { ...checked };
+    if (next[name]) delete next[name];
+    else next[name] = {
+      patch: name, block: patchEntry.block, run: patchEntry.run, expert_id: slugExpert(who), labeller: who.trim(),
+      checked_at: new Date().toISOString(), labels_at_check: stripPatches[stripCurrent]?.labels ?? 0,
+    };
+    setChecked(next);
+    const failure = persistChecked(who, next);
+    flash(failure ? `Not stored: ${failure}.` : next[name] ? `${name} marked checked.` : `${name}: checked mark cleared.`);
+  }, [patchEntry, checked, stripPatches, stripCurrent, flash]);
+  const toggleCheckedRef = useRef(toggleChecked);
+  toggleCheckedRef.current = toggleChecked;
+  const exportChecked = useCallback(() => {
+    const rows = Object.values(checked);
+    if (rows.length === 0) { flash("No checked patches to export."); return; }
+    downloadText(`${CAMPAIGN}_${BATCH_ID}_checked_patches.csv`, checkedCsv(rows));
+  }, [checked, flash]);
 
   // step 3: the posterior is fetched only when something needs it (the probability layer, or the low-confidence filter).
   // One fetch per patch at a time, and its outcome is reported against ITS patch only (a late answer for a patch that is no
   // longer shown changes nothing); a patch without a probability map offers neither control.
-  const needProbs = patchLayer === "prob" || lowConf !== null;
+  const needProbs = patchLayer !== "class" || lowConf !== null;
   const noProbs = !!patch && !patch.entry.probs;
   const [probsStatus, setProbsStatus] = useState<{ entry: IndexEntry; text: string } | null>(null);
   const probsInFlight = useRef<IndexEntry | null>(null);
@@ -983,12 +1334,38 @@ export default function App() {
 
   // The picture is rebuilt when the patch or its filters change; opacity is a layer prop, not a rebuild. The previous
   // bitmaps are closed only once the new ones are in place and a frame has been drawn from them (never on a timer).
+  // the served block's map of the same patch, when a comparison block is shown and "differs" is on
+  // like for like: a sharpened block is compared with "s0 sharp", and "s0 sharp" itself with "s0" (what sharpening changed)
+  const refBlock = patchEntry ? refBlockFor(patchEntry.block) : null;
+  const refEntry = useMemo(() => (patchEntry && refBlock
+    ? (patchIndex ?? []).find((m) => m.patch === patchEntry.patch && m.block === refBlock) ?? null : null), [patchEntry, patchIndex, refBlock]);
+  useEffect(() => {
+    if (!diffOn || !refEntry) { setRefPatch(null); return; }
+    let cancelled = false;
+    loadPatch(refEntry).then((r) => { if (!cancelled) setRefPatch(r); })
+      .catch((e: Error) => { if (!cancelled) { setRefPatch(null); setPatchStatus(`Could not load the ${refEntry.block} map: ${e.message}`); } });
+    return () => { cancelled = true; };
+  }, [diffOn, refEntry]);
+  // only on an identical grid (every run here is written on the same snapped lattice; anything else is refused, not resampled)
+  const differsFrom = useMemo(() => {
+    if (!diffOn || !patch || !refPatch || refPatch.entry !== refEntry) return null;
+    const a = patch.grid, b = refPatch.grid;
+    return a.epsg === b.epsg && a.xmin === b.xmin && a.ymax === b.ymax && a.w === b.w && a.h === b.h ? refPatch.codes : null;
+  }, [diffOn, patch, refPatch, refEntry]);
+  const diffNote = useMemo(() => {
+    if (!diffOn || !refEntry) return "";
+    if (!refPatch || refPatch.entry !== refEntry) return `loading ${refEntry.block}…`;
+    if (!differsFrom || !patch) return `the ${refEntry.block} map is on a different grid: not compared`;
+    let n = 0;
+    for (let i = 0; i < patch.codes.length; i++) { const v = patch.codes[i]!; if (v !== NODATA && differsFrom[i] !== NODATA && v !== differsFrom[i]) n++; }
+    return `${n.toLocaleString()} cells (${(n / 1e4).toFixed(2)} km²) differ from ${refEntry.block}`;
+  }, [diffOn, refEntry, refPatch, differsFrom, patch]);
   const shownQuads = useRef<QuadImage[]>([]);
   useEffect(() => {
     const retire = (old: QuadImage[]) => { if (old.length) requestAnimationFrame(() => requestAnimationFrame(() => closeQuadImages(old))); };
     if (!patch) { const old = shownQuads.current; shownQuads.current = []; setQuads([]); retire(old); return; }
     let cancelled = false;
-    void buildQuadImages(patch, { filter: patchFilter, layer: patchLayer, maxBelow: lowConf }).then((q) => {
+    void buildQuadImages(patch, { filter: patchFilter, layer: patchLayer, maxBelow: lowConf, blend: patchBlend, differsFrom }).then((q) => {
       if (cancelled) { closeQuadImages(q); return; }
       const old = shownQuads.current;
       shownQuads.current = q;
@@ -996,7 +1373,7 @@ export default function App() {
       retire(old);
     });
     return () => { cancelled = true; };
-  }, [patch, patchFilter, patchLayer, lowConf]);
+  }, [patch, patchFilter, patchLayer, lowConf, patchBlend, differsFrom]);
   useEffect(() => () => closeQuadImages(shownQuads.current), []);
 
   /** What the model says at the selection, from the loaded map and from nothing else. */
@@ -1023,7 +1400,7 @@ export default function App() {
     if (poly) {
       const counts = new Map<string, number>();
       let outside = 0, n = 0;
-      for (const [cx, cy] of cellsOfRuns(poly.pc.runs)) {
+      for (const [cx, cy] of cellsOfRuns(selRuns(poly))) {
         n++;
         const hit = classAtUtmCell(patch, poly.pc.epsg, cx * 10, cy * 10);
         if (!hit || hit.code === NODATA || !hit.name) outside++;
@@ -1045,7 +1422,7 @@ export default function App() {
   const imageryHost = useMemo(() => ({
     toast: (m: string) => flash(m),
     flagImageryGap: () => { if (!live.current.draft.flags.has("imagery_gap")) toggleFlag("imagery_gap"); },
-    drawing: () => !!live.current.draw,
+    drawing: () => !!live.current.draw || !!live.current.box,
     embeddingVisible: (on: boolean) => setShowEmbedding(on),
     compareReady: (cmap: import("maplibre-gl").Map) => {
       const ov = new MapLibreOverlay({ interleaved: true, layers: makeLayersRef.current(false) as never,
@@ -1078,7 +1455,12 @@ export default function App() {
   // The cell layers do not need the zarr source: saved and selected outlines draw from the start.
   // A factory, because the Wayback swipe's second map gets the SAME layers (minus the embeddings) from a
   // second deck.gl overlay: each deck needs its own layer instances.
-  const makeLayers = (withZarr: boolean) => [
+  const vis = !layersHidden;
+  // Every deck layer here is flat on the ground at z = 0: the Change overlay's tiles, the 9-class patch map, the labels.
+  // With deck's default depth test, two of them overlapping at the same depth are decided per triangle by rounding,
+  // which drew tile-shaped blocks of one layer through the other. No depth test: the layer order decides, as in 2D.
+  const makeLayers = (withZarr: boolean) => makeLayersRaw(withZarr).map((l) => l.clone({ parameters: FLAT_2D } as never));
+  const makeLayersRaw = (withZarr: boolean) => [
     ...(withZarr && source && layersReady
       ? [
           new ZarrLayer<AefTileData, "int8">({
@@ -1094,7 +1476,7 @@ export default function App() {
             },
             minZoom: MIN_ZOOM,
             // Hold Space: hide the embedding / model overlay (tiles stay loaded)
-            visible: showEmbedding && !flicker,
+            visible: showEmbedding && vis,
             // Tiles are heavy, so limit memory with a small cache
             maxCacheSize: 10,
             updateTriggers: {
@@ -1112,12 +1494,13 @@ export default function App() {
         // step 2: the nine-class model map, one BitmapLayer per mesh block (patchmap/geo.ts)
         ...quads.map(({ quad, image }) => new BitmapLayer({
           id: `patch-${patch?.entry.run ?? ""}-${patch?.entry.patch ?? ""}-${quad.i}-${quad.j}`,
-          image, bounds: quad.bounds as never, opacity: patchOpacity, visible: patchOn, pickable: false,
+          image, bounds: quad.bounds as never, opacity: patchOpacity, visible: patchOn && vis, pickable: false,
           textureParameters: { minFilter: "nearest", magFilter: "nearest", mipmapFilter: "none",
             addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" } as never,
         })),
         new ScatterplotLayer<LabeledPoint>({
           id: "markers",
+          visible: vis,
           data: markers,
           getPosition: (point) => [point.longitude, point.latitude],
           getFillColor: (point) =>
@@ -1133,9 +1516,25 @@ export default function App() {
           getRadius: 6,
           updateTriggers: { getFillColor: [mode] },
         }),
+        // Saved point samples as dots while their 10 m square is too small to see (zoomed out), so a run of
+        // point samples can be found again; the square itself takes over once it is a few pixels wide.
+        new ScatterplotLayer<{ id: string; ring: [number, number][]; rgb: [number, number, number]; at: [number, number] }>({
+          id: "saved-points",
+          visible: vis && !labelsHidden && zoomBand < 2,
+          data: savedCells,
+          getPosition: (c) => c.at,
+          getFillColor: (c) => [...c.rgb, 230],
+          getLineColor: [0, 0, 0, 200],
+          stroked: true,
+          lineWidthMinPixels: 1,
+          radiusUnits: "pixels",
+          getRadius: 4,
+          pickable: false,
+        }),
         // Saved cells, coloured by transition: the exact UTM 10 m square, as a lon/lat polygon.
         new PolygonLayer<{ id: string; ring: [number, number][]; rgb: [number, number, number] }>({
           id: "saved-cells",
+          visible: vis && !labelsHidden,
           data: savedCells,
           getPolygon: (c) => c.ring,
           getFillColor: (c) => [...c.rgb, 150],
@@ -1147,21 +1546,44 @@ export default function App() {
           pickable: false,
         }),
         // step 2: saved polygons, coloured by transition like saved cells
-        new PolygonLayer<{ id: string; ring: LonLat[]; rgb: [number, number, number] }>({
+        new PolygonLayer<{ id: string; ring: LonLat[]; masked: boolean; rgb: [number, number, number] }>({
           id: "saved-polys",
+          visible: vis && !labelsHidden,
           data: savedPolys,
           getPolygon: (c) => c.ring,
-          getFillColor: (c) => [...c.rgb, 90],
+          getFillColor: (c) => [...c.rgb, c.masked ? 0 : 90],
           getLineColor: (c) => [...c.rgb, 255],
           getLineWidth: 2,
           lineWidthUnits: "pixels",
           stroked: true,
           filled: true,
           pickable: false,
+          updateTriggers: { getFillColor: savedPolys },
+        }),
+        new PolygonLayer<{ ring: LonLat[]; rgb: [number, number, number] }>({
+          id: "saved-poly-masks",
+          visible: vis && !labelsHidden,
+          data: maskStrips,
+          getPolygon: (c) => c.ring,
+          getFillColor: (c) => [...c.rgb, 140],
+          stroked: false,
+          filled: true,
+          pickable: false,
+        }),
+        new PolygonLayer<LonLat[]>({
+          id: "selected-poly-mask",
+          visible: vis,
+          data: selMaskStrips,
+          getPolygon: (c) => c,
+          getFillColor: [255, 235, 0, 110],
+          stroked: false,
+          filled: true,
+          pickable: false,
         }),
         new PolygonLayer<PolySel>({
           id: "selected-poly",
-          data: poly ? [poly] : [],
+          visible: vis,
+          data: polyData,
           getPolygon: (c) => c.ring,
           getLineColor: [255, 235, 0, 255],
           getLineWidth: 3,
@@ -1172,6 +1594,7 @@ export default function App() {
         // the polygon being drawn: the edges so far, a rubber band to the cursor, and the vertices
         new PathLayer<{ path: LonLat[] }>({
           id: "draw-path",
+          visible: vis || !!draw,
           data: draw && draw.length ? [{ path: drawCursor ? [...draw, drawCursor] : draw }] : [],
           getPath: (d) => d.path,
           getColor: [255, 235, 0, 255],
@@ -1180,6 +1603,7 @@ export default function App() {
         }),
         new ScatterplotLayer<{ p: LonLat; first: boolean }>({
           id: "draw-verts",
+          visible: vis || !!draw,
           data: draw ? draw.map((p, i) => ({ p, first: i === 0 })) : [],
           getPosition: (d) => d.p,
           getFillColor: (d) => (d.first ? [255, 235, 0] : [255, 255, 255]),
@@ -1192,7 +1616,8 @@ export default function App() {
         // The selected cell: outline only, so the pixel underneath stays visible.
         new PolygonLayer<S2Cell>({
           id: "selected-cell",
-          data: selected ? [selected] : [],
+          visible: vis,
+          data: selData,
           getPolygon: (c) => c.ring,
           getLineColor: [255, 235, 0, 255],
           getLineWidth: 2,
@@ -1203,7 +1628,8 @@ export default function App() {
         // A 10 m cell is sub-pixel when zoomed out: a ring marks where it is.
         new ScatterplotLayer<S2Cell>({
           id: "selected-locator",
-          data: selected && zoom < 16 ? [selected] : [],
+          visible: vis,
+          data: selRingData,
           getPosition: (c) => cellCentre(c),
           stroked: true,
           filled: false,
@@ -1215,6 +1641,11 @@ export default function App() {
   ];
   makeLayersRef.current = makeLayers;
   const layers = makeLayers(true);
+  // one widget for the life of the map: a new array every render made deck.gl remount it on every Space press
+  const loadingWidgets = useMemo(() => [new LoadingWidget(loadingWidgetProps)], []);
+  // Space: the map-style and DOM layers (Wayback, Earth Engine, labels) follow `layersHidden` through the imagery
+  // module, which restores exactly what it hid; the deck layers get `visible` props in makeLayers.
+  useEffect(() => { imagery.current?.setHidden(layersHidden); }, [layersHidden, layersReady]);
   // The swipe's second map shows the same overlay (the embeddings excepted): refresh it with every render.
   useEffect(() => { compareOverlay.current?.setProps({ layers: makeLayers(false) as never }); });
   // Test / benchmark handles: the analysis state, the resident tiles, and a sampler (step 3).
@@ -1246,7 +1677,7 @@ export default function App() {
         mapStyle="https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
         onZoom={(e) => {
           setBelowMinZoom(e.viewState.zoom < MIN_ZOOM);
-          setZoom(e.viewState.zoom);
+          setZoomBand(zoomBandOf(e.viewState.zoom));
         }}
         onClick={handleClick}
         // Test/debug handle: the Playwright test unprojects pixels through it.
@@ -1264,18 +1695,34 @@ export default function App() {
         doubleClickZoom={!draw}
         // Shift-click labels a negative example rather than starting a box zoom
         boxZoom={false}
+        // the box tool's rectangle is axis-aligned on screen only on a north-up map
+        dragRotate={!box}
         cursor={
-          draw || mode === "similarity" || mode === "classifier" ? "crosshair" : "grab"
+          draw || pointTool || mode === "similarity" || mode === "classifier" ? "crosshair" : "grab"
         }
       >
         <DeckGlOverlay
           layers={layers}
-          widgets={[new LoadingWidget(loadingWidgetProps)]}
+          widgets={loadingWidgets}
           interleaved
           onDeviceInitialized={setDevice}
         />
       </MaplibreMap>
       {belowMinZoom && <ZoomNotice />}
+      <DrawToolbar tool={draw ? "polygon" : box ? "box" : pointTool ? "point" : "hand"} onTool={setTool}
+        labelsHidden={labelsHidden} onToggleLabels={() => setLabelsHidden((h) => !h)} />
+      {box && boxCells && mapRef.current && (
+        <BoxTool map={mapRef.current} box={box} onBox={setBox} count={boxCells.count} areaHa={boxCells.areaM2 / 1e4}
+          tooBig={boxCells.tooBig} limit={boxCap} masked={mode === "classifier" || mode === "clusters" || mode === "change"} crossesSeam={boxCells.crossesSeam} onCommit={finishDraw} onCancel={cancelDraw} />
+      )}
+      {layersHidden && (
+        <div id="hidden-pill" role="status" data-testid="hidden-pill" title="Click, or press Space, to bring the layers back"
+          onClick={() => { spaceDownAt.current = null; hiddenRef.current = false; setLayersHidden(false); }}>layers hidden — <kbd>Space</kbd></div>
+      )}
+      {labelsHidden && !layersHidden && (
+        <div id="labels-hidden-pill" role="status" data-testid="labels-hidden-pill" title="Click, or press L, to show the saved labels again"
+          onClick={() => setLabelsHidden(false)}>labels hidden — <kbd>L</kbd></div>
+      )}
       {mode === "classifier" && !classifier && (
         <ClassifierNotice
           positives={points.filter((point) => point.label === 1).length}
@@ -1284,14 +1731,17 @@ export default function App() {
       )}
       {help && <HelpOverlay onClose={() => setHelp(false)} />}
       <LabelPanel
-          poly={poly ? { id: poly.id, count: poly.pc.count, areaM2: poly.pc.areaM2, centroid: poly.pc.centroid, epsg: poly.pc.epsg, crossesSeam: poly.pc.crossesSeam } : null}
+          poly={poly ? { id: poly.id, count: runCount(selRuns(poly)), areaM2: poly.mask ? runCount(poly.mask.runs) * 100 : poly.pc.areaM2, centroid: poly.pc.centroid, epsg: poly.pc.epsg, crossesSeam: poly.pc.crossesSeam } : null}
           drawing={draw ? draw.length : null}
+          boxing={!!box}
+          onBox={toggleBox}
           links={links}
           modelRead={modelRead}
           canDelete={!!selectedKey && !!labels[selectedKey]}
           onDraw={togglePolygon}
           onDelete={deleteSelected}
           onExportGeo={exportGeo}
+          onExportPoints={exportPoints}
           onExportCells={exportCells}
           cell={selected}
           cellId={selectedId}
@@ -1327,10 +1777,11 @@ export default function App() {
         yearUnused={pair}
         topSlot={
           <PatchPicker
-            index={patchIndex} indexError={patchIndexErr} entry={patchEntry} patch={patch} status={patchStatus + (probsStatus && probsStatus.entry === patch?.entry ? " · " + probsStatus.text : "")}
+            index={patchIndex} indexError={patchIndexErr} noServer={patchNoServer} onPickFolder={(f) => void pickMapFolder(f)} entry={patchEntry} patch={patch} status={patchStatus + (probsStatus && probsStatus.entry === patch?.entry ? " · " + probsStatus.text : "")}
             noProbs={noProbs}
-            layer={patchLayer} onLayer={setPatchLayer} lowConf={lowConf} onLowConf={setLowConf}
+            layer={patchLayer} onLayer={setPatchLayer} blend={patchBlend} onBlend={setPatchBlend} lowConf={lowConf} onLowConf={setLowConf}
             opacity={patchOpacity} changeOnly={patchFilter === "change"} stableOnly={patchFilter === "stable"} visible={patchOn}
+            diffAvailable={!!refEntry} diffOn={diffOn} onDiff={setDiffOn} diffNote={diffNote} servedBlock={refEntry?.block ?? SERVED_BLOCK}
             onPick={(en) => void pickPatch(en)} onOpacity={setPatchOpacity} onChangeOnly={(v) => setPatchFilter(v ? "change" : "all")} onStableOnly={(v) => setPatchFilter(v ? "stable" : "all")} onVisible={setPatchOn}
           />
         }
@@ -1365,16 +1816,28 @@ export default function App() {
         onSimilarityThresholdChange={setSimilarityThreshold}
         onClusterCountChange={setClusterCount}
         onRefitClusters={fitClusters}
+        segSel={segSel}
+        onToggleSegment={toggleSegment}
+        onSeedClassifier={seedClassifier}
         onNextLabelChange={setNextLabel}
         onClearPoints={() => setPoints([])}
         onProbabilityThresholdChange={setProbabilityThreshold}
         onLogisticOptionsChange={setLogisticOptions}
+        theme={theme}
+        onThemeChange={changeTheme}
       />
     </div>
       {stripPatches.length > 0 && <PatchStrip patches={stripPatches} current={stripCurrent} onGo={goPatch} />}
-      <div id="counts" data-testid="counts">{stripPatches.length > 0
-        ? `${stripPatches.length} patches · ${stripPatches.filter((p) => p.labels > 0).length} with labels`
-        : ""}</div>
+      {stripPatches.length > 0 && <div id="counts" data-testid="counts">
+        {`${stripPatches.length} patches · ${stripPatches.filter((p) => p.labels > 0).length} with labels · `
+          + `${stripPatches.filter((p) => p.checked).length} checked`}
+        <button className="mini" data-testid="mark-checked" disabled={stripCurrent < 0}
+          onClick={(e) => { toggleChecked(); e.currentTarget.blur(); }}
+          title="Mark the loaded patch as looked over, whether or not it needed a label (Y). Press again to clear.">
+          {stripPatches[stripCurrent]?.checked ? "Checked ✓ (clear)" : "Mark patch checked"} <kbd>Y</kbd></button>
+        <button className="mini" data-testid="export-checked" disabled={Object.keys(checked).length === 0} onClick={exportChecked}
+          title="One row per checked patch: patch, seed block, run, who, when, and how many labels it had then">Checked CSV</button>
+      </div>}
     </div>
   );
 }

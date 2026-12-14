@@ -7,10 +7,10 @@ import type { DeckWidgetTheme, LoadingWidgetProps } from "@deck.gl/widgets";
 const theme: DeckWidgetTheme = {
   "--widget-margin": "20px",
   "--button-size": "36px",
-  "--button-background": "#fff",
+  "--button-background": "var(--surface)",
   "--button-corner-radius": "8px",
   "--button-shadow": "0 2px 8px rgba(0, 0, 0, 0.1)",
-  "--button-icon-idle": "#52525b",
+  "--button-icon-idle": "var(--muted)",
 };
 
 /**

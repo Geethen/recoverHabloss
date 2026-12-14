@@ -33,9 +33,9 @@ export function HelpTooltip({
         p="0"
         m="0"
         cursor="help"
-        color="gray.500"
+        color="var(--faint)"
         fontSize="sm"
-        _hover={{ color: "gray.700" }}
+        _hover={{ color: "var(--ink)" }}
       >
         <span aria-hidden style={{ fontWeight: 700, fontSize: 11, border: "1px solid currentColor", borderRadius: "50%", width: 14, height: 14, lineHeight: "12px", textAlign: "center" }}>?</span>
       </Tooltip.Trigger>

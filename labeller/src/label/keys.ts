@@ -15,6 +15,8 @@ export type KeyActions = {
   back: () => void;
   flicker: (on: boolean) => void;
   toggleHelp: () => void;
+  /** L: hide / show the saved labels only (NEW, labeller) */
+  toggleLabels: () => void;
   closeHelp: () => boolean;
   helpOpen: () => boolean;
   // ── step 2 (all NEW; the deployed app binds none of V, B, P or Delete) ──
@@ -22,6 +24,10 @@ export type KeyActions = {
   year: (y: 2018 | 2024) => void;
   /** P: start (or abandon) drawing a polygon. */
   togglePolygon: () => void;
+  /** Y: mark the loaded patch as checked (looked over, labelled or not), or clear the mark. */
+  toggleChecked: () => void;
+  /** O: the point-sample tool on / off. */
+  togglePoint: () => void;
   /** Delete: remove the selected saved label, after a confirm. */
   del: () => void;
   /** a polygon is being drawn: Enter closes it, Backspace drops a vertex, Esc cancels */
@@ -34,13 +40,16 @@ export type KeyActions = {
 
 const SLIDER_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
 
-/** Typing fields: text-like inputs, textareas, selects, contentEditable. Not radios, checkboxes or
- *  range inputs (the mode selector and the sliders leave one of those focused after a click, and a
- *  hotkey that dies until you press Esc is not a hotkey), and not a slider thumb. */
+/** Typing fields: text-like inputs, textareas, contentEditable, and a select the KEYBOARD reached. Not
+ *  radios, checkboxes or range inputs (the mode selector and the sliders leave one of those focused after
+ *  a click, and a hotkey that dies until you press Esc is not a hotkey), and not a slider thumb. A select
+ *  opened with the mouse and closed without a change keeps the focus: it used to swallow V / B / Space
+ *  until Esc, so a mouse-focused select is not a field (the same rule as `radioOwnsKey`). */
 export function inField(e: KeyboardEvent): boolean {
   const t = e.target as HTMLElement | null;
   if (!t) return false;
-  if (t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable) return true;
+  if (t.tagName === "SELECT") return focusFromKeyboard;
+  if (t.tagName === "TEXTAREA" || t.isContentEditable) return true;
   if (t.tagName === "INPUT") {
     const type = (t as HTMLInputElement).type;
     return !["radio", "checkbox", "range", "button", "submit", "reset", "file"].includes(type);
@@ -108,6 +117,14 @@ export function useLabelKeys(actions: KeyActions, saveFromNotes: () => void): vo
       if ((tgt?.getAttribute?.("role") === "slider" || (tgt?.tagName === "INPUT" && tgt.type === "range")) && SLIDER_KEYS.has(e.key)) return;
       if (radioOwnsKey(e)) return;
       if ((e.key === "Enter" || e.key === " ") && keyOwnedByControl()) return;
+      // A control the MOUSE focused does not own Enter/Space, but it still has the focus: Firefox clicks a
+      // focused button on Space's KEYUP whatever keydown prevented, so Space after clicking "2018 V" hid the
+      // layers AND switched the year back. Let go of it before the hotkey runs.
+      if (e.key === " " || e.key === "Enter") {
+        const t = document.activeElement as HTMLElement | null;
+        // checkboxes and radios too: after a click on "Turn on archive imagery", Space must not toggle the archive
+        if (t && t !== document.body && t.matches('button, summary, a[href], [role="button"], select, input[type="checkbox"], input[type="radio"]')) t.blur();
+      }
       const k = e.key.toLowerCase();
       const c18 = CLASSES.find((c) => c.k.toLowerCase() === k);
       const c24 = CLASSES.find((c) => c.k2.toLowerCase() === k);
@@ -124,10 +141,18 @@ export function useLabelKeys(actions: KeyActions, saveFromNotes: () => void): vo
       else if (k === "v") { e.preventDefault(); a.year(2018); }
       else if (k === "b") { e.preventDefault(); a.year(2024); }
       else if (k === "p") { e.preventDefault(); a.togglePolygon(); }
+      else if (k === "l") { e.preventDefault(); a.toggleLabels(); }
+      else if (k === "o") { e.preventDefault(); a.togglePoint(); }
+      else if (k === "y" && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); a.toggleChecked(); }
       else if (e.key === "?") { e.preventDefault(); a.toggleHelp(); }
       else if (e.key === " ") { e.preventDefault(); if (!e.repeat) a.flicker(true); }
     };
-    const onUp = (e: KeyboardEvent) => { if (e.key === " ") ref.current.flicker(false); };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.key !== " ") return;
+      // no keyup click on whatever has the focus -- except a control the keyboard reached, whose Space it is
+      if (!inField(e) && !keyOwnedByControl() && !radioOwnsKey(e)) e.preventDefault();
+      ref.current.flicker(false);
+    };
     const onBlur = () => ref.current.flicker(false);
     window.addEventListener("pointerdown", onPointer, true);
     window.addEventListener("keydown", onTab, true);

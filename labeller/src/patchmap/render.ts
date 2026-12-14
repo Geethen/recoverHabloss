@@ -3,16 +3,42 @@
 //   "class": the nine-class read, coloured by the qml;
 //   "prob" (step 3): max_k p_k of the nine-class posterior (`*_nine_probs.tif`, x 250) on a sequential colormap over
 //          [1/9, 1] (1/9 is the floor of a nine-way posterior).
+//   "blend": the class map's colour carried by the confidence max_k p_k, in one of two styles --
+//          "suppress" (value-suppressing: the colour fades to one neutral grey as max p falls to 1/9, so an unsure
+//          pixel cannot be told apart from another unsure one whatever its class) or
+//          "shade" (hillshade-like: the colour keeps its hue and darkens as max p falls).
 // Filters work on the NAME of the class (`legend.stable`, never a code): "change" = from != to, "stable" = from == to;
 // on the probability layer the class is the argmax. `maxBelow` keeps only pixels whose max p is below it (uncertain areas).
+// `differsFrom` (comparison runs): the nine-class codes of ANOTHER run on the same grid; a pixel whose class equals it is not
+// drawn, so only the pixels where the two runs disagree are left (drawn in THIS run's colours).
 import type { GridGeo, Quad } from "./geo.js";
 import { meshQuads } from "./geo.js";
 import type { PatchMap } from "./load.js";
 import { NODATA, PROB_SCALE } from "./load.js";
 
 export type PatchFilter = "all" | "change" | "stable";
-export type PatchLayerKind = "class" | "prob";
-export interface RenderOpts { filter: PatchFilter; layer: PatchLayerKind; maxBelow: number | null }
+export type PatchLayerKind = "class" | "prob" | "blend";
+export type BlendStyle = "suppress" | "shade";
+export interface RenderOpts { filter: PatchFilter; layer: PatchLayerKind; maxBelow: number | null; blend?: BlendStyle; differsFrom?: Uint8Array | null }
+
+/** The neutral every class converges to under "suppress". */
+export const SUPPRESS_GREY: [number, number, number] = [190, 190, 190];
+/** "shade": the brightness at the 1/9 floor (1 at max p = 1). */
+export const SHADE_FLOOR = 0.2;
+/** Confidence in [0, 1]: max p rescaled from [1/9, 1]. */
+export const confidenceOf = (p: number): number => Math.min(1, Math.max(0, (p - PROB_MIN) / (1 - PROB_MIN)));
+/** A class colour carried by confidence t in [0, 1]. */
+export function blendColor(c: readonly [number, number, number] | readonly number[], t: number, style: BlendStyle): [number, number, number] {
+  if (style === "shade") {
+    const k = SHADE_FLOOR + (1 - SHADE_FLOOR) * t;
+    return [Math.round(c[0]! * k), Math.round(c[1]! * k), Math.round(c[2]! * k)];
+  }
+  const g = SUPPRESS_GREY;
+  return [Math.round(g[0] + (c[0]! - g[0]) * t), Math.round(g[1] + (c[1]! - g[1]) * t), Math.round(g[2] + (c[2]! - g[2]) * t)];
+}
+/** CSS gradient of the blend legend for one class colour: low confidence (left) to high (right). */
+export const blendGradient = (c: readonly number[], style: BlendStyle): string =>
+  `linear-gradient(to right, ${[0, 0.25, 0.5, 0.75, 1].map((t) => `rgb(${blendColor(c, t, style).join(",")})`).join(", ")})`;
 
 /** The floor of a nine-class posterior: the legend starts here. */
 export const PROB_MIN = 1 / 9;
@@ -42,10 +68,19 @@ export function buildImage(p: PatchMap, o: RenderOpts): ImageData {
   const { w, h } = p.grid, lg = p.legend, pr = p.probs;
   const out = new Uint8ClampedArray(w * h * 4);
   const lut = probLut();
-  const needProbs = o.layer === "prob" || o.maxBelow !== null;
+  const needProbs = o.layer !== "class" || o.maxBelow !== null;
+  const style: BlendStyle = o.blend ?? "suppress";
+  // the blend colour per (class, uint8 max p): 256 x classes, built once
+  const blendLut = o.layer === "blend" ? new Uint8Array(256 * lg.colors.length * 3) : null;
+  if (blendLut) for (let k = 0; k < lg.colors.length; k++) {
+    const c = lg.colors[k];
+    if (!c || !lg.has[k]) continue;
+    for (let v = 0; v < 256; v++) blendLut.set(blendColor(c, confidenceOf(Math.min(v, PROB_SCALE) / PROB_SCALE), style), (k * 256 + v) * 3);
+  }
   for (let i = 0; i < p.codes.length; i++) {
     const v = p.codes[i]!;
     if (v === NODATA || !lg.has[v] || lg.alpha[v] === 0) continue;     // alpha="0" in the qml = transparent
+    if (o.differsFrom && o.differsFrom[i] === v) continue;              // the same class in the reference run
     let cls = v;
     if (needProbs) {
       if (!pr) continue;                                              // not loaded yet: nothing to draw
@@ -59,6 +94,10 @@ export function buildImage(p: PatchMap, o: RenderOpts): ImageData {
     if (o.layer === "prob") {
       const m = pr!.maxp[i]!;
       out[i * 4] = lut[m * 3]!; out[i * 4 + 1] = lut[m * 3 + 1]!; out[i * 4 + 2] = lut[m * 3 + 2]!; out[i * 4 + 3] = 255;
+    } else if (blendLut) {
+      // the class map's own class (it wins a tie with the argmax), carried by its max p
+      const j = (v * 256 + pr!.maxp[i]!) * 3;
+      out[i * 4] = blendLut[j]!; out[i * 4 + 1] = blendLut[j + 1]!; out[i * 4 + 2] = blendLut[j + 2]!; out[i * 4 + 3] = lg.alpha[v]!;
     } else {
       const c = lg.colors[v]!;
       out[i * 4] = c[0]; out[i * 4 + 1] = c[1]; out[i * 4 + 2] = c[2]; out[i * 4 + 3] = lg.alpha[v]!;

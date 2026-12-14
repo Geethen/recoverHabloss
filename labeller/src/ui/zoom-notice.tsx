@@ -13,17 +13,17 @@ export function ZoomNotice() {
       transform="translate(-50%, -50%)"
       width="max-content"
       maxWidth="min(300px, calc(100% - 40px))"
-      bg="white"
+      bg="var(--surface)"
       textAlign="center"
       px="4"
       py="3"
       borderRadius="md"
       boxShadow="md"
     >
-      <Text fontWeight="semibold" color="gray.800">
+      <Text fontWeight="semibold" color="var(--ink)">
         Zoom in to see the data
       </Text>
-      <Text fontSize="xs" color="gray.500">
+      <Text fontSize="xs" color="var(--muted)">
         Data does not have multiscales, so we prevent it from loading when
         zoomed out too far.
       </Text>

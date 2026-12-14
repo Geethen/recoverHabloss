@@ -6,7 +6,7 @@
 //   * errapp clamps to its 1024 x 1024 tile (`SIZE`); a label here has no tile, so the lattice is
 //     ABSOLUTE (cell index = floor(metres / 10), the same lattice `s2Cell` and the deployed raster use)
 //     and a result is a list of RUNS [row, first col, last col] rather than indices into a tile;
-//   * the vertices go to UTM through cell.ts (`utmEpsg` for the zone, including the 32V and Svalbard
+//   * the vertices go to UTM through cell.ts (`utmEpsg` for the zone: AlphaEarth's standard UTM zone, as
 //     exceptions, and `utmForward`) instead of proj4, so the zone is chosen by the same logic as a click.
 // Even-odd, cell centre at (col + .5, row + .5) in cell units.
 import { LABEL_CELL_M, utmEpsg, utmForward, utmInverse } from "./cell.js";
@@ -17,6 +17,9 @@ export type Run = [number, number, number];
 
 /** A polygon this big is a coastline, not a label (and 250k runs of cells would not fit in storage). */
 export const MAX_POLY_CELLS = 250_000;
+/** Classifier mode: the shape is only scanned (its labelled cells are the ones the classifier shows, and THOSE are held
+ *  to MAX_POLY_CELLS), so the shape itself may be far larger -- anything on screen at the embeddings' zoom. */
+export const MAX_SCAN_CELLS = 5_000_000;
 
 export interface PolyCells {
   epsg: number;
@@ -24,7 +27,7 @@ export interface PolyCells {
   count: number;
   /** the ring has vertices (or a bounding-box corner) in another UTM zone than the centroid's */
   crossesSeam: boolean;
-  /** more than MAX_POLY_CELLS: `runs` is then empty */
+  /** more than the cap (MAX_POLY_CELLS unless one is given): `runs` is then empty */
   tooBig: boolean;
   areaM2: number;
   centroid: LonLat;
@@ -74,12 +77,54 @@ export const runCount = (runs: Run[]): number => runs.reduce((s, r) => s + (r[2]
 export function* cellsOfRuns(runs: Run[]): Generator<[number, number]> {
   for (const [r, c0, c1] of runs) for (let c = c0; c <= c1; c++) yield [c, r];
 }
+/** A run list as text, one group per row, `row:c0-c1,c2,c3-c4;row:...` (absolute cell indices, the row written once):
+ *  how a label's cell mask is stored and exported. Runs of one row must be consecutive (as `runsOfCells` makes them). */
+export function runsToText(runs: Run[]): string {
+  const out: string[] = [];
+  let row: number | null = null, parts: string[] = [];
+  for (const [r, c0, c1] of runs) {
+    if (r !== row) { if (row !== null) out.push(`${row}:${parts.join(",")}`); row = r; parts = []; }
+    parts.push(c0 === c1 ? `${c0}` : `${c0}-${c1}`);
+  }
+  if (row !== null) out.push(`${row}:${parts.join(",")}`);
+  return out.join(";");
+}
+/** The inverse of {@link runsToText}; null on anything malformed (a mask is never half-read). */
+export function runsFromText(s: string): Run[] | null {
+  if (!s.trim()) return [];
+  const out: Run[] = [];
+  for (const group of s.split(";")) {
+    const g = /^\s*(-?\d+):(.+)$/.exec(group);
+    if (!g) return null;
+    const r = Number(g[1]);
+    for (const part of g[2]!.split(",")) {
+      const m = /^\s*(-?\d+)(?:-(-?\d+))?\s*$/.exec(part);
+      if (!m) return null;
+      const c0 = Number(m[1]), c1 = m[2] === undefined ? c0 : Number(m[2]);
+      if (c1 < c0) return null;
+      out.push([r, c0, c1]);
+    }
+  }
+  return out;
+}
+/** A mask this fragmented is speckle, not a label: it would cost ~0.5 MB of browser storage and as many map polygons. */
+export const MAX_MASK_RUNS = 40_000;
+/** Runs from cells given in row-major order (row ascending, col ascending within a row). */
+export function runsOfCells(cells: Iterable<[number, number]>): Run[] {
+  const out: Run[] = [];
+  for (const [c, r] of cells) {
+    const last = out[out.length - 1];
+    if (last && last[0] === r && last[2] === c - 1) last[2] = c;
+    else out.push([r, c, c]);
+  }
+  return out;
+}
 /** UTM corner of a cell index. */
 export const cellCorner = (cx: number, cy: number): [number, number] => [cx * LABEL_CELL_M, cy * LABEL_CELL_M];
 /** UTM centre of a cell index. */
 export const cellCentreUtm = (cx: number, cy: number): [number, number] => [cx * LABEL_CELL_M + LABEL_CELL_M / 2, cy * LABEL_CELL_M + LABEL_CELL_M / 2];
 
-export function polygonCells(ring: LonLat[]): PolyCells {
+export function polygonCells(ring: LonLat[], maxCells: number = MAX_POLY_CELLS): PolyCells {
   const closed = ring.length > 1 && ring[0]![0] === ring[ring.length - 1]![0] && ring[0]![1] === ring[ring.length - 1]![1];
   const verts = closed ? ring.slice(0, -1) : ring.slice();
   const centroid = ringCentroid(ring);
@@ -101,9 +146,17 @@ export function polygonCells(ring: LonLat[]): PolyCells {
     const [x, y] = utmForward(lon, lat, epsg);
     px.push(x / LABEL_CELL_M); py.push(y / LABEL_CELL_M);
   }
+  // Refuse BEFORE enumerating: runsInPixelPolygon walks every scanline of the ring's bounding box, so a ring the size
+  // of a region (a box drawn at a low zoom) would allocate millions of runs on the main thread. A ring whose box is
+  // more than 100x the cap, or 200,000 rows tall, is a coastline by any reading.
+  const bw = Math.max(...px) - Math.min(...px), bh = Math.max(...py) - Math.min(...py);
+  if (bh > 200_000 || bw * bh > 100 * maxCells) {
+    const est = Math.min(Math.round(bw * bh), Number.MAX_SAFE_INTEGER);
+    return { epsg, runs: [], count: est, crossesSeam, tooBig: true, areaM2: est * LABEL_CELL_M ** 2, centroid };
+  }
   let runs = runsInPixelPolygon(px, py);
   let count = runCount(runs);
-  if (count > MAX_POLY_CELLS) return { epsg, runs: [], count, crossesSeam, tooBig: true, areaM2: count * LABEL_CELL_M ** 2, centroid };
+  if (count > maxCells) return { epsg, runs: [], count, crossesSeam, tooBig: true, areaM2: count * LABEL_CELL_M ** 2, centroid };
   if (crossesSeam) {
     // CLIP TO ONE ZONE: keep a cell only if its own centre belongs to the chosen zone.
     const kept: Run[] = [];

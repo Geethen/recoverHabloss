@@ -404,8 +404,9 @@ def test_eox_V_B_layer_order_and_year_less_sources(s):
     pill = p.locator("[data-testid=img-year-label]")
     assert pill.inner_text().startswith("2018 · ") and "2018" in pill.inner_text()
     assert "2018" in p.locator("#img-year").inner_text()
-    vis = p.evaluate("(() => { const m = window.__labellerMap; const o = {}; for (const y of [2017, 2018, 2019, 2024, 2025]) o[y] = m.getLayoutProperty('base-s2c' + y, 'visibility'); return o; })()")
-    assert vis == {"2017": "none", "2018": "visible", "2019": "none", "2024": "none", "2025": "none"}, vis
+    vis = p.evaluate("(() => { const m = window.__labellerMap; const o = {}; for (const y of [2017, 2018, 2019, 2024, 2025]) o[y] = [m.getLayoutProperty('base-s2c' + y, 'visibility'), m.getPaintProperty('base-s2c' + y, 'raster-opacity')]; return o; })()")
+    # the other V / B year stays loaded at opacity 0, so the next press is an opacity swap over tiles already in
+    assert vis == {"2017": ["none", 0], "2018": ["visible", 1], "2019": ["none", 0], "2024": ["visible", 0], "2025": ["none", 0]}, vis
     for _ in range(120):                    # the 2018 mosaic's tiles load once V has made it visible
         if any("s2cloudless-2018_3857" in u and st == 200 for u, st in seen):
             break
@@ -448,11 +449,141 @@ def test_eox_V_B_layer_order_and_year_less_sources(s):
     p.wait_for_function("window.__labellerDeck.find(l => l.id === 'aef-zarr-layer').visible === false")
     p.locator("#ov-embed").check(force=True)
     p.wait_for_function("window.__labellerDeck.find(l => l.id === 'aef-zarr-layer').visible === true")
+    # Space is now a TOGGLE that hides every layer but the basemap imagery (it was "hold Space hides the
+    # embedding overlay"): a tap hides and a second tap restores; a hold longer than the peek time (450 ms)
+    # hides and restores on release. See test_space_hides_every_layer_but_the_basemap for the rest.
     p.locator("body").click(position={"x": 5, "y": 5})
+    p.keyboard.press(" ")
+    p.wait_for_function("window.__labellerDeck.find(l => l.id === 'aef-zarr-layer').visible === false")
+    p.keyboard.press(" ")
+    p.wait_for_function("window.__labellerDeck.find(l => l.id === 'aef-zarr-layer').visible === true")
     p.keyboard.down(" ")
     p.wait_for_function("window.__labellerDeck.find(l => l.id === 'aef-zarr-layer').visible === false")
+    time.sleep(0.7)
     p.keyboard.up(" ")
     p.wait_for_function("window.__labellerDeck.find(l => l.id === 'aef-zarr-layer').visible === true")
+
+
+def test_defaults_change_mode_and_imagery_basemap(s):
+    """The app opens in Change mode on Esri World Imagery (it was Similarity on the Carto dark map); Carto's
+    boundaries and labels are hidden over imagery and come back with the 'Dark map' option."""
+    p = s.page
+    assert p.evaluate("document.querySelector('[data-testid=control-side] [data-state=checked]').textContent") == "Change"
+    assert p.evaluate("window.__labellerBench.mode") == "change"
+    assert p.locator("#base-select").input_value() == "esri"
+    vis = p.evaluate("(() => { const m = window.__labellerMap; return { esri: m.getLayoutProperty('base-esri', 'visibility'), osm: m.getLayoutProperty('base-osm', 'visibility'), b: m.getLayoutProperty('boundary_country_outline', 'visibility') }; })()")
+    assert vis == {"esri": "visible", "osm": "none", "b": "none"}, vis
+    p.locator("#base-select").select_option("carto")
+    vis = p.evaluate("(() => { const m = window.__labellerMap; return { esri: m.getLayoutProperty('base-esri', 'visibility'), b: m.getLayoutProperty('boundary_country_outline', 'visibility') }; })()")
+    assert vis == {"esri": "none", "b": "visible"}, vis
+    p.locator("#base-select").select_option("esri")
+
+
+def test_space_hides_every_layer_but_the_basemap(s):
+    p = s.page
+    p.locator("#base-select").select_option("esri-labels")
+    p.locator("body").click(position={"x": 5, "y": 5})
+    vis = lambda: p.evaluate("(() => { const m = window.__labellerMap; return { esri: m.getLayoutProperty('base-esri', 'visibility'), labels: m.getLayoutProperty('labels', 'visibility') }; })()")
+    assert vis() == {"esri": "visible", "labels": "visible"}
+    p.keyboard.press(" ")
+    p.wait_for_function("window.__labellerImagery.debug().hidden === true")
+    assert vis() == {"esri": "visible", "labels": "none"}                      # the basemap stays, the place labels go
+    assert p.locator("[data-testid=hidden-pill]").inner_text().startswith("layers hidden")
+    assert not [l for l in p.evaluate("window.__labellerDeck") if l["visible"]]
+    p.keyboard.press(" ")
+    p.wait_for_function("window.__labellerImagery.debug().hidden === false")
+    assert vis() == {"esri": "visible", "labels": "visible"}                   # exactly what was there
+    assert p.locator("[data-testid=hidden-pill]").count() == 0
+    # typing in a text box is not a Space hotkey
+    p.locator("[data-testid=expert]").click()
+    p.keyboard.type("a b")
+    assert p.evaluate("window.__labellerImagery.debug().hidden") is False
+
+
+def test_a_switch_made_while_hidden_is_honoured_and_the_pill_ends_a_peek(s):
+    """Restore re-derives from the current state (no snapshot replay): a basemap chosen while hidden shows its
+    labels only after Space; and a pill click during a held Space is not undone by the key-up."""
+    p = s.page
+    lab = lambda: p.evaluate("window.__labellerMap.getLayoutProperty('labels', 'visibility')")
+    p.locator("body").click(position={"x": 5, "y": 5})
+    p.keyboard.press(" ")
+    p.wait_for_function("window.__labellerImagery.debug().hidden === true")
+    p.locator("#base-select").select_option("esri-labels")          # picked while hidden: must NOT show yet
+    assert lab() == "none"
+    assert p.evaluate("document.activeElement.id") != "base-select"  # the select does not keep Space
+    p.keyboard.press(" ")
+    p.wait_for_function("window.__labellerImagery.debug().hidden === false")
+    assert lab() == "visible"
+    # hold, click the pill, release after the peek time: stays shown
+    p.keyboard.down(" ")
+    p.wait_for_function("window.__labellerImagery.debug().hidden === true")
+    p.locator("[data-testid=hidden-pill]").click()
+    p.wait_for_function("window.__labellerImagery.debug().hidden === false")
+    time.sleep(0.7)
+    p.keyboard.up(" ")
+    time.sleep(0.4)
+    assert p.evaluate("window.__labellerImagery.debug().hidden") is False
+
+
+def test_box_tool_is_refused_far_out_and_a_huge_box_is_not_enumerated(s):
+    p = s.page
+    p.evaluate("window.__labellerMap.jumpTo({ zoom: 4 })")
+    s.wait_idle(300)
+    p.locator("[data-testid=tool-box]").click()
+    assert p.locator("[data-testid=box-rect]").count() == 0
+    assert "Zoom in" in p.locator("[data-testid=toast]").inner_text()
+    p.evaluate("window.__labellerMap.jumpTo({ zoom: 12 })")
+    s.wait_idle(300)
+    t0 = time.time()
+    p.locator("[data-testid=tool-box]").click()
+    p.wait_for_selector("[data-testid=box-rect]")
+    assert time.time() - t0 < 5
+    p.keyboard.press("Escape")
+
+
+def test_drawing_toolbar_esc_and_the_box_label_is_a_polygon_label(s):
+    p = s.page
+    tool = lambda: p.evaluate("document.querySelector('#draw-tools button.on').dataset.tool")
+    assert tool() == "hand"
+    p.keyboard.press("p")                                        # the P hotkey routes through the toolbar's state
+    assert tool() == "polygon"
+    p.keyboard.press("Escape")
+    assert tool() == "hand"
+    p.locator("[data-testid=tool-box]").click()
+    assert tool() == "box"
+    r = p.locator("[data-testid=box-rect]").bounding_box()
+    h = p.locator("[data-testid=box-rect] .h.se").bounding_box()
+    p.mouse.move(h["x"] + 7, h["y"] + 7)                         # shrink it from the corner, then move it by its inside
+    p.mouse.down(); p.mouse.move(h["x"] - 120, h["y"] - 100, steps=4); p.mouse.up()
+    r2 = p.locator("[data-testid=box-rect]").bounding_box()
+    assert r2["width"] < r["width"] and r2["height"] < r["height"] and abs(r2["x"] - r["x"]) < 1
+    p.mouse.move(r2["x"] + r2["width"] / 2, r2["y"] + r2["height"] / 2)
+    p.mouse.down(); p.mouse.move(r2["x"] + r2["width"] / 2 + 30, r2["y"] + r2["height"] / 2 + 20, steps=3); p.mouse.up()
+    r3 = p.locator("[data-testid=box-rect]").bounding_box()
+    assert abs(r3["x"] - r2["x"] - 30) < 1.5 and abs(r3["y"] - r2["y"] - 20) < 1.5
+    p.keyboard.press("Enter")                                    # commit: the same selection a closed polygon makes
+    p.wait_for_function("document.querySelector('[data-testid=cell-id]')?.textContent === 'new polygon'")
+    assert tool() == "hand" and p.locator("[data-testid=box-rect]").count() == 0
+    p.keyboard.press("a"); p.keyboard.press("z"); p.keyboard.press("2"); p.keyboard.press("Enter")
+    p.wait_for_function("document.querySelector('[data-testid=saved-count]').textContent.startsWith('1 ')")
+    rec = list(s.labels().values())[0]
+    assert rec["channel"] == "explore_polygon" and rec["geometry"].startswith("POLYGON((") and rec["geometry"].count(",") == 4
+    # the stored geometry is a 4-vertex ring and its cells are the ones the panel announced
+    n = int(re.search(r"([\d,]+) 10 m cells", p.locator(".lp .cellbox").inner_text()).group(1).replace(",", ""))
+    assert n > 100
+
+
+def test_theme_toggle_is_remembered(s):
+    p = s.page
+    assert p.evaluate("document.documentElement.dataset.theme || 'light'") == "light"
+    p.locator("[data-testid=theme-toggle]").click()
+    assert p.evaluate("document.documentElement.dataset.theme") == "dark"
+    assert p.evaluate("localStorage.getItem('recover-labels:theme')") == "dark"
+    p.reload()
+    p.wait_for_function("window.__labellerImagery != null")
+    assert p.evaluate("document.documentElement.dataset.theme") == "dark"
+    p.locator("[data-testid=theme-toggle]").click()
+    assert p.evaluate("document.documentElement.dataset.theme || 'light'") == "light"
 
 
 def _ee_ready_or_skip(s):
@@ -533,7 +664,6 @@ def test_polygon_label_persists_exports_and_deletes(s, tmp_path):
     names = {c: n for c, (n, _) in _qml(tif).items()}
     with rasterio.open(tif) as r:
         arr = r.read(1)
-        T = r.transform
     s.pick_patch("cov_p0026")
     h, w = arr.shape
     # draw a quadrilateral in the middle of the patch, by clicking
@@ -646,7 +776,7 @@ def test_polygon_label_persists_exports_and_deletes(s, tmp_path):
     s.accept = False                                     # refuse the confirm: the label must survive
     n_dialogs = len(s.dialogs)
     p.keyboard.press("Delete")
-    p.wait_for_function(f"true")
+    p.wait_for_function("true")
     time.sleep(1.0)
     assert len(s.dialogs) == n_dialogs + 1 and s.count() == 2 and pid in s.labels()
     s.accept = True
@@ -716,3 +846,62 @@ def test_a_forced_earth_engine_tile_failure_is_reported(s):
     assert "do NOT read the empty map" in note or "did not match" in note
     p.wait_for_function("(document.querySelector('#ee-layer-note')?.textContent || '').includes('did not match')", timeout=30000)   # eeTileReason's own sentence
     s.shot("s2_15_ee_tile_failure_note.png")
+
+
+def test_point_tool_labels_cells_inside_a_polygon_and_stays_on(s):
+    """The point-sample tool (toolbar / O): every click is the 10 m cell under it, even inside a saved polygon
+    (no Alt), it is still on after a save, saved points are dots when zoomed out, and Points GeoJSON exports them."""
+    p = s.page
+    p.evaluate("window.__labellerMap.jumpTo({ center: [10.75, 59.91], zoom: 14.5 })")   # needs no patch map
+    s.wait_idle(1500)
+    # a saved polygon around (600, 350)
+    p.keyboard.press("p")
+    for x, y in [(520, 300), (730, 310), (740, 560), (510, 580)]:
+        p.mouse.click(x, y)
+    p.keyboard.press("Enter")
+    for k in ("a", "x", "2", "Enter"):
+        p.keyboard.press(k)
+    p.wait_for_function("document.querySelector('[data-testid=saved-count]').textContent.startsWith('1 ')")
+    p.keyboard.press("o")
+    assert p.locator("[data-testid=tool-point]").get_attribute("aria-pressed") == "true"
+    for i, (x, y) in enumerate([(600, 350), (650, 420)]):              # both inside the polygon
+        p.mouse.click(x, y)
+        assert re.match(r"^\d+_\d+_\d+$", p.locator("[data-testid=cell-id]").inner_text()), "the point tool selects the CELL"
+        for k in ("d", "c", "3", "Enter"):
+            p.keyboard.press(k)
+        p.wait_for_function(f"document.querySelector('[data-testid=saved-count]').textContent.startsWith('{i + 2} ')")
+        assert p.locator("[data-testid=tool-point]").get_attribute("aria-pressed") == "true", "the tool stays on after a save"
+    p.evaluate("window.__labellerMap.jumpTo({ zoom: 12 })")
+    p.wait_for_function("window.__labellerDeck.find(l => l.id === 'saved-points')?.visible === true")
+    with p.expect_download() as dl:
+        p.locator("[data-testid=export-points]").click()
+    gj = json.loads(Path(dl.value.path()).read_text())
+    assert [f["geometry"]["type"] for f in gj["features"]] == ["Point", "Point"]
+    assert all(f["properties"]["transition"] == "Artificial -> Artificial" for f in gj["features"])
+    p.keyboard.press("Escape")
+    assert p.locator("[data-testid=tool-hand]").get_attribute("aria-pressed") == "true"
+
+
+def test_V_B_and_Space_survive_a_mouse_focused_select_and_button(s):
+    """A <select> opened with the mouse and closed without a change kept the focus and swallowed V / B / Space; a
+    mouse-clicked year button kept it too (Firefox then clicks it on Space's keyup)."""
+    p = s.page
+    p.locator("#base-select").select_option("s2c2024")
+    p.evaluate("document.querySelector('#base-select').focus()")     # as after a click that changed nothing
+    p.keyboard.press("v")
+    p.wait_for_function("document.querySelector('#base-select').value === 's2c2018'", timeout=5000)
+    p.evaluate("document.querySelector('#base-select').focus()")
+    p.keyboard.press(" ")
+    p.wait_for_function("window.__labellerImagery.debug().hidden === true", timeout=5000)
+    p.keyboard.press(" ")
+    p.wait_for_function("window.__labellerImagery.debug().hidden === false", timeout=5000)
+    p.locator("#btn-year-b").click()
+    p.wait_for_function("document.querySelector('#base-select').value === 's2c2024'")
+    p.keyboard.press(" ")
+    p.wait_for_function("window.__labellerImagery.debug().hidden === true", timeout=5000)
+    assert p.evaluate("document.activeElement.id") != "btn-year-b", "Space lets go of a mouse-focused button"
+    p.keyboard.press("v")
+    p.wait_for_function("document.querySelector('#base-select').value === 's2c2018'", timeout=5000)
+    p.keyboard.press(" ")
+    p.wait_for_function("window.__labellerImagery.debug().hidden === false", timeout=5000)
+    assert p.evaluate("document.querySelector('#base-select').value") == "s2c2018"

@@ -13,7 +13,7 @@ import { classAtUtmCell } from "../patchmap/load.js";
 import { LABEL_CELL_M, utmForward, utmInverse } from "./cell.js";
 import { ERROR_TYPES, errorType, majorityType } from "./errorTypes.js";
 import type { LonLat, PolyCells } from "./polygon.js";
-import { cellCentreUtm, cellsOfRuns, polygonCells, ringFromWkt, signedArea } from "./polygon.js";
+import { cellCentreUtm, cellsOfRuns, polygonCells, ringFromWkt, runCount, runsFromText, signedArea } from "./polygon.js";
 import type { LabelRecord } from "./store.js";
 import { isPolygonRecord } from "./store.js";
 
@@ -27,6 +27,13 @@ export function cellsOfRecord(r: LabelRecord): { epsg: number; cells: [number, n
     const ring = ringFromWkt(r.geometry!);
     if (!ring) return { epsg: r.epsg, cells: [], pc: null };
     const pc = polygonCells(ring);
+    // a masked polygon: only the cells the model showed (on the polygon's own lattice, so `pc.epsg`)
+    // indices are on the lattice of the zone the label was SAVED in (r.epsg), never a re-derived one; a malformed mask
+    // is no cells, never "every cell of the geometry"
+    if (r.cell_mask) {
+      const runs = runsFromText(r.cell_mask);
+      return { epsg: r.epsg, cells: runs ? [...cellsOfRuns(runs)] : [], pc };
+    }
     return { epsg: pc.epsg, cells: [...cellsOfRuns(pc.runs)], pc };
   }
   return { epsg: r.epsg, cells: [[r.cell_x / LABEL_CELL_M, r.cell_y / LABEL_CELL_M]], pc: null };
@@ -50,12 +57,32 @@ export function polygonsGeoJSON(records: LabelRecord[]): object {
         point_id: r.point_id, class_2018: r.class_2018, class_2024: r.class_2024, transition: r.transition,
         is_change: r.is_change, flags: r.flags.join("|"), confidence: r.confidence, change_year: r.change_year,
         notes: r.notes, uninterpretable_reason: r.uninterpretable_reason, expert_id: r.expert_id,
-        labeller: r.labeller, labelled_at: r.labelled_at, epsg: pc.epsg, n_cells: pc.count,
-        area_m2: pc.areaM2, crosses_utm_seam: pc.crossesSeam, year_shown: r.year_shown,
+        labeller: r.labeller, labelled_at: r.labelled_at, epsg: r.cell_mask ? r.epsg : pc.epsg,
+        n_cells: r.cell_mask ? runCount(runsFromText(r.cell_mask) ?? []) : pc.count, n_cells_geometry: pc.count,
+        cell_mask: r.cell_mask ?? "",
+        area_m2: r.cell_mask ? runCount(runsFromText(r.cell_mask) ?? []) * 100 : pc.areaM2, crosses_utm_seam: pc.crossesSeam, year_shown: r.year_shown,
       },
     });
   }
   return { type: "FeatureCollection", name: "labeller_polygons", crs: { type: "name", properties: { name: "urn:ogc:def:crs:OGC:1.3:CRS84" } }, features: feats };
+}
+
+/** The point samples (every label that is one 10 m cell, not a polygon) as GeoJSON Points at the cell's centre,
+ *  with the cell itself (epsg, cell_x, cell_y: its lower-left corner on the UTM 10 m grid) so the exact pixel
+ *  can be recovered. */
+export function pointsGeoJSON(records: LabelRecord[]): object {
+  const feats = records.filter((r) => !isPolygonRecord(r)).map((r) => ({
+    type: "Feature",
+    geometry: { type: "Point", coordinates: [r.lon, r.lat] },
+    properties: {
+      point_id: r.point_id, class_2018: r.class_2018, class_2024: r.class_2024, transition: r.transition,
+      is_change: r.is_change, flags: r.flags.join("|"), confidence: r.confidence, change_year: r.change_year,
+      notes: r.notes, uninterpretable_reason: r.uninterpretable_reason, expert_id: r.expert_id,
+      labeller: r.labeller, labelled_at: r.labelled_at, epsg: r.epsg, cell_x: r.cell_x, cell_y: r.cell_y,
+      year_shown: r.year_shown,
+    },
+  }));
+  return { type: "FeatureCollection", name: "labeller_points", crs: { type: "name", properties: { name: "urn:ogc:def:crs:OGC:1.3:CRS84" } }, features: feats };
 }
 
 // ---- cells CSV ----------------------------------------------------------------------------------
@@ -78,7 +105,7 @@ export function cellsCsv(records: LabelRecord[], patch: PatchMap | null): CellsC
     if (!r.transition) { skipped++; continue; }
     const { epsg, cells } = cellsOfRecord(r);
     if (!cells.length) { skipped++; continue; }
-    const tool = isPolygonRecord(r) ? "polygon" : "point";
+    const tool = isPolygonRecord(r) ? (r.cell_mask ? "polygon_masked" : "polygon") : "point";
     const codeOf = NAMES9.indexOf(r.transition);
     const body: { fields: (string | number)[]; et: number }[] = [];
     const counts = [0, 0, 0, 0, 0];

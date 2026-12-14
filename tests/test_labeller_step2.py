@@ -23,8 +23,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
-import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -45,16 +43,21 @@ rasterio = pytest.importorskip("rasterio")
 pyproj = pytest.importorskip("pyproj")
 shapely = pytest.importorskip("shapely")
 
-RUN_RE = re.compile(r"^nature4_\d{8}_\d{6}_20261118b_W1ac25_s(0|5)$")
+RUN_RE = re.compile(r"^nature4_20261210_154801_20261118b_XPc2rNo_rv02_s(0)$")   # the run server/maps.mjs serves
+# candidate runs served beside it for visual comparison (server/maps.mjs EXTRA_RUNS): run -> block label
+EXTRA_RUNS = {"nature4_20261120_000419_20261118b_H_p13a05_s0": "H_p13a05 (first full patch set)·s0", "nature4_20261211_014612_20261118b_XPc2rNo_c2_s0": "XPc2rNo_c2 + grazing polygons, pasture, mountain, river — newest·s0", "nature4_20261211_021014_20261118b_XPc2rNo_c1_s0": "XPc2rNo_c1 = c2 without the grazing polygons·s0"}
 
 
 def expected_maps(root: Path = INFER) -> list[tuple[str, str]]:
-    """(run, file) of every *_nature4_nine.tif in a W1ac25 s0/s5 run: the independent glob."""
+    """(run, file) of every *_nature4_nine.tif and *_nature4_nine_sharp.tif (with its qml) in a served run: the
+    independent glob."""
     out = []
-    for d in sorted(p for p in root.iterdir() if RUN_RE.match(p.name)):
-        for f in sorted(d.glob("*_nature4_nine.tif")):
-            out.append((d.name, f.name))
-    return out
+    for d in sorted(p for p in root.iterdir() if RUN_RE.match(p.name) or p.name in EXTRA_RUNS):
+        for pat in ("*_nature4_nine.tif", "*_nature4_nine_sharp.tif"):
+            for f in d.glob(pat):
+                if f.with_suffix(".qml").exists():
+                    out.append((d.name, f.name))
+    return sorted(out)
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -179,12 +182,18 @@ def test_index_lists_exactly_the_w1ac25_nine_class_maps(mapserver):
     assert st == 200
     got = json.loads(body)["maps"]
     exp = expected_maps()
-    assert exp, "no W1ac25 nine-class maps on disk: nothing to test"
+    assert exp, "no served nine-class maps on disk: nothing to test"
     assert sorted((m["run"], m["file"]) for m in got) == exp
-    # the six the picker is promised: oslo + xian in s0 and s5, cov_p0026 + cov_p0070 in s0
-    assert sorted((m["patch"], m["block"]) for m in got) == sorted([
-        ("oslo", "s0"), ("oslo", "s5"), ("xian_slide4", "s0"), ("xian_slide4", "s5"), ("cov_p0026", "s0"), ("cov_p0070", "s0")])
-    assert all("_H_" not in m["run"] for m in got), "a hard-negative refit run leaked into the picker"
+    # the served run (H_p13a05, seed block 0: oslo and the p00xx random patches) plus the comparison runs,
+    # each under its own block label so the picker can tell them apart
+    served = [m for m in got if m["run"] == "nature4_20261210_154801_20261118b_XPc2rNo_rv02_s0"]
+    assert {m["block"] for m in served} == {"s0", "s0 sharp"} and {"oslo", "p0000"} <= {m["patch"] for m in served}
+    for m in got:
+        base = "s0" if m["run"] == "nature4_20261210_154801_20261118b_XPc2rNo_rv02_s0" else EXTRA_RUNS[m["run"]]
+        sharp = m["file"].endswith("_nine_sharp.tif")
+        assert m["block"] == base + (" sharp" if sharp else "")
+        # the sharpened map shares the plain map's posterior (sharpening moves the arg-max only)
+        assert m["probs"] in (None, m["patch"] + "_nature4_nine_probs.tif")
     for m in got:  # bounds / epsg / size agree with the file itself
         with rasterio.open(INFER / m["run"] / m["file"]) as r:
             assert r.crs.to_epsg() == m["epsg"] and [r.width, r.height] == m["size"]
@@ -196,8 +205,8 @@ def test_a_new_run_appears_without_a_restart_and_decoys_do_not(tmp_path):
     """The glob is read per request, and only the exact run/file pattern is listed."""
     sys.path.insert(0, str(LAB / "server"))
     script = (f"import('{LAB / 'server' / 'maps.mjs'}').then(m => console.log(JSON.stringify(m.discoverMaps(process.argv[1]))))")
-    for d in ("nature4_20261118_142447_20261118b_W1ac25_s0", "nature4_20261118_142447_20261118b_H_a10_W1ac25_s0",
-              "nature4_20261118_142447_20261118b_W1ac25_s3", "nature4_20261118_142447_20261118b_W1ac25_s0_extra", "other"):
+    for d in ("nature4_20261210_154801_20261118b_XPc2rNo_rv02_s0", "nature4_20261204_094945_20261118b_RNgv1_s0", "nature4_20261207_153016_20261118b_XPc2_s0",
+              "nature4_20261210_154801_20261118b_XPc2rNo_rv02_s5", "nature4_20261210_154801_20261118b_XPc2rNo_rv02_s0_extra", "other"):
         (tmp_path / d).mkdir()
         (tmp_path / d / "a_nature4_nine.tif").write_bytes(b"II*\x00")
         (tmp_path / d / "a_nature4_nine.qml").write_text("<q/>")
@@ -205,7 +214,7 @@ def test_a_new_run_appears_without_a_restart_and_decoys_do_not(tmp_path):
     run = subprocess.run([NODE, "-e", script, str(tmp_path)], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
     got = json.loads(run.stdout)
-    assert [(m["run"], m["file"]) for m in got] == [("nature4_20261118_142447_20261118b_W1ac25_s0", "a_nature4_nine.tif")]
+    assert [(m["run"], m["file"]) for m in got] == [("nature4_20261210_154801_20261118b_XPc2rNo_rv02_s0", "a_nature4_nine.tif")]
 
 
 @pytest.mark.parametrize("path", [
@@ -367,14 +376,14 @@ PLACES = {"oslo": (10.7522, 59.9139), "bergen_32V": (5.3221, 60.3913), "svalbard
 @pytest.mark.parametrize("place", list(PLACES))
 @pytest.mark.parametrize("kind", ["star", "C", "tiny", "bow", "star"])
 def test_polygon_cells_equal_shapely(harness, place, kind):
-    from shapely.geometry import Polygon
     import shapely
+    from shapely.geometry import Polygon
     ring = _poly_around(*PLACES[place], kind)
     js = call(harness, "H.polygonCells(a)", ring)
     assert not js["crossesSeam"] and not js["tooBig"]
     epsg = js["epsg"]
     import label_cell as LC
-    assert epsg == LC.utm_epsg(*js["centroid"]), "the zone is the centroid's, by the cell.ts logic"
+    assert epsg == LC.aef_epsg(*js["centroid"]), "the zone is the centroid's, by the cell.ts logic"
     to = pyproj.Transformer.from_crs(4326, epsg, always_xy=True)
     poly = Polygon([to.transform(x, y) for x, y in ring[:-1]])
     minx, miny, maxx, maxy = poly.bounds
@@ -410,9 +419,10 @@ def test_polygon_cells_equal_shapely(harness, place, kind):
 
 def _seam_expected(ring, epsg):
     """Independent: cells whose centre is inside the ring (shapely, the polygon's zone) AND whose own zone is `epsg`."""
-    import label_cell as LC
-    from shapely.geometry import Polygon
     import shapely
+    from shapely.geometry import Polygon
+
+    import label_cell as LC
     to = pyproj.Transformer.from_crs(4326, epsg, always_xy=True)
     back = pyproj.Transformer.from_crs(epsg, 4326, always_xy=True)
     poly = Polygon([to.transform(x, y) for x, y in ring[:-1]])
@@ -421,12 +431,11 @@ def _seam_expected(ring, epsg):
     xs, ys = gx.ravel() * 10 + 5.0, gy.ravel() * 10 + 5.0
     inside = shapely.contains_xy(poly, xs, ys) & (shapely.distance(poly.boundary, shapely.points(xs, ys)) > 0.02)
     lon, lat = back.transform(xs[inside], ys[inside])
-    keep = [(int(a), int(b)) for a, b, lo, la in zip(gx.ravel()[inside], gy.ravel()[inside], lon, lat) if LC.utm_epsg(lo, la) == epsg]
+    keep = [(int(a), int(b)) for a, b, lo, la in zip(gx.ravel()[inside], gy.ravel()[inside], lon, lat) if LC.aef_epsg(lo, la) == epsg]
     return set(keep), int(inside.sum())
 
 
 def test_a_polygon_across_a_zone_seam_is_clipped_to_one_zone_and_flagged(harness):
-    import label_cell as LC
     # 12.0E at 62N is the 32/33 boundary: straddle it
     ring = _poly_around(12.0, 62.0, "star", 600.0)
     ring = [[x + 0.001, y] for x, y in ring]
@@ -445,7 +454,7 @@ def test_the_zone_is_the_one_with_most_vertices_not_the_centroids(harness):
     ring = [[12.004, 62.000], [12.010, 62.000], [12.010, 62.004], [12.004, 62.004], [11.999, 62.002], [12.004, 62.000]]
     # vertices: 12.004, 12.010, 12.010, 12.004 are in zone 33; 11.999 in zone 32
     import label_cell as LC
-    zones = [LC.utm_epsg(x, y) for x, y in ring[:-1]]
+    zones = [LC.aef_epsg(x, y) for x, y in ring[:-1]]
     assert zones.count(32633) == 4 and zones.count(32632) == 1
     js = call(harness, "H.polygonCells(a)", ring)
     assert js["epsg"] == 32633 and js["crossesSeam"] is True
@@ -511,13 +520,15 @@ def test_links_equal_the_deployed_apps(harness):
 # 6. the exports: labels CSV, polygons GeoJSON, cells CSV -> build_hard_negatives.sample_cells
 # ---------------------------------------------------------------------------------------------------------
 def _patch_spec(patch="cov_p0026"):
-    run, file = [m for m in expected_maps() if m[1].startswith(patch + "_")][0]
-    tif = INFER / run / file
+    # a fixture map, not what the server serves: the W1ac25 run that holds the coverage patches
+    tif = sorted(INFER.glob(f"nature4_*_20261118b_W1ac25_s0/{patch}_nature4_nine.tif"))[-1]
+    run, file = tif.parent.name, tif.name
     return {"tif": str(tif), "qml": file.replace(".tif", ".qml"), "qmlPath": str(tif.with_suffix(".qml")), "run": run, "patch": patch, "file": file}
 
 
 def test_cells_csv_feeds_sample_cells_and_keeps_the_expected_count(harness, tmp_path):
     import pandas as pd
+
     from build_hard_negatives import sample_cells
     spec = _patch_spec()
     with rasterio.open(spec["tif"]) as r:
@@ -559,7 +570,7 @@ def test_cells_csv_feeds_sample_cells_and_keeps_the_expected_count(harness, tmp_
     poly2 = df[df.mark_id == "poly_test_2"]
     keep_mask = (df.error_type != "correct") | df.error_type.isna()
     expected = 0
-    for mid, g in df.groupby("mark_id", sort=False):
+    for _mid, g in df.groupby("mark_id", sort=False):
         sel = g[keep_mask[g.index]]
         expected += len({(int(np.floor(x / 20)), int(np.floor(y / 20))) for x, y in zip(sel.x, sel.y)})
     assert len(got) == expected > 0
@@ -581,10 +592,12 @@ def test_labels_csv_geojson_and_roundtrip(harness):
              {"kind": "cell", "lon": 10.7522, "lat": 59.9139, "a": "Nature", "b": "Nature"}]
     out = call(harness, "H.exportAll(a[0], a[1])", [specs, None])
     cols = out["EXPORT_COLS"]
-    assert cols[-1] == "geometry" and cols[-5:-1] == ["epsg", "cell_x", "cell_y", "year_shown"]
+    assert cols[-1] == "geometry" and cols[-6:-2] == ["epsg", "cell_x", "cell_y", "year_shown"]
+    assert cols[-2] == "cell_mask"
     lines = out["csv"].strip().split("\n")
     assert lines[0].split(",") == cols
-    import csv as _csv, io
+    import csv as _csv
+    import io
     rows = list(_csv.DictReader(io.StringIO(out["csv"])))
     assert len(rows) == 2
     p = next(r for r in rows if r["point_id"] == "poly_a")
@@ -609,7 +622,9 @@ def test_labels_csv_geojson_and_roundtrip(harness):
 
 
 def test_cells_csv_model_columns_are_blank_when_the_patch_is_in_another_zone(harness):
-    import pandas as pd, io
+    import io
+
+    import pandas as pd
     spec = _patch_spec()
     with rasterio.open(spec["tif"]) as r:
         T, epsg, h, w = r.transform, r.crs.to_epsg(), r.height, r.width
@@ -647,9 +662,9 @@ def test_live_server_discovers_a_new_map_between_two_requests_and_survives_error
     proc, port = _serve(tmp_path, inf)
     try:
         assert json.loads(_get(port, "/maps/index.json")[2])["maps"] == []
-        run = "nature4_20261118_142447_20261118b_W1ac25_s0"
+        run = "nature4_20261210_154801_20261118b_XPc2rNo_rv02_s0"
         (inf / run).mkdir()
-        src = next(INFER.glob(f"{run}/cov_*_nature4_nine.tif"), None) or next(INFER.glob("nature4_*_20261118b_W1ac25_s0/*_nature4_nine.tif"))
+        src = next(INFER.glob(f"{run}/p00*_nature4_nine.tif"))
         shutil.copy(src, inf / run / "a_nature4_nine.tif")
         (inf / run / "a_nature4_nine.qml").write_text("<qgis/>")
         got = json.loads(_get(port, "/maps/index.json")[2])["maps"]            # same server, no restart

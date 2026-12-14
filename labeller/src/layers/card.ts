@@ -74,15 +74,27 @@ export const CARD_HTML = `
         <div id="b-layers">
           <div class="row">
             <select id="base-select" aria-label="Basemap">
-              <option value="carto">Dark map (the labeller's default)</option>
-              <option value="esri">Esri World Imagery</option>
+              <option value="esri" selected>Esri World Imagery</option>
+              <option value="carto">Dark map (the example's own style)</option>
               <option value="esri-labels">Esri imagery + place labels</option>
               <optgroup label="Sentinel-2 cloudless (10 m)" id="base-eox"></optgroup>
               <option value="osm">OpenStreetMap</option>
             </select>
           </div>
           <label><input type="checkbox" id="ov-embed" checked>
-            <span>AlphaEarth embedding overlay — <b>hold Space to hide it</b></span></label>
+            <span>AlphaEarth embedding overlay — <b>Space</b> hides every layer but the basemap</span></label>
+          <div id="nor-box" style="display:none" data-testid="norway-map">
+            <label><input type="checkbox" id="nor-on">
+              <span>Norway classification map <span id="nor-name" class="note" style="display:inline"></span></span></label>
+            <div class="row">
+              <select id="nor-layer" aria-label="Norway map product" style="flex:1"></select>
+              <input type="range" id="nor-op" min="0.1" max="1" step="0.05" value="0.7" aria-label="Norway map opacity"
+                title="Opacity" style="width:80px">
+            </div>
+            <div class="note" id="nor-val" aria-live="polite"
+              title="The Norway map's class at the selected cell (the full-resolution 10 m pixel)."></div>
+            <div id="nor-legend" style="display:none;font-size:11.5px;line-height:1.35;margin-top:4px"></div>
+          </div>
           <div class="row">
             <button id="btn-year-a" style="flex:1" title="Show the 2018 member of the active imagery source (key V)">2018 <kbd>V</kbd></button>
             <button id="btn-year-b" style="flex:1" title="Show the 2024 member of the active imagery source (key B)">2024 <kbd>B</kbd></button>

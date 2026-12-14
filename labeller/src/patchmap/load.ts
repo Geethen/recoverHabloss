@@ -6,6 +6,14 @@ import type { GridGeo, LonLat } from "./geo.js";
 import { cellAt, fromUTM, gridBounds, RES, toUTM } from "./geo.js";
 import type { Legend } from "./qml.js";
 import { decodeEntities, parseAttrs, parseQml } from "./qml.js";
+import { pickedFile } from "./local.js";
+
+/** One file of a run: from the folder the user picked (local.ts) when it is there, else from the server's /maps/. */
+async function readRunFile(run: string, file: string, base: string): Promise<Response> {
+  const f = pickedFile(run, file);
+  if (f) return new Response(f);
+  return fetch(`${base}/maps/${encodeURIComponent(run)}/${encodeURIComponent(file)}`);
+}
 
 export interface IndexEntry {
   run: string; block: string; patch: string; file: string; qml: string;
@@ -36,8 +44,7 @@ export async function fetchIndex(base = ""): Promise<IndexEntry[]> {
 }
 
 export async function loadPatch(entry: IndexEntry, base = ""): Promise<PatchMap> {
-  const url = (f: string) => `${base}/maps/${encodeURIComponent(entry.run)}/${encodeURIComponent(f)}`;
-  const [tifRes, qmlRes] = await Promise.all([fetch(url(entry.file)), fetch(url(entry.qml))]);
+  const [tifRes, qmlRes] = await Promise.all([readRunFile(entry.run, entry.file, base), readRunFile(entry.run, entry.qml, base)]);
   if (!tifRes.ok) throw new Error(`${entry.file}: HTTP ${tifRes.status}`);
   if (!qmlRes.ok) throw new Error(`${entry.qml}: HTTP ${qmlRes.status}`);
   return decodePatch(entry, await tifRes.arrayBuffer(), await qmlRes.text());
@@ -86,7 +93,7 @@ export { toUTM };
  *  in the qml's code order. */
 export async function loadProbs(p: PatchMap, base = ""): Promise<PatchProbs> {
   if (!p.entry.probs) throw new Error(`${p.entry.patch}: no probability map beside the class map`);
-  const r = await fetch(`${base}/maps/${encodeURIComponent(p.entry.run)}/${encodeURIComponent(p.entry.probs)}`);
+  const r = await readRunFile(p.entry.run, p.entry.probs, base);
   if (!r.ok) throw new Error(`${p.entry.probs}: HTTP ${r.status}`);
   return decodeProbs(p, await r.arrayBuffer());
 }
