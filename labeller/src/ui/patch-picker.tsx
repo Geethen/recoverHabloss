@@ -57,6 +57,8 @@ export type PatchPickerProps = {
   /** no loaded map (the patch, or a shown country map) has probabilities: the probability layers and the
    *  low-confidence filter are off */
   noProbs: boolean;
+  /** a country-map tile failed to draw: the reason, shown in the Display panel */
+  mosaicError?: string | null;
   /** how many country maps are drawn: the Display options apply to them as well */
   mosaicCount: number;
   /** step 3: which layer of the patch is drawn */
@@ -164,6 +166,7 @@ function DisplayOptions(p: PatchPickerProps) {
   return (
     <Stack gap="1.5" data-testid="map-display" borderWidth="1px" borderColor="var(--line-strong)" borderRadius="6px" p="2">
       <Text fontSize="xs" fontWeight="600">Display <chakra.span fontWeight="400" color="var(--muted)">(the {what})</chakra.span></Text>
+      {p.mosaicError && <Text fontSize="xs" color="var(--bad, #b42318)" data-testid="map-error">Country map: {p.mosaicError}</Text>}
       <Field label="Layer">
         <SegmentGroup.Root size="xs" value={p.layer} data-testid="patch-layer"
           onValueChange={(d) => { if (d.value) p.onLayer(d.value as PatchLayerKind); }}>

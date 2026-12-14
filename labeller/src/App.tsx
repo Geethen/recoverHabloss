@@ -79,7 +79,7 @@ import type { IndexEntry, PatchMap } from "./patchmap/load.js";
 import { classAt, classAtUtmCell, fetchIndex, loadPatch, loadProbs, NODATA, PROB_SCALE } from "./patchmap/load.js";
 import { indexFromFiles } from "./patchmap/local.js";
 import type { LocalMosaicLayer } from "./layers/local-mosaic.js";
-import { allLayers as allMosaicLayers, classesAtCells, looksLikeMosaic, openLocalMosaics } from "./layers/local-mosaic.js";
+import { allLayers as allMosaicLayers, classesAtCells, looksLikeMosaic, onMosaicError, openLocalMosaics } from "./layers/local-mosaic.js";
 /** The served run's block label (server/maps.mjs RUN_RE); comparison runs carry their own labels. */
 const SERVED_BLOCK = "s0";
 /** The block a "differs from" comparison reads against, or null for the served block itself. */
@@ -1408,6 +1408,9 @@ export default function App() {
   useEffect(() => {
     if (noProbs) { setPatchLayer("class"); setLowConf(null); }
   }, [noProbs]);
+  /** a country-map tile that failed to draw (local-mosaic.ts reports it; MapLibre alone would keep the old picture) */
+  const [mosaicError, setMosaicError] = useState<string | null>(null);
+  useEffect(() => { onMosaicError(setMosaicError); return () => onMosaicError(null); }, []);
   useEffect(() => {
     if (!patch || patch.probs || !needProbs || !patch.entry.probs) return;
     const entry = patch.entry;
@@ -1875,7 +1878,7 @@ export default function App() {
           <PatchPicker
             classOptions={classOptions} classPick={classOn} onClassPick={setClassPick} classBusy={masking}
             index={patchIndex} indexError={patchIndexErr} noServer={patchNoServer} onPickFolder={(f) => void pickMapFolder(f)} entry={patchEntry} patch={patch} status={patchStatus + (probsStatus && probsStatus.entry === patch?.entry ? " · " + probsStatus.text : "")}
-            noProbs={noProbs} mosaicCount={mosaicOn.length}
+            noProbs={noProbs} mosaicCount={mosaicOn.length} mosaicError={mosaicOn.length ? mosaicError : null}
             layer={patchLayer} onLayer={setPatchLayer} blend={patchBlend} onBlend={setPatchBlend} lowConf={lowConf} onLowConf={setLowConf}
             opacity={patchOpacity} changeOnly={patchFilter === "change"} stableOnly={patchFilter === "stable"} visible={patchOn}
             diffAvailable={!!refEntry} diffOn={diffOn} onDiff={setDiffOn} diffNote={diffNote} servedBlock={refEntry?.block ?? SERVED_BLOCK}
