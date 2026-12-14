@@ -78,7 +78,8 @@ import { PatchStrip } from "./ui/patch-strip.js";
 import type { IndexEntry, PatchMap } from "./patchmap/load.js";
 import { classAt, classAtUtmCell, fetchIndex, loadPatch, loadProbs, NODATA, PROB_SCALE } from "./patchmap/load.js";
 import { indexFromFiles } from "./patchmap/local.js";
-import { allLayers as allMosaicLayers, looksLikeMosaic, openLocalMosaics } from "./layers/local-mosaic.js";
+import type { LocalMosaicLayer } from "./layers/local-mosaic.js";
+import { allLayers as allMosaicLayers, classesAtCells, looksLikeMosaic, openLocalMosaics } from "./layers/local-mosaic.js";
 /** The served run's block label (server/maps.mjs RUN_RE); comparison runs carry their own labels. */
 const SERVED_BLOCK = "s0";
 /** The block a "differs from" comparison reads against, or null for the served block itself. */
@@ -635,6 +636,10 @@ export default function App() {
   const [patchNoServer, setPatchNoServer] = useState(false);
   const [patchEntry, setPatchEntry] = useState<IndexEntry | null>(null);
   const [patch, setPatch] = useState<PatchMap | null>(null);
+  /** The picked country maps drawn now (layers/local-mosaic.ts), as the layer controls report them. */
+  const [mosaicOn, setMosaicOn] = useState<LocalMosaicLayer[]>([]);
+  /** "Label only these classes": class NAMES (so one choice works on a patch map and a country map alike). */
+  const [classPick, setClassPick] = useState<string[]>([]);
   const [patchStatus, setPatchStatus] = useState("");
   const [patchOpacity, setPatchOpacity] = useState(0.8);
   // "Change only" and "Stable only" are one setting: ticking one unticks the other, neither shows all
@@ -1134,43 +1139,94 @@ export default function App() {
     flash(`Classifier seeded from cluster${segSel.length > 1 ? "s" : ""} ${segSel.join(", ")}: ${thin(pos).length} positive and ${thin(neg).length} negative examples${bx ? " from the box" : " from the map view"}.`);
   }, [clusterFit, featureSet, segSel, pixelAt, clusterOf, flash]);
 
-  const commitRing = useCallback((ring: LonLat[], what: "polygon" | "box"): boolean => {
+  // ── the class mask: a polygon or box labels only the cells whose MAP class is picked ──
+  /** The classes on offer: the loaded patch map's and the drawn country maps', by name, first colour wins. */
+  const classOptions = useMemo(() => {
+    const out = new Map<string, [number, number, number]>();
+    if (patch) patch.legend.names.forEach((n, k) => { if (n && patch.legend.has[k] && !out.has(n)) out.set(n, patch.legend.colors[k]!); });
+    for (const L of mosaicOn) for (const e of L.legend) if (e.label && !out.has(e.label)) {
+      const c = e.color.replace("#", "");
+      out.set(e.label, [parseInt(c.slice(0, 2), 16), parseInt(c.slice(2, 4), 16), parseInt(c.slice(4, 6), 16)]);
+    }
+    return [...out].map(([label, rgb]) => ({ label, rgb }));
+  }, [patch, mosaicOn]);
+  /** The picked classes that a loaded map still offers (a pick outlives a map change, but only offered ones apply). */
+  const classOn = useMemo(() => classPick.filter((c) => classOptions.some((o) => o.label === c)), [classPick, classOptions]);
+  /** Keep the cells of `runs` whose map class is picked: the patch map where it covers a cell, else the first drawn country
+   *  map that does (one full-resolution read under the shape). A string is why there is no mask. */
+  const classMask = useCallback(async (pc: PolyCells, runs: Run[]): Promise<PolyMask | string> => {
+    const want = new Set(classOn);
+    const cells = [...cellsOfRuns(runs)];
+    const label: (string | null)[] = new Array(cells.length).fill(null);
+    if (patch) cells.forEach(([cx, cy], i) => { const hit = classAtUtmCell(patch, pc.epsg, cx * 10, cy * 10); if (hit && hit.name) label[i] = hit.name; });
+    for (const L of mosaicOn) {
+      const todo = label.flatMap((v, i) => (v === null ? [i] : []));
+      if (!todo.length) break;
+      let got: (string | null)[];
+      try { got = await classesAtCells(L.id, pc.epsg, todo.map((i) => cellCentreUtm(cells[i]![0], cells[i]![1])), (x, y) => utmInverse(x, y, pc.epsg)); }
+      catch (e) { return `The class mask cannot be read: ${(e as Error).message}. Zoom in and draw a smaller shape.`; }
+      todo.forEach((i, k) => { label[i] = got[k]!; });
+    }
+    if (label.every((v) => v === null)) return "No loaded map covers that shape, so its classes are unknown: open the patch or country map for it first.";
+    const kept = cells.filter((_, i) => label[i] !== null && want.has(label[i]!));
+    if (!kept.length) return `None of its ${cells.length.toLocaleString("en")} cells is mapped as ${classOn.join(" or ")}: nothing to label.`;
+    if (kept.length > MAX_POLY_CELLS) return `The map has more than ${MAX_POLY_CELLS.toLocaleString("en")} cells of those classes in it; that is the most one label can hold. Make it smaller or pick fewer classes.`;
+    const out = runsOfCells(kept);
+    if (out.length > MAX_MASK_RUNS) return `Those classes cover ${kept.length.toLocaleString("en")} cells in ${out.length.toLocaleString("en")} separate pieces: too speckled to store as one label (limit ${MAX_MASK_RUNS.toLocaleString("en")}). Make it smaller.`;
+    return { runs: out };
+  }, [classOn, patch, mosaicOn]);
+  const [masking, setMasking] = useState(false);
+
+  const commitRing = useCallback(async (ring: LonLat[], what: "polygon" | "box"): Promise<boolean> => {
     // classifier / clusters / change mode label only what the overlay shows (or the picked clusters), so the shape is merely
     // scanned and may be much larger
-    const masked = mode === "classifier" || mode === "clusters" || mode === "change";
+    const modeMasked = mode === "classifier" || mode === "clusters" || mode === "change";
+    const masked = modeMasked || classOn.length > 0;
     const cap = masked ? MAX_SCAN_CELLS : MAX_POLY_CELLS;
     const pc = polygonCells(ring, cap);
     if (pc.tooBig) { flash(`That ${what} is ${pc.count.toLocaleString("en")} 10 m cells; the limit is ${cap.toLocaleString("en")} (${cap / 10_000} km²)${masked ? " to scan" : ""}. ${what === "box" ? "Make it smaller." : "Draw a smaller one."}`); return false; }
     if (pc.count === 0) { flash(`No 10 m cell centre falls inside that ${what}: ${what === "box" ? "make it larger" : "draw it larger"}.`); return false; }
     // In classifier mode the label goes on what the classifier shows inside the shape, never the whole shape.
     let mask: PolyMask | null = null;
-    if (masked) {
+    if (modeMasked) {
       const m = modelMask(pc);
       if (typeof m === "string") { flash(m); return false; }
       mask = m;
+    }
+    const modeCount = mask ? runCount(mask.runs) : 0;
+    // the class mask narrows whatever is left (the mode's mask, else the whole shape)
+    let classNote = "";
+    if (classOn.length) {
+      setMasking(true);
+      const before = mask ? runCount(mask.runs) : pc.count;
+      const m = await classMask(pc, mask ? mask.runs : pc.runs).finally(() => setMasking(false));
+      if (typeof m === "string") { flash(m); return false; }
+      mask = m;
+      classNote = `Class mask: ${runCount(m.runs).toLocaleString("en")} of ${before.toLocaleString("en")} cells are mapped as ${classOn.join(" or ")} and carry the label.`;
     }
     setDraw(null);
     setDrawCursor(null);
     setBox(null);
     showPoly({ id: null, ring, pc, mask });
-    const note = !mask ? "" : mode === "change"
-      ? `Change mask: ${runCount(mask.runs).toLocaleString("en")} of ${pc.count.toLocaleString("en")} cells shown at 1 − cos ≥ ${changeThreshold.toFixed(2)} carry the label.`
+    const modeNote = !modeMasked ? "" : mode === "change"
+      ? `Change mask: ${modeCount.toLocaleString("en")} of ${pc.count.toLocaleString("en")} cells shown at 1 − cos ≥ ${changeThreshold.toFixed(2)} carry the label.`
       : mode === "clusters"
-      ? `Cluster mask: ${runCount(mask.runs).toLocaleString("en")} of ${pc.count.toLocaleString("en")} cells in cluster${segSel.length > 1 ? "s" : ""} ${segSel.join(", ")} carry the label.`
-      : `Classifier mask: ${runCount(mask.runs).toLocaleString("en")} of ${pc.count.toLocaleString("en")} cells shown at p ≥ ${probabilityThreshold.toFixed(2)} carry the label.`;
+      ? `Cluster mask: ${modeCount.toLocaleString("en")} of ${pc.count.toLocaleString("en")} cells in cluster${segSel.length > 1 ? "s" : ""} ${segSel.join(", ")} carry the label.`
+      : `Classifier mask: ${modeCount.toLocaleString("en")} of ${pc.count.toLocaleString("en")} cells shown at p ≥ ${probabilityThreshold.toFixed(2)} carry the label.`;
+    const note = [modeNote, classNote].filter(Boolean).join(" ");
     if (pc.crossesSeam) flash(`The ${what} crosses a UTM zone seam: its cells are clipped to zone ${pc.epsg % 100} (EPSG:${pc.epsg}). ${note}`);
     else if (note) flash(note);
     return true;
-  }, [flash, showPoly, mode, modelMask, probabilityThreshold, segSel, changeThreshold]);
+  }, [flash, showPoly, mode, modelMask, probabilityThreshold, segSel, changeThreshold, classOn, classMask]);
   const finishDraw = useCallback(() => {
     const bx = live.current.box;
-    if (bx) { commitRing(boxRing(bx), "box"); return; }
+    if (bx) { void commitRing(boxRing(bx), "box"); return; }
     const verts = live.current.draw;
     if (!verts) return;
     if (verts.length < 3) { flash("A polygon needs at least 3 vertices."); return; }
-    commitRing([...verts, verts[0]!], "polygon");
+    void commitRing([...verts, verts[0]!], "polygon");
   }, [flash, commitRing]);
-  const boxCap = mode === "classifier" || mode === "clusters" || mode === "change" ? MAX_SCAN_CELLS : MAX_POLY_CELLS;
+  const boxCap = mode === "classifier" || mode === "clusters" || mode === "change" || classOn.length > 0 ? MAX_SCAN_CELLS : MAX_POLY_CELLS;
   const boxCells = useMemo(() => (box ? polygonCells(boxRing(box), boxCap) : null), [box, boxCap]);
 
   /** Delete the selected saved label, after a confirm. Cell or polygon. */
@@ -1706,6 +1762,7 @@ export default function App() {
           // step 2: the imagery stack and the layer-controls card go onto this map
           void mountImagery(e.target as never, imageryHost).then((api) => {
             imagery.current = api;
+            api.onMosaicChange(setMosaicOn);
             (window as unknown as { __labellerImagery?: unknown }).__labellerImagery = api;
             setLayersReady(true);
           }).catch((err) => console.error("layer controls failed to mount", err));
@@ -1733,7 +1790,7 @@ export default function App() {
         labelsHidden={labelsHidden} onToggleLabels={() => setLabelsHidden((h) => !h)} />
       {box && boxCells && mapRef.current && (
         <BoxTool map={mapRef.current} box={box} onBox={setBox} count={boxCells.count} areaHa={boxCells.areaM2 / 1e4}
-          tooBig={boxCells.tooBig} limit={boxCap} masked={mode === "classifier" || mode === "clusters" || mode === "change"} crossesSeam={boxCells.crossesSeam} onCommit={finishDraw} onCancel={cancelDraw} />
+          tooBig={boxCells.tooBig} limit={boxCap} masked={mode === "classifier" || mode === "clusters" || mode === "change" || classOn.length > 0} crossesSeam={boxCells.crossesSeam} onCommit={finishDraw} onCancel={cancelDraw} />
       )}
       {layersHidden && (
         <div id="hidden-pill" role="status" data-testid="hidden-pill" title="Click, or press Space, to bring the layers back"
@@ -1797,6 +1854,7 @@ export default function App() {
         yearUnused={pair}
         topSlot={
           <PatchPicker
+            classOptions={classOptions} classPick={classOn} onClassPick={setClassPick} classBusy={masking}
             index={patchIndex} indexError={patchIndexErr} noServer={patchNoServer} onPickFolder={(f) => void pickMapFolder(f)} entry={patchEntry} patch={patch} status={patchStatus + (probsStatus && probsStatus.entry === patch?.entry ? " · " + probsStatus.text : "")}
             noProbs={noProbs}
             layer={patchLayer} onLayer={setPatchLayer} blend={patchBlend} onBlend={setPatchBlend} lowConf={lowConf} onLowConf={setLowConf}

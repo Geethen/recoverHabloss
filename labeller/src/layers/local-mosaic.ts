@@ -346,3 +346,33 @@ export async function mosaicProtocol(params: { url: string }, abort: AbortContro
   };
   return { data: await renderTile(m[1]!, Number(m[2]), Number(m[3]), Number(m[4]), o, abort.signal) };
 }
+
+/** The most full-resolution cells one class lookup reads (the box around the cells, in the raster's grid): the same
+ *  5 million as the polygon scan limit (polygon.ts MAX_SCAN_CELLS), a few MB of uint8 and ~20 COG tiles. */
+export const MAX_LOOKUP_CELLS = 6_000_000;
+
+/** The map class of each 10 m cell (given by its centre in UTM `epsg`), for the "label only these classes" mask: one
+ *  full-resolution read of the window under all of them, then nearest-pixel lookups. A label per cell, or null
+ *  outside the map / on no data. Throws when the window is over MAX_LOOKUP_CELLS (the caller says: draw smaller). */
+export async function classesAtCells(id: string, epsg: number, centres: [number, number][], toLonLat: (x: number, y: number) => [number, number]): Promise<(string | null)[]> {
+  const L = opened.get(id);
+  if (!L || !centres.length) return centres.map(() => null);
+  // the centres in the raster's own UTM: integer-exact when the zones agree, projected when not
+  const same = epsg === L.epsg;
+  const xs = new Float64Array(centres.length), ys = new Float64Array(centres.length);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  centres.forEach(([x, y], i) => {
+    const [ux, uy] = same ? [x, y] : L.fwd(toLonLat(x, y));
+    xs[i] = ux; ys[i] = uy;
+    if (ux < x0) x0 = ux; if (ux > x1) x1 = ux; if (uy < y0) y0 = uy; if (uy > y1) y1 = uy;
+  });
+  const area = ((x1 - x0) / RES + 1) * ((y1 - y0) / RES + 1);
+  if (area > MAX_LOOKUP_CELLS) throw new Error(`the shape covers ${Math.round(area).toLocaleString("en")} cells of ${L.name}; the class mask reads at most ${MAX_LOOKUP_CELLS.toLocaleString("en")}`);
+  const wn = await readWin(L.cls, 0, [x0, y0, x1, y1], L);
+  if (!wn) return centres.map(() => null);
+  const names = new Map(L.legend.map((e) => [e.code, e.label]));
+  return centres.map((_, i) => {
+    const v = sample(wn, L, xs[i]!, ys[i]!);
+    return v === NODATA ? null : names.get(v) ?? null;
+  });
+}
