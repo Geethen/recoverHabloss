@@ -114,7 +114,7 @@ export async function connectDrive(): Promise<{ root: DirHandle | null; files?: 
   const root = await inferenceFrom(dir);
   if (root) { await saveRoot(root); return { root }; }
   if (isMapFolder(dir.name)) return { root: await connectedRoot(), files: await filesUnder(dir) };
-  throw new Error(`"${dir.name}" is not on the way to ${INFERENCE_CHAIN.join("\\")}: choose the P drive, or any folder down to data\\inference`);
+  throw new Error(`"${dir.name}" is not on the way to ${INFERENCE_CHAIN.join("\\")}: choose the data\\inference folder`);
 }
 
 /** The map folders in data/inference (run and engine folders), newest first. */

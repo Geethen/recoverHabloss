@@ -1386,8 +1386,12 @@ export default function App() {
   // step 3: the posterior is fetched only when something needs it (the probability layer, or the low-confidence filter).
   // One fetch per patch at a time, and its outcome is reported against ITS patch only (a late answer for a patch that is no
   // longer shown changes nothing); a patch without a probability map offers neither control.
-  const needProbs = patchLayer !== "class" || lowConf !== null;
-  const noProbs = !!patch && !patch.entry.probs;
+  // the patch itself has no probability map: it is drawn as the class map (the Display options may still be on for a
+  // country map that has probabilities)
+  const patchNoProbs = !!patch && !patch.entry.probs;
+  const needProbs = !patchNoProbs && (patchLayer !== "class" || lowConf !== null);
+  /** no loaded map has probabilities: the Display panel turns the probability options off */
+  const noProbs = (!patch || patchNoProbs) && !mosaicOn.some((L) => L.hasProbs);
   const [probsStatus, setProbsStatus] = useState<{ entry: IndexEntry; text: string } | null>(null);
   const probsInFlight = useRef<IndexEntry | null>(null);
   const patchRef = useRef<PatchMap | null>(null);
@@ -1436,12 +1440,18 @@ export default function App() {
     for (let i = 0; i < patch.codes.length; i++) { const v = patch.codes[i]!; if (v !== NODATA && differsFrom[i] !== NODATA && v !== differsFrom[i]) n++; }
     return `${n.toLocaleString()} cells (${(n / 1e4).toFixed(2)} km²) differ from ${refEntry.block}`;
   }, [diffOn, refEntry, refPatch, differsFrom, patch]);
+  // the same Display options draw the country maps (debounced: the threshold slider fires on every step, and each
+  // change re-requests the country map's tiles)
+  useEffect(() => {
+    const t = setTimeout(() => imagery.current?.setMosaicDisplay({ layer: patchLayer, blend: patchBlend, filter: patchFilter, maxBelow: lowConf }), 200);
+    return () => clearTimeout(t);
+  }, [patchLayer, patchBlend, patchFilter, lowConf]);
   const shownQuads = useRef<QuadImage[]>([]);
   useEffect(() => {
     const retire = (old: QuadImage[]) => { if (old.length) requestAnimationFrame(() => requestAnimationFrame(() => closeQuadImages(old))); };
     if (!patch) { const old = shownQuads.current; shownQuads.current = []; setQuads([]); retire(old); return; }
     let cancelled = false;
-    void buildQuadImages(patch, { filter: patchFilter, layer: patchLayer, maxBelow: lowConf, blend: patchBlend, differsFrom }).then((q) => {
+    void buildQuadImages(patch, { filter: patchFilter, layer: patchNoProbs ? "class" : patchLayer, maxBelow: patchNoProbs ? null : lowConf, blend: patchBlend, differsFrom }).then((q) => {
       if (cancelled) { closeQuadImages(q); return; }
       const old = shownQuads.current;
       shownQuads.current = q;
@@ -1856,7 +1866,7 @@ export default function App() {
           <PatchPicker
             classOptions={classOptions} classPick={classOn} onClassPick={setClassPick} classBusy={masking}
             index={patchIndex} indexError={patchIndexErr} noServer={patchNoServer} onPickFolder={(f) => void pickMapFolder(f)} entry={patchEntry} patch={patch} status={patchStatus + (probsStatus && probsStatus.entry === patch?.entry ? " · " + probsStatus.text : "")}
-            noProbs={noProbs}
+            noProbs={noProbs} mosaicCount={mosaicOn.length}
             layer={patchLayer} onLayer={setPatchLayer} blend={patchBlend} onBlend={setPatchBlend} lowConf={lowConf} onLowConf={setLowConf}
             opacity={patchOpacity} changeOnly={patchFilter === "change"} stableOnly={patchFilter === "stable"} visible={patchOn}
             diffAvailable={!!refEntry} diffOn={diffOn} onDiff={setDiffOn} diffNote={diffNote} servedBlock={refEntry?.block ?? SERVED_BLOCK}

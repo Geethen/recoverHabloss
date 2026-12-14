@@ -42,7 +42,14 @@ Windows, the mount on Linux, or any folder below it), the rest of the way is wal
 `data\inference` handle is kept in IndexedDB; after that the quick selects and a list of every other map folder
 in `data\inference` open in one click with no dialog. Firefox has no such API: its folder input is used, and a
 quick select copies the path (the `P:\` one on Windows) for the dialog. Folders can also be dropped, several at once, and every folder opened
-adds to what is shown. Run folders (`nature4_…`) go to the patch picker (`src/patchmap/local.ts`, same listing
+adds to what is shown. *Model maps ▸ Display* (layer: class / max-class probability / class × confidence with
+suppress or shade; change only; stable only; low confidence) draws the patch map and the picked country maps alike:
+the app hands it to the country maps through `ImageryApi.setMosaicDisplay`, and the old controls in the Basemap card
+stay hidden as the store `norOpts` reads.
+
+**Read access.** The folder a labeller connects is readable by every page of the `geethen.github.io` origin (all
+Pages sites of that account share it) for as long as the browser keeps the grant, so the UI asks for
+`data\inference`, the narrowest folder that works, and not the drive. The app itself only reads and never uploads. Run folders (`nature4_…`) go to the patch picker (`src/patchmap/local.ts`, same listing
 rules as `server/maps.mjs` via `server/runs.mjs`); engine folders (`engine_…`) open as country maps in *Basemap &
 overlays* (`src/layers/local-mosaic.ts`, the browser twin of `norway_tiles.py`): every open mosaic is a checkbox,
 one product is drawn for all of them, with the patch picker's options (class map, max-class probability,

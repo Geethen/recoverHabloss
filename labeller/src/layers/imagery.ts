@@ -2997,6 +2997,15 @@ function norRebuild() {
   norSync();
   norReadout();
 }
+/** The Display panel's options (Model maps), applied to the picked country maps. A no-op if nothing changed. */
+function setMosaicDisplay(o) {
+  const cur = norOpts();
+  if (cur.layer === o.layer && cur.blend === o.blend && cur.filter === o.filter && cur.maxBelow === o.maxBelow) return;
+  $('nor-kind').value = o.layer; $('nor-blend').value = o.blend; $('nor-filter').value = o.filter;
+  $('nor-lowconf').checked = o.maxBelow !== null;
+  if (o.maxBelow !== null) $('nor-t').value = String(o.maxBelow);
+  if (NOR.local) norRebuild();
+}
 /** Tell the app which picked country maps are drawn (its class mask and class list follow them). Turned off = none. */
 let norChangeCb = null;
 function norNotify() { if (norChangeCb) norChangeCb($('nor-on').checked ? norActive().filter(l => l.local) : []); }
@@ -3024,7 +3033,10 @@ function norLegend(L) {
 /** Show or hide the display options: they need a picked mosaic, and the probability ones need its posterior. */
 function norSyncControls() {
   const act = norActive(), L = act[0];
-  $('nor-vis').style.display = NOR.local ? '' : 'none';
+  // the picked country maps take their layer and filters from the app's Display panel (setMosaicDisplay), so these
+  // controls are not shown; they remain as the store norOpts reads
+  $('nor-vis').style.display = 'none';
+  $('nor-vis-note').style.display = NOR.local ? '' : 'none';
   const probs = !!L && act.every(x => x.hasProbs);
   for (const v of ['prob', 'blend']) $('nor-kind').querySelector(`option[value="${v}"]`).disabled = !probs;
   if (!probs && $('nor-kind').value !== 'class') $('nor-kind').value = 'class';
@@ -3186,6 +3198,8 @@ export type ImageryApi = {
   setLocalMosaic: (all: import("./local-mosaic.js").LocalMosaicLayer[], opened: import("./local-mosaic.js").LocalMosaicLayer[]) => void;
   /** Called with the picked country maps drawn now (none when the layer is off), now and on every change. */
   onMosaicChange: (cb: (layers: import("./local-mosaic.js").LocalMosaicLayer[]) => void) => void;
+  /** the Display panel's layer and filters, for the picked country maps */
+  setMosaicDisplay: (o: import("./local-mosaic.js").MosaicOpts) => void;
   /** Space: hide (true) or restore (false) everything in the map style / DOM except the basemap imagery. */
   setHidden: (on: boolean) => void;
   /** For the Playwright test: the module's own state, read-only by convention. */
@@ -3227,7 +3241,7 @@ export async function mountImagery(m, h): Promise<ImageryApi> {
   updateYearNote();
   idle(() => { if (wb.warm) wb.warm(); });
   return {
-    setPoint, showYear, setHidden: setLayersHidden, setLocalMosaic,
+    setPoint, showYear, setHidden: setLayersHidden, setLocalMosaic, setMosaicDisplay,
     onMosaicChange: (cb) => { norChangeCb = cb; norNotify(); },
     // b only while the swipe is on: with one picture on screen there is no second imagery to record
     captureNotes: () => ({ a: wbCaptureNote('a'), b: wbCmp.on ? wbCaptureNote('b') : '' }),
