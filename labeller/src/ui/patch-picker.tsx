@@ -2,9 +2,9 @@
 // the server) and a seed block, and the map flies to its bounds and draws it. Everything it shows about
 // the classes (names, colours) comes from the map's .qml, never from a hard-coded legend.
 import { Button, Checkbox, chakra, HStack, NativeSelect, SegmentGroup, Stack, Text } from "@chakra-ui/react";
-import { useRef, useState } from "react";
-import type { QuickFolder } from "../patchmap/folders.js";
-import { canViewFolders, INFERENCE_PATH, openQuick, QUICK_FOLDERS, viewFolder } from "../patchmap/folders.js";
+import { useEffect, useRef, useState } from "react";
+import { canViewFolders, connectDrive, connectedRoot, folderPath, INFERENCE_PATH, listMapFolders, openFolder, QUICK_FOLDERS,
+  viewFolder } from "../patchmap/folders.js";
 import { setRelativePath } from "../layers/local-mosaic.js";
 
 /** The files under folders dropped from the file manager, with their paths kept (as webkitRelativePath is for a pick). */
@@ -210,17 +210,32 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
   const input = useRef<HTMLInputElement>(null);
   const [note, setNote] = useState<{ text: string; err?: boolean } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  /** The map folders of the connected data/inference (Chromium); null until the drive is connected. */
+  const [folders, setFolders] = useState<string[] | null>(null);
+  const [other, setOther] = useState("");
   const viewApi = canViewFolders();
+  const refresh = async (root: Awaited<ReturnType<typeof connectedRoot>>) => setFolders(root ? await listMapFolders(root) : null);
+  // a drive connected on an earlier visit, still readable without asking (Chrome may keep the grant across visits)
+  useEffect(() => { if (viewApi) void connectedRoot().then(refresh).catch(() => undefined); }, [viewApi]);
   const deliver = (fs: File[] | null) => { if (fs && fs.length) onPickFolder(fs); };
   const run = async (what: string, f: () => Promise<File[] | null>) => {
     setBusy(what); setNote(null);
     try { deliver(await f()); } catch (e) { setNote({ text: (e as Error).message, err: true }); } finally { setBusy(null); }
   };
-  const quick = (q: QuickFolder) => run(q.folder, async () => {
-    const fs = await openQuick(q);
-    if (fs !== null) return fs;
+  const connect = () => run("connect", async () => {
+    const c = await connectDrive();
+    if (c) await refresh(c.root);
+    return c?.files ?? null;
+  });
+  const openNamed = (folder: string) => run(folder, async () => {
+    const fs = await openFolder(folder);
+    if (fs !== null) {
+      if (!folders) await refresh(await connectedRoot());
+      if (!fs.length) setNote({ text: `${folder} has no files in it.` });
+      return fs;
+    }
     // no folder API (Firefox): copy the path for the dialog's address bar, then open the dialog
-    const path = `${INFERENCE_PATH}\\${q.folder}`;
+    const path = folderPath(folder);
     try { await navigator.clipboard.writeText(path); setNote({ text: `Path copied: paste it into the dialog's address bar (Ctrl+V, Enter), then choose the folder. ${path}` }); }
     catch { setNote({ text: `In the dialog, go to ${path}` }); }
     input.current?.click();
@@ -231,6 +246,8 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
     input.current?.click();
     return null;
   });
+  const quickSet = new Set(QUICK_FOLDERS.map((q) => q.folder.toLowerCase()));
+  const rest = (folders ?? []).filter((f) => !quickSet.has(f.toLowerCase()));
   return (
     <Stack gap="1" data-testid="patch-folder"
       onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; }}
@@ -239,23 +256,51 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
       <input ref={input} type="file" multiple hidden data-testid="patch-folder-input"
         {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
         onChange={(e) => { const fs = [...(e.target.files ?? [])]; e.target.value = ""; deliver(fs); }} />
+      {viewApi && (
+        <HStack justifyContent="space-between" data-testid="drive-status">
+          <Text fontSize="xs" color={folders ? "var(--ok, #15803d)" : "var(--muted)"}>
+            {folders ? `✓ Project drive connected (${folders.length} map folder${folders.length === 1 ? "" : "s"})` : "Project drive not connected yet"}
+          </Text>
+          <Button size="2xs" variant={folders ? "ghost" : "solid"} disabled={busy !== null} onClick={() => void connect()} data-testid="drive-connect">
+            {busy === "connect" ? "Connecting…" : folders ? "change" : "Connect the P drive…"}
+          </Button>
+        </HStack>
+      )}
       <Text fontSize="xs" fontWeight="600">Quick select</Text>
       <Stack gap="1" data-testid="quick-folders">
-        {QUICK_FOLDERS.map((q) => (
-          <Button key={q.folder} size="xs" variant="outline" justifyContent="flex-start" disabled={!!q.missing || busy !== null}
-            title={`${INFERENCE_PATH}\\${q.folder}`} data-folder={q.folder} onClick={() => void quick(q)}>
-            {busy === q.folder ? "Opening… " : ""}{q.label}<chakra.span color="var(--muted)" fontWeight="400" ml="1" overflow="hidden" textOverflow="ellipsis">— {q.note}</chakra.span>
-          </Button>
-        ))}
+        {QUICK_FOLDERS.map((q) => {
+          const absent = q.missing || (folders !== null && !folders.some((f) => f.toLowerCase() === q.folder.toLowerCase()));
+          return (
+            <Button key={q.folder} size="xs" variant="outline" justifyContent="flex-start" disabled={absent || busy !== null}
+              title={folderPath(q.folder)} data-folder={q.folder} onClick={() => void openNamed(q.folder)}>
+              {busy === q.folder ? "Opening… " : ""}{q.label}<chakra.span color="var(--muted)" fontWeight="400" ml="1" overflow="hidden" textOverflow="ellipsis">— {q.note}</chakra.span>
+            </Button>
+          );
+        })}
       </Stack>
-      <Button size="xs" variant="outline" disabled={busy !== null} onClick={() => void open()}>
-        {busy === "open" ? "Opening…" : any ? "Open another map folder…" : "Open a map folder…"}
+      {folders !== null && rest.length > 0 && (
+        <HStack gap="1" data-testid="other-folders">
+          <NativeSelect.Root size="xs" flex="1">
+            <NativeSelect.Field value={other} onChange={(e) => setOther(e.target.value)} data-testid="other-folder">
+              <option value="">Another map folder in data\inference…</option>
+              {rest.map((f) => <option key={f} value={f}>{f}</option>)}
+            </NativeSelect.Field>
+            <NativeSelect.Indicator />
+          </NativeSelect.Root>
+          <Button size="xs" variant="outline" disabled={!other || busy !== null} onClick={() => void openNamed(other)} data-testid="other-open">
+            {busy === other && other ? "Opening…" : "Open"}
+          </Button>
+        </HStack>
+      )}
+      <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => void open()}>
+        {busy === "open" ? "Opening…" : any ? "Open another folder from anywhere…" : "Open a folder from anywhere…"}
       </Button>
       {note && <Text fontSize="xs" color={note.err ? "var(--err)" : "var(--muted)"} data-testid="folder-note" wordBreak="break-all">{note.text}</Text>}
       <Text fontSize="xs" color="var(--muted)">
-        Maps live in {INFERENCE_PATH}: run folders (nature4_…) hold patch maps, engine folders (engine_…) a country map.
-        {viewApi ? " The first quick select asks you to choose that data\\inference folder once; after that each one opens directly." : ""}
-        {" "}Each folder opened adds to what is shown; several can also be dropped here from Explorer at once. The maps are
+        {viewApi
+          ? <>Connect once: in the dialog choose the P drive (on Linux, wherever it is mounted) or any folder down to {INFERENCE_PATH}; the app finds data\inference from there and remembers it. After that every map folder opens in one click.</>
+          : <>Maps live in {INFERENCE_PATH} (on Linux, the same folders under the P drive mount). This browser cannot remember a folder, so each quick select copies its path for the dialog; Chrome or Edge open them in one click.</>}
+        {" "}Each folder opened adds to what is shown; folders can also be dropped here from the file manager. The maps are
         read from the drive by your browser and stay there: nothing is sent to the website.
       </Text>
     </Stack>

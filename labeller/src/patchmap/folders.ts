@@ -1,10 +1,11 @@
 // Choosing map folders on the project drive. Two browser routes, because a page cannot open a path by itself:
 //
 //  * Chromium (Chrome, Edge): the File System Access API. Its prompt asks to let the site VIEW files -- nothing
-//    leaves the machine, and the old folder input's "Upload N files to this site?" said the opposite. The handle
-//    is kept in IndexedDB, so once data\inference has been granted, every quick-select folder opens from it in one
-//    click (the browser may ask to confirm "view files" again after a restart), with no dialog and no listing of
-//    the whole tree.
+//    leaves the machine, and the old folder input's "Upload N files to this site?" said the opposite. The drive is
+//    connected ONCE: any folder on the path to data/inference is accepted (the P drive itself on Windows, the
+//    mount on Linux, or any folder below it), the rest of the way is walked by name, and the data/inference handle
+//    is kept in IndexedDB. After that every map folder opens in one click, from a list, with no dialog (the
+//    browser may ask to confirm "view files" again after a restart).
 //  * Firefox: no such API. The folder input is used, and a quick-select copies the folder's path so it can be
 //    pasted into the dialog's address bar.
 //
@@ -15,8 +16,15 @@ import { setRelativePath } from "../layers/local-mosaic.js";
 
 /** Where the maps live, as a labeller on Windows sees the project drive. */
 export const INFERENCE_PATH = "P:\\155069_habloss\\Geethen\\recoverHabloss\\data\\inference";
-/** The folder the stored handle is expected to be: data\inference. */
+/** The same folders below the drive, which is all that is the same on every machine: on Linux the share is mounted
+ *  somewhere else (/data/P-Prosjekter2 here), and a browser never sees full paths anyway. */
+export const INFERENCE_CHAIN = ["155069_habloss", "Geethen", "recoverHabloss", "data", "inference"];
 const ROOT_NAME = "inference";
+const isWindows = (): boolean => /win/i.test(navigator.platform || navigator.userAgent);
+/** The path of a folder in data/inference, written for this machine (for the Firefox dialog). */
+export function folderPath(folder: string): string {
+  return isWindows() ? `${INFERENCE_PATH}\\${folder}` : `<P drive mount, e.g. /data/P-Prosjekter2>/${INFERENCE_CHAIN.join("/")}/${folder}`;
+}
 
 export interface QuickFolder { folder: string; label: string; note: string; missing?: boolean }
 /** The quick selections: the two country maps and the 100 patch maps of the model that made them, and the
@@ -53,9 +61,9 @@ function idb<T>(mode: IDBTransactionMode, f: (s: IDBObjectStore) => IDBRequest<T
 const loadRoot = () => idb<DirHandle | undefined>("readonly", (s) => s.get(KEY) as IDBRequest<DirHandle | undefined>).catch(() => undefined);
 const saveRoot = (h: DirHandle) => idb("readwrite", (s) => s.put(h, KEY)).catch(() => undefined);
 
-async function readable(h: DirHandle): Promise<boolean> {
+async function readable(h: DirHandle, ask: boolean): Promise<boolean> {
   if ((await h.queryPermission({ mode: "read" })) === "granted") return true;
-  return (await h.requestPermission({ mode: "read" })) === "granted";
+  return ask && (await h.requestPermission({ mode: "read" })) === "granted";
 }
 
 /** Every file under a directory handle, its path starting with the directory's own name (as a folder input's). */
@@ -71,35 +79,76 @@ async function filesUnder(dir: DirHandle, prefix = dir.name): Promise<File[]> {
   return out;
 }
 
-/** Ask for a folder (Chromium route). A pick of data\inference is remembered for the quick selections. */
+const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase(); // the share is case-insensitive
+async function child(dir: DirHandle, name: string): Promise<DirHandle | null> {
+  try { return (await dir.getDirectoryHandle(name)) as DirHandle; } catch { /* try case-insensitively */ }
+  for await (const h of dir.values()) if (h.kind === "directory" && same(h.name, name)) return h as DirHandle;
+  return null;
+}
+/** data/inference from any folder on its path: the drive root or mount, 155069_habloss, ..., inference itself.
+ *  The part above 155069_habloss differs between Windows (P:\) and Linux (/data/P-Prosjekter2) and is never
+ *  looked at. Null if the folder is not on the path. */
+async function inferenceFrom(dir: DirHandle): Promise<DirHandle | null> {
+  const at = INFERENCE_CHAIN.findIndex((n) => same(n, dir.name));
+  let cur: DirHandle | null = dir;
+  for (const name of INFERENCE_CHAIN.slice(at + 1)) { cur = await child(cur, name); if (!cur) return null; }
+  return cur;
+}
+const isMapFolder = (name: string) => /^(engine_|nature4_)/i.test(name);
+
+/** The remembered data/inference folder, if this browser has it and may still read it. With `ask`, a browser that
+ *  forgot the grant after a restart asks "view files?" again (needs a click). */
+export async function connectedRoot(ask = false): Promise<DirHandle | null> {
+  const root = await loadRoot();
+  return root && (await readable(root, ask)) ? root : null;
+}
+
+/** Connect the project drive once (Chromium). Any folder on the path to data/inference will do. A map folder picked
+ *  directly is opened instead, and returned as files. */
+export async function connectDrive(): Promise<{ root: DirHandle | null; files?: File[] } | null> {
+  const p = picker();
+  if (!p) return null;
+  let dir: DirHandle;
+  try { dir = await p({ id: "labeller-maps", mode: "read", startIn: (await loadRoot()) ?? "documents" }); }
+  catch (e) { if ((e as DOMException).name === "AbortError") return { root: await connectedRoot() }; throw e; }
+  const root = await inferenceFrom(dir);
+  if (root) { await saveRoot(root); return { root }; }
+  if (isMapFolder(dir.name)) return { root: await connectedRoot(), files: await filesUnder(dir) };
+  throw new Error(`"${dir.name}" is not on the way to ${INFERENCE_CHAIN.join("\\")}: choose the P drive, or any folder down to data\\inference`);
+}
+
+/** The map folders in data/inference (run and engine folders), newest first. */
+export async function listMapFolders(root: DirHandle): Promise<string[]> {
+  const out: string[] = [];
+  for await (const h of root.values()) if (h.kind === "directory" && isMapFolder(h.name)) out.push(h.name);
+  return out.sort().reverse();
+}
+
+/** Open one folder of data/inference by name. Chromium only: null where there is no folder API (Firefox). Connects
+ *  the drive first if this browser has not yet. */
+export async function openFolder(folder: string): Promise<File[] | null> {
+  if (!picker()) return null;
+  let root = await connectedRoot(true);
+  if (!root) {
+    const c = await connectDrive();
+    if (!c) return null;
+    if (c.files) return c.files;
+    root = c.root;
+    if (!root) return [];
+  }
+  const sub = await child(root, folder);
+  if (!sub) throw new Error(`${folder} is not in data\\inference`);
+  return filesUnder(sub);
+}
+
+/** A free choice of folder (Chromium), for anything outside data/inference. A pick on the path to data/inference
+ *  connects the drive as well. */
 export async function viewFolder(): Promise<File[] | null> {
   const p = picker();
   if (!p) return null;
   let dir: DirHandle;
   try { dir = await p({ id: "labeller-maps", mode: "read", startIn: (await loadRoot()) ?? "documents" }); }
   catch (e) { if ((e as DOMException).name === "AbortError") return []; throw e; }
-  if (dir.name === ROOT_NAME) await saveRoot(dir);
+  if (same(dir.name, ROOT_NAME)) await saveRoot(dir);
   return filesUnder(dir);
-}
-
-/** Open one quick-select folder. Chromium: from the stored data\inference handle, asking for it once if there is
- *  none (a pick of the folder itself also works). Returns null where the browser has no folder API (Firefox). */
-export async function openQuick(q: QuickFolder): Promise<File[] | null> {
-  const p = picker();
-  if (!p) return null;
-  let root = await loadRoot();
-  if (root && !(await readable(root))) root = undefined;
-  if (!root) {
-    let dir: DirHandle;
-    try { dir = await p({ id: "labeller-maps", mode: "read", startIn: "documents" }); }
-    catch (e) { if ((e as DOMException).name === "AbortError") return []; throw e; }
-    if (dir.name === q.folder) return filesUnder(dir);
-    if (dir.name !== ROOT_NAME) throw new Error(`pick the data\\inference folder (or ${q.folder} itself); "${dir.name}" is neither`);
-    await saveRoot(dir);
-    root = dir;
-  }
-  let sub: DirHandle;
-  try { sub = (await root.getDirectoryHandle(q.folder)) as DirHandle; }
-  catch { throw new Error(`${q.folder} is not in ${INFERENCE_PATH}`); }
-  return filesUnder(sub);
 }
