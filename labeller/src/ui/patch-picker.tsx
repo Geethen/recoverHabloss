@@ -41,6 +41,11 @@ export type PatchPickerProps = {
   noServer: boolean;
   /** the files of a folder the user picked (patchmap/local.ts) */
   onPickFolder: (files: File[]) => void;
+  /** "Label only these classes": the classes of the loaded maps, the picked ones, and whether a mask is being read */
+  classOptions: { label: string; rgb: [number, number, number] }[];
+  classPick: string[];
+  onClassPick: (labels: string[]) => void;
+  classBusy: boolean;
   entry: IndexEntry | null;
   patch: PatchMap | null;
   status: string;
@@ -106,6 +111,7 @@ export function PatchPicker(p: PatchPickerProps) {
           </NativeSelect.Root>
         </Field>
       </HStack>
+      {p.classOptions.length > 0 && <ClassMask {...p} />}
       {p.noServer && <FolderChooser onPickFolder={p.onPickFolder} any={!!p.index?.length} />}
       {p.indexError && <Text fontSize="xs" color="var(--err)">Could not list the maps: {p.indexError}</Text>}
       {p.index && p.index.length === 0 && <Text fontSize="xs" color="var(--muted)">No nine-class maps found in data/inference.</Text>}
@@ -251,6 +257,36 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
         {viewApi ? " The first quick select asks you to choose that data\\inference folder once; after that each one opens directly." : ""}
         {" "}Each folder opened adds to what is shown; several can also be dropped here from Explorer at once. The maps are
         read from the drive by your browser and stay there: nothing is sent to the website.
+      </Text>
+    </Stack>
+  );
+}
+
+/** "Label only these classes": pick map classes, and a polygon or box then labels only the cells mapped as one of them
+ *  (as the cluster mask does for clusters). The classes come from the loaded patch map and the drawn country maps. */
+function ClassMask(p: Pick<PatchPickerProps, "classOptions" | "classPick" | "onClassPick" | "classBusy">) {
+  const on = new Set(p.classPick);
+  const toggle = (l: string) => p.onClassPick(on.has(l) ? p.classPick.filter((x) => x !== l) : [...p.classPick, l]);
+  return (
+    <Stack gap="1" data-testid="class-mask">
+      <HStack justifyContent="space-between">
+        <Text fontSize="xs" fontWeight="600">Label only these classes</Text>
+        {p.classPick.length > 0 && <chakra.button fontSize="2xs" color="var(--muted)" textDecoration="underline" onClick={() => p.onClassPick([])}>clear</chakra.button>}
+      </HStack>
+      <chakra.div display="flex" flexWrap="wrap" gap="1">
+        {p.classOptions.map((o) => (
+          <chakra.button key={o.label} data-class={o.label} aria-pressed={on.has(o.label)} onClick={() => toggle(o.label)}
+            display="inline-flex" alignItems="center" gap="1" px="1.5" py="0.5" borderRadius="4px" fontSize="2xs" borderWidth="1px"
+            borderColor={on.has(o.label) ? "var(--accent, #2563eb)" : "var(--line-strong)"} bg={on.has(o.label) ? "var(--accent-soft, rgba(37,99,235,.12))" : "transparent"}
+            fontWeight={on.has(o.label) ? "600" : "400"}>
+            <chakra.i display="inline-block" w="8px" h="8px" borderRadius="2px" style={{ background: `rgb(${o.rgb.join(",")})` }} />{o.label}
+          </chakra.button>
+        ))}
+      </chakra.div>
+      <Text fontSize="xs" color="var(--muted)">
+        {p.classBusy ? "Reading the map classes under the shape…" : p.classPick.length
+          ? `A polygon or box now labels only its cells mapped as ${p.classPick.join(" or ")}. On a country map the classes are read from the drive, so zoom in: a shape may cover at most 500 km².`
+          : "Pick one or more, and a polygon or box labels only the cells the loaded map shows as those classes."}
       </Text>
     </Stack>
   );

@@ -43,7 +43,10 @@ rules as `server/maps.mjs` via `server/runs.mjs`); engine folders (`engine_…`)
 overlays* (`src/layers/local-mosaic.ts`, the browser twin of `norway_tiles.py`): every open mosaic is a checkbox,
 one product is drawn for all of them, with the patch picker's options (class map, max-class probability,
 class × confidence as suppress or shade, change / stable only, low confidence only) read from the per-class
-probability COGs. Labels are per browser *and per site*: labels made on `localhost:5180` must be exported and
+probability COGs. *Label only these classes* (in *Model maps*, once a map is loaded) narrows a polygon or box to the cells
+the loaded map shows as the picked classes, like the cluster mask: the patch map from memory, a country map by one
+full-resolution read under the shape (`classesAtCells`, at most 6 M cells, so the 500 km² scan limit is the zoom
+limit). It composes with the mode masks (classifier, clusters, change). Labels are per browser *and per site*: labels made on `localhost:5180` must be exported and
 imported to appear there. The old labelling app's deploy (`pages.yml`) is manual-only now; running it by hand puts
 that app back.
 

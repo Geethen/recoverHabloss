@@ -2991,11 +2991,15 @@ function norRebuild() {
     NOR.srcs.push(id);
   });
   NOR.id = act[0] ? act[0].id : null;
+  norNotify();
   $('nor-name').textContent = NOR.local ? '' : (act[0] ? `— ${act[0].name}` : '');
   norLegend(act[0]);
   norSync();
   norReadout();
 }
+/** Tell the app which picked country maps are drawn (its class mask and class list follow them). Turned off = none. */
+let norChangeCb = null;
+function norNotify() { if (norChangeCb) norChangeCb($('nor-on').checked ? norActive().filter(l => l.local) : []); }
 /** The legend for what is drawn: class swatches, the probability ramp, or one confidence bar per class. */
 function norLegend(L) {
   const el = $('nor-legend');
@@ -3101,7 +3105,7 @@ async function initNorway() {
   $('nor-t').addEventListener('change', e => { norRebuild(); e.target.blur(); });
   $('nor-on').addEventListener('change', e => {
     $('nor-legend').style.display = e.target.checked ? '' : 'none';
-    norSync(); norReadout(); e.target.blur();
+    norSync(); norReadout(); norNotify(); e.target.blur();
   });
   $('nor-op').addEventListener('input', () => norSync());
   $('nor-op').addEventListener('change', e => e.target.blur());
@@ -3180,6 +3184,8 @@ export type ImageryApi = {
   captureNotes: () => { a: string; b: string };
   /** A country mosaic opened from a picked folder (local-mosaic.ts `openLocalMosaic`): shown in the country-map box. */
   setLocalMosaic: (all: import("./local-mosaic.js").LocalMosaicLayer[], opened: import("./local-mosaic.js").LocalMosaicLayer[]) => void;
+  /** Called with the picked country maps drawn now (none when the layer is off), now and on every change. */
+  onMosaicChange: (cb: (layers: import("./local-mosaic.js").LocalMosaicLayer[]) => void) => void;
   /** Space: hide (true) or restore (false) everything in the map style / DOM except the basemap imagery. */
   setHidden: (on: boolean) => void;
   /** For the Playwright test: the module's own state, read-only by convention. */
@@ -3222,6 +3228,7 @@ export async function mountImagery(m, h): Promise<ImageryApi> {
   idle(() => { if (wb.warm) wb.warm(); });
   return {
     setPoint, showYear, setHidden: setLayersHidden, setLocalMosaic,
+    onMosaicChange: (cb) => { norChangeCb = cb; norNotify(); },
     // b only while the swipe is on: with one picture on screen there is no second imagery to record
     captureNotes: () => ({ a: wbCaptureNote('a'), b: wbCmp.on ? wbCaptureNote('b') : '' }),
     debug: () => ({ mapSource, wbYear: wb.year, wbOn: wb.on, wbCmpOn: wbCmp.on, wbIdx: wb.idx, wbIdxB: wbCmp.idxB,
