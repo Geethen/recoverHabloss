@@ -99,61 +99,67 @@ export function PatchPicker(p: PatchPickerProps) {
     const opts = (p.index ?? []).filter((m) => m.patch === patch);
     p.onPick(opts.find((m) => m.block === block) ?? opts[0] ?? null);
   };
+  const anyMap = !!p.index?.length || !!p.mosaic;
+  const hasPatches = !p.noServer || patches.length > 0;
   return (
     <Stack gap="2" data-testid="patch-picker">
-      {(!p.noServer || patches.length > 0) && <HStack gap="2" alignItems="flex-end">
-        <Field label="Patch">
-          <NativeSelect.Root size="sm">
-            <NativeSelect.Field data-testid="patch-select" value={cur}
-              onChange={(e) => { pick(e.target.value, p.entry?.block); e.target.blur(); }}>
-              <option value="">none</option>
-              {patches.map((n) => <option key={n} value={n}>{n}</option>)}
-            </NativeSelect.Field>
-            <NativeSelect.Indicator />
-          </NativeSelect.Root>
-        </Field>
-        <Field label="Seed block">
-          <NativeSelect.Root size="sm" minW="28" disabled={!cur}>
-            <NativeSelect.Field data-testid="block-select" value={p.entry?.block ?? ""}
-              onChange={(e) => { pick(cur, e.target.value); e.target.blur(); }}>
-              {cur ? blocks(cur).map((b) => <option key={b} value={b}>{b}</option>) : <option value="">-</option>}
-            </NativeSelect.Field>
-            <NativeSelect.Indicator />
-          </NativeSelect.Root>
-        </Field>
-      </HStack>}
-      {p.index && p.index.length > 0 && !p.entry && (
-        <Text fontSize="xs" color="var(--muted)" data-testid="patch-hint">
-          {p.index.length > 0 ? `${new Set(p.index.map((m) => m.patch)).size} patch maps are open: choose one in the Patch list above to draw it.` : ""}
-        </Text>
-      )}
-      <Text fontSize="xs" color="var(--muted)" data-testid="patch-status">{p.status}</Text>
-      {p.mosaic && <CountryMaps {...p} m={p.mosaic} />}
-      {(p.patch || p.mosaicCount > 0) && <DisplayOptions {...p} />}
-      {p.patch && (
-        <>
-          <Checkbox.Root size="sm" checked={p.visible} onCheckedChange={(d) => p.onVisible(!!d.checked)}>
-            <Checkbox.HiddenInput data-testid="patch-visible" />
-            <Checkbox.Control />
-            <Checkbox.Label>Show the patch map</Checkbox.Label>
-          </Checkbox.Root>
-          {p.diffAvailable && (
-            <Checkbox.Root size="sm" checked={p.diffOn} onCheckedChange={(d) => p.onDiff(!!d.checked)}>
-              <Checkbox.HiddenInput data-testid="patch-diff" />
-              <Checkbox.Control />
-              <Checkbox.Label>Only where it differs from {p.servedBlock}{p.diffOn && p.diffNote ? <chakra.span data-testid="patch-diff-note" color="fg.muted"> — {p.diffNote}</chakra.span> : null}</Checkbox.Label>
-            </Checkbox.Root>
-          )}
-          <Field label={<span className="cp-lab" style={{ width: "100%" }}><span className="name">Patch map opacity</span><output className="val">{Math.round(p.opacity * 100)}%</output></span>}>
-            <input type="range" min={0} max={100} value={Math.round(p.opacity * 100)} data-testid="patch-opacity"
-              onChange={(e) => p.onOpacity(Number(e.target.value) / 100)} style={{ width: "100%" }} />
-          </Field>
-        </>
-      )}
-      {p.classOptions.length > 0 && <ClassMask {...p} />}
-      {p.noServer && <FolderChooser onPickFolder={p.onPickFolder} any={!!p.index?.length} />}
+      {p.noServer && <FolderChooser onPickFolder={p.onPickFolder} any={anyMap} />}
+      <Text fontSize="xs" color="var(--muted)" data-testid="patch-status" display={p.status ? undefined : "none"}>{p.status}</Text>
       {p.indexError && <Text fontSize="xs" color="var(--err)">Could not list the maps: {p.indexError}</Text>}
-      {p.index && p.index.length === 0 && <Text fontSize="xs" color="var(--muted)">No nine-class maps found in data/inference.</Text>}
+      {p.index && p.index.length === 0 && !p.noServer && <Text fontSize="xs" color="var(--muted)">No nine-class maps found in data/inference.</Text>}
+      {p.mosaic && <CountryMaps {...p} m={p.mosaic} />}
+      {hasPatches && (
+        <Stack gap="1.5" data-testid="patch-maps" borderWidth="1px" borderColor="var(--line-strong)" borderRadius="6px" p="2">
+          {(!p.noServer || patches.length > 0) && <HStack gap="2" alignItems="flex-end">
+            <Field label="Patch">
+              <NativeSelect.Root size="sm">
+                <NativeSelect.Field data-testid="patch-select" value={cur}
+                  onChange={(e) => { pick(e.target.value, p.entry?.block); e.target.blur(); }}>
+                  <option value="">none</option>
+                  {patches.map((n) => <option key={n} value={n}>{n}</option>)}
+                </NativeSelect.Field>
+                <NativeSelect.Indicator />
+              </NativeSelect.Root>
+            </Field>
+            <Field label="Seed block">
+              <NativeSelect.Root size="sm" minW="28" disabled={!cur}>
+                <NativeSelect.Field data-testid="block-select" value={p.entry?.block ?? ""}
+                  onChange={(e) => { pick(cur, e.target.value); e.target.blur(); }}>
+                  {cur ? blocks(cur).map((b) => <option key={b} value={b}>{b}</option>) : <option value="">-</option>}
+                </NativeSelect.Field>
+                <NativeSelect.Indicator />
+              </NativeSelect.Root>
+            </Field>
+          </HStack>}
+          {p.index && p.index.length > 0 && !p.entry && (
+            <Text fontSize="xs" color="var(--muted)" data-testid="patch-hint">
+              {p.index.length > 0 ? `${new Set(p.index.map((m) => m.patch)).size} patch maps are open: choose one in the Patch list above to draw it.` : ""}
+            </Text>
+          )}
+          {p.patch && (
+            <>
+              <Checkbox.Root size="sm" checked={p.visible} onCheckedChange={(d) => p.onVisible(!!d.checked)}>
+                <Checkbox.HiddenInput data-testid="patch-visible" />
+                <Checkbox.Control />
+                <Checkbox.Label>Show the patch map</Checkbox.Label>
+              </Checkbox.Root>
+              {p.diffAvailable && (
+                <Checkbox.Root size="sm" checked={p.diffOn} onCheckedChange={(d) => p.onDiff(!!d.checked)}>
+                  <Checkbox.HiddenInput data-testid="patch-diff" />
+                  <Checkbox.Control />
+                  <Checkbox.Label>Only where it differs from {p.servedBlock}{p.diffOn && p.diffNote ? <chakra.span data-testid="patch-diff-note" color="fg.muted"> — {p.diffNote}</chakra.span> : null}</Checkbox.Label>
+                </Checkbox.Root>
+              )}
+              <Field label={<span className="cp-lab" style={{ width: "100%" }}><span className="name">Patch map opacity</span><output className="val">{Math.round(p.opacity * 100)}%</output></span>}>
+                <input type="range" min={0} max={100} value={Math.round(p.opacity * 100)} data-testid="patch-opacity"
+                  onChange={(e) => p.onOpacity(Number(e.target.value) / 100)} style={{ width: "100%" }} />
+              </Field>
+            </>
+          )}
+        </Stack>
+      )}
+      {(p.patch || p.mosaicCount > 0) && <DisplayOptions {...p} />}
+      {p.classOptions.length > 0 && <ClassMask {...p} />}
     </Stack>
   );
 }
@@ -348,6 +354,51 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
   });
   const quickSet = new Set(QUICK_FOLDERS.map((q) => q.folder.toLowerCase()));
   const rest = (folders ?? []).filter((f) => !quickSet.has(f.toLowerCase()));
+  // the quick selects, the other folders and the dialog: folded away once a map is open
+  const choosers = (
+    <>
+      <Text fontSize="xs" fontWeight="600">Quick select</Text>
+        <Stack gap="1" data-testid="quick-folders">
+          {QUICK_FOLDERS.filter((q) => !q.missing).map((q) => {
+            const absent = folders !== null && !folders.some((f) => f.toLowerCase() === q.folder.toLowerCase());
+            if (absent) return null;
+            return (
+              <Button key={q.folder} size="xs" variant="outline" justifyContent="flex-start" disabled={absent || busy !== null}
+                title={folderPath(q.folder)} data-folder={q.folder} onClick={() => void openNamed(q.folder)}>
+                {busy === q.folder ? "Opening… " : ""}{q.label}<chakra.span color="var(--muted)" fontWeight="400" ml="1" overflow="hidden" textOverflow="ellipsis">— {q.note}</chakra.span>
+              </Button>
+            );
+          })}
+        </Stack>
+        {folders !== null && rest.length > 0 && (
+          <HStack gap="1" data-testid="other-folders">
+            <NativeSelect.Root size="xs" flex="1">
+              <NativeSelect.Field value={other} onChange={(e) => setOther(e.target.value)} data-testid="other-folder">
+                <option value="">Another map folder in data\inference…</option>
+                {rest.map((f) => <option key={f} value={f}>{f}</option>)}
+              </NativeSelect.Field>
+              <NativeSelect.Indicator />
+            </NativeSelect.Root>
+            <Button size="xs" variant="outline" disabled={!other || busy !== null} onClick={() => void openNamed(other)} data-testid="other-open">
+              {busy === other && other ? "Opening…" : "Open"}
+            </Button>
+          </HStack>
+        )}
+        <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => void open()}>
+          {busy === "open" ? "Opening…" : any ? "Open another folder in data\\inference…" : "Open a folder in data\\inference…"}
+        </Button>
+        <details data-testid="folder-help">
+          <chakra.summary fontSize="xs" color="var(--muted)" cursor="pointer">How folder access works</chakra.summary>
+          <Text fontSize="xs" color="var(--muted)" mt="1">
+            {viewApi
+              ? <>Connect once: in the dialog choose the data\inference folder ({INFERENCE_PATH}; on Linux the same folders under the P drive mount). The browser remembers it, and after that every map folder opens in one click. A folder higher up (even the whole P drive) also works, but the site is then allowed to read everything under it, so choose inference.</>
+              : <>Maps live in {INFERENCE_PATH} (on Linux, the same folders under the P drive mount). This browser cannot remember a folder, so each quick select copies its path for the dialog; Chrome or Edge open them in one click.</>}
+            {" "}Only map folders in data\inference open. Each one opened adds to what is shown; they can also be dropped here from the file manager. The maps are
+            read from the drive by your browser and stay there: nothing is sent to the website.
+          </Text>
+        </details>
+    </>
+  );
   return (
     <Stack gap="1" data-testid="patch-folder"
       onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; }}
@@ -366,47 +417,13 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
           </Button>
         </HStack>
       )}
-      <Text fontSize="xs" fontWeight="600">Quick select</Text>
-      <Stack gap="1" data-testid="quick-folders">
-        {QUICK_FOLDERS.filter((q) => !q.missing).map((q) => {
-          const absent = folders !== null && !folders.some((f) => f.toLowerCase() === q.folder.toLowerCase());
-          if (absent) return null;
-          return (
-            <Button key={q.folder} size="xs" variant="outline" justifyContent="flex-start" disabled={absent || busy !== null}
-              title={folderPath(q.folder)} data-folder={q.folder} onClick={() => void openNamed(q.folder)}>
-              {busy === q.folder ? "Opening… " : ""}{q.label}<chakra.span color="var(--muted)" fontWeight="400" ml="1" overflow="hidden" textOverflow="ellipsis">— {q.note}</chakra.span>
-            </Button>
-          );
-        })}
-      </Stack>
-      {folders !== null && rest.length > 0 && (
-        <HStack gap="1" data-testid="other-folders">
-          <NativeSelect.Root size="xs" flex="1">
-            <NativeSelect.Field value={other} onChange={(e) => setOther(e.target.value)} data-testid="other-folder">
-              <option value="">Another map folder in data\inference…</option>
-              {rest.map((f) => <option key={f} value={f}>{f}</option>)}
-            </NativeSelect.Field>
-            <NativeSelect.Indicator />
-          </NativeSelect.Root>
-          <Button size="xs" variant="outline" disabled={!other || busy !== null} onClick={() => void openNamed(other)} data-testid="other-open">
-            {busy === other && other ? "Opening…" : "Open"}
-          </Button>
-        </HStack>
-      )}
-      <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => void open()}>
-        {busy === "open" ? "Opening…" : any ? "Open another folder in data\\inference…" : "Open a folder in data\\inference…"}
-      </Button>
+      {any ? (
+        <details data-testid="open-more">
+          <chakra.summary fontSize="xs" fontWeight="600" cursor="pointer">Open more maps</chakra.summary>
+          <Stack gap="1" mt="1">{choosers}</Stack>
+        </details>
+      ) : choosers}
       {note && <Text fontSize="xs" color={note.err ? "var(--err)" : "var(--muted)"} data-testid="folder-note" wordBreak="break-all">{note.text}</Text>}
-      <details data-testid="folder-help">
-        <chakra.summary fontSize="xs" color="var(--muted)" cursor="pointer">How folder access works</chakra.summary>
-        <Text fontSize="xs" color="var(--muted)" mt="1">
-          {viewApi
-            ? <>Connect once: in the dialog choose the data\inference folder ({INFERENCE_PATH}; on Linux the same folders under the P drive mount). The browser remembers it, and after that every map folder opens in one click. A folder higher up (even the whole P drive) also works, but the site is then allowed to read everything under it, so choose inference.</>
-            : <>Maps live in {INFERENCE_PATH} (on Linux, the same folders under the P drive mount). This browser cannot remember a folder, so each quick select copies its path for the dialog; Chrome or Edge open them in one click.</>}
-          {" "}Only map folders in data\inference open. Each one opened adds to what is shown; they can also be dropped here from the file manager. The maps are
-          read from the drive by your browser and stay there: nothing is sent to the website.
-        </Text>
-      </details>
     </Stack>
   );
 }

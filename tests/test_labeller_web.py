@@ -308,6 +308,8 @@ def test_hotkeys_and_focus(server, browser):
     """Item 1: slider focus swallows only its navigation keys; the help overlay owns the keyboard."""
     s = Session(browser, server)
     p = s.page
+    # the embedding sliders and modes are in the AlphaEarth group, which opens with the overlay
+    p.locator("#ov-embed").check(force=True)
     s.click_at(0, 0)
     slider = p.locator("[role=slider]").first
     slider.focus()

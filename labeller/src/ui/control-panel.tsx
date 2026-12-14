@@ -3,7 +3,7 @@ import { COLORMAP_INDEX } from "@developmentseed/deck.gl-raster/gpu-modules";
 import colormapsPngUrl from "@developmentseed/deck.gl-raster/gpu-modules/colormaps.png";
 import { ColormapPreview, ExternalLink, HelpTooltip, RangeSlider } from "../shared/index.js";
 import type { ReactNode } from "react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Theme } from "../theme/theme.js";
 import "./control-panel.css";
 import { NUM_BANDS, NUM_YEARS, YEAR_ORIGIN } from "../aef/constants.js";
@@ -164,6 +164,9 @@ export type ControlPanelProps = {
   onClearPoints: () => void;
   onProbabilityThresholdChange: (value: number) => void;
   onLogisticOptionsChange: (options: LogisticOptions) => void;
+  /** The AlphaEarth overlay on or off (the same switch as Map controls' checkbox). */
+  showEmbedding: boolean;
+  onShowEmbeddingChange: (on: boolean) => void;
   /** The light / dark switch (theme/theme.ts); the button sits in this panel's header. */
   theme: Theme;
   onThemeChange: (t: Theme) => void;
@@ -174,11 +177,12 @@ export type ControlPanelProps = {
  * section headers with a caret, hairline between sections: `.hdr`/`.card` of layers/layers.css) and reorganised
  * so that each slider and checkbox sits on a row with its own label and its current value:
  *
- *   Location & year · Model map · Mode · <Mode> settings · Display & overlay · Engine & diagnostics
+ *   Model maps  (open maps, then how they are drawn, then the class mask: what labelling starts from)
+ *   AlphaEarth embeddings  (closed until the overlay is on; its switch is in the header)
+ *     Location & year · Mode · <Mode> settings · Display & overlay · Engine & diagnostics
  *
- * Nothing was removed and nothing behaves differently; the controls moved and got names. Collapsed sections
- * stay MOUNTED (hidden), so what they show is still in the DOM and nothing is re-fetched or re-fitted by opening
- * one. Engine & diagnostics starts collapsed, as the app's reference cards do (`CARDS_OPEN_BY_DEFAULT`).
+ * Collapsed sections stay MOUNTED (hidden), so what they show is still in the DOM and nothing is re-fetched or
+ * re-fitted by opening one. Engine & diagnostics starts collapsed, as the app's reference cards do.
  */
 export function ControlPanel(props: ControlPanelProps) {
   const { mode, onModeChange } = props;
@@ -189,8 +193,7 @@ export function ControlPanel(props: ControlPanelProps) {
       <div className="cp-head">
         <button type="button" className="cp-title" aria-expanded={open} onClick={() => setOpen((o) => !o)}
           title="Collapse or expand this panel">
-          <span className="title">Embeddings</span>
-          <span className="cp-badge">Step 1</span>
+          <span className="title">Maps &amp; tools</span>
           <span className="caret" aria-hidden="true">{open ? "▾" : "▸"}</span>
         </button>
         <button type="button" className="cp-pill" data-testid="theme-toggle" aria-pressed={props.theme === "dark"}
@@ -200,10 +203,20 @@ export function ControlPanel(props: ControlPanelProps) {
         </button>
       </div>
       <div className="cp-scroll" hidden={!open}>
+        {props.topSlot && <Section id="model-map" title="Model maps">{props.topSlot}</Section>}
+
+        <Section id="embed" title="AlphaEarth embeddings" defaultOpen={false} openWhen={props.showEmbedding}
+          hint={
+            <Checkbox.Root size="sm" className="cp-check" checked={props.showEmbedding}
+              onCheckedChange={(d) => props.onShowEmbeddingChange(d.checked === true)}>
+              <Checkbox.HiddenInput data-testid="embed-on" />
+              <Checkbox.Control />
+              <Checkbox.Label>Overlay</Checkbox.Label>
+            </Checkbox.Root>
+          }>
+          {!props.showEmbedding && <p className="cp-note">The overlay is off: switch it on to draw the embeddings (and to let the
+            classifier, cluster and change masks narrow a polygon).</p>}
         <Section id="loc" title="Location & year"><LocationAndYear {...props} /></Section>
-
-        {props.topSlot && <Section id="model-map" title="Model maps (patches and country maps)">{props.topSlot}</Section>}
-
         <Section id="mode" title="Mode"
           hint={<HelpTooltip label="About Mode">
             {"What is drawn over the basemap.\n\n" +
@@ -242,7 +255,7 @@ export function ControlPanel(props: ControlPanelProps) {
         </Section>
 
         {mode !== "rgb" && (
-          <Section id="display" title="Display & overlay">
+          <Section id="display" title="Result display">
             <DisplayControls {...props} />
           </Section>
         )}
@@ -263,10 +276,11 @@ export function ControlPanel(props: ControlPanelProps) {
           {mode !== "rgb" && <EngineControls {...props} />}
         </Section>
 
-        <p className="cp-foot">
+        <p className="cp-note cp-src">
           <ExternalLink href="https://source.coop/tge-labs/aef-mosaic">AlphaEarth Foundations GeoZarr Mosaic</ExternalLink>{" "}
           — annual 10 m embeddings, 2017–2025.
         </p>
+        </Section>
       </div>
     </aside>
   );
@@ -282,14 +296,17 @@ const MODE_NOTE: Record<Mode, string> = {
 
 /** A collapsible titled section: the Map controls card's `.hdr` (button, caret, `aria-expanded`), remembered
  *  per browser like `setCard` in layers/imagery.ts. The body stays mounted and is hidden when closed. */
-function Section({ id, title, hint, defaultOpen = true, children }: {
-  id: string; title: string; hint?: ReactNode; defaultOpen?: boolean; children: ReactNode;
+function Section({ id, title, hint, defaultOpen = true, openWhen, children }: {
+  id: string; title: string; hint?: ReactNode; defaultOpen?: boolean;
+  /** opens the section whenever this turns true (the embeddings group, when the overlay is switched on) */
+  openWhen?: boolean; children: ReactNode;
 }) {
   const key = `labeller:card:cp-${id}`;
   const [open, setOpen] = useState(() => {
     try { const v = localStorage.getItem(key); return v === null ? defaultOpen : v === "1"; }
     catch { return defaultOpen; }
   });
+  useEffect(() => { if (openWhen) setOpen(true); }, [openWhen]);
   const toggle = () => {
     setOpen((o) => {
       try { localStorage.setItem(key, o ? "0" : "1"); } catch { /* private mode */ }

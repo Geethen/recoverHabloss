@@ -27,6 +27,11 @@
 .cp .hdr { flex: 1; display: flex; align-items: center; gap: 8px; min-height: 28px; width: 100%; border: none; background: none;
   padding: 0; font-size: 15.5px; font-weight: 500; color: inherit; text-align: left; cursor: pointer; user-select: none; }
 .cp-body { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
+/* a section inside a section (the AlphaEarth group): no side padding of its own, a smaller header */
+.cp-sec .cp-sec { padding: 8px 0 4px 0; }
+.cp-sec .cp-sec .hdr { font-size: 13.5px; color: var(--muted); }
+.cp-hdr .cp-check { flex: 0 0 auto; }
+.cp-src { color: var(--faint); }
 
 /* one labelled control: the label and its CURRENT VALUE share a line, the control sits under them */
 .cp-row { display: flex; flex-direction: column; gap: 4px; min-width: 0; }

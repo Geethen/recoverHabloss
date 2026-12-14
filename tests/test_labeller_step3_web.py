@@ -44,6 +44,8 @@ def s(browser, server):
 @pytest.fixture
 def s_embed(browser, server):
     sess = Session(browser, server)
+    # these test the embeddings: the overlay on (which also opens the panel's AlphaEarth group, where the modes are)
+    sess.page.locator("#ov-embed").check(force=True)
     sess.page.evaluate("window.__labellerKeepOutputs = true")
     yield sess
     sess.finish()

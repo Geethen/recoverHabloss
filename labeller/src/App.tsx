@@ -1891,6 +1891,13 @@ export default function App() {
           onHelp={() => setHelp(true)}
         />
       <ControlPanel
+        showEmbedding={showEmbedding}
+        onShowEmbeddingChange={(on) => {
+          setShowEmbedding(on);
+          // the same switch as Map controls' checkbox (imagery.ts listens there and reports back through host)
+          const cb = document.getElementById("ov-embed") as HTMLInputElement | null;
+          if (cb) cb.checked = on;
+        }}
         featureSet={featureSet}
         onFeatureSetChange={setFeatureSet}
         fitMethod={fitMethod}
