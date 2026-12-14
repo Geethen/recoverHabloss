@@ -1160,6 +1160,7 @@ function initWayback() {
       const ok = await ensureLoaded();
       if (!ok) return;
       wb.on = true;
+      $('b-wayback').classList.add('wb-is-on');            // its date, swipe and opacity controls appear
       // NEW: no cell selected yet -> the metadata and the local-releases walk read the map centre.
       if (!wb.pt) { const c = map.getCenter(); wb.pt = { lng: c.lng, lat: c.lat }; }
       sel.disabled = opacity.disabled = localBox.disabled = cmpBox.disabled = false;
@@ -1195,6 +1196,7 @@ function initWayback() {
       }
     } else {
       wb.on = false;
+      $('b-wayback').classList.remove('wb-is-on');
       wbSwapGen++;
       wbEachLayer(id => map.setLayoutProperty(id, 'visibility', 'none'));
       sel.disabled = prev.disabled = next_.disabled = opacity.disabled = true;
@@ -2934,6 +2936,13 @@ async function showYear(year) {
   } else if (/^s2c\d{4}$/.test($('base-select').value)) {
     const sel = $('base-select');
     if (sel.value !== 's2c' + year) { sel.value = 's2c' + year; sel.dispatchEvent(new Event('change')); }
+  } else if (wb.setOn) {
+    // the basemap has no year pair: V / B switch the archive on and show that year rather than refuse
+    wb.setOn(true);
+    // the switch's handler loads the release list first (async): wait for it, up to 15 s
+    for (let i = 0; i < 150 && !wb.on; i++) await new Promise(r => setTimeout(r, 100));
+    if (!wb.on) msg = 'Could not turn on the Wayback archive.';
+    else if (!(await wb.showYear(year))) msg = 'Could not load the Wayback releases.';
   } else {
     msg = 'The active source (' + baseName() + ') has no year pair. Pick Sentinel-2 cloudless, Esri Wayback, or a Dynamic World / ESRI land-cover layer.';
   }
@@ -2951,7 +2960,7 @@ async function showYear(year) {
 // (122k x 154k px) cannot go through the patch picker's whole-GeoTIFF path. One raster layer just under
 // `deck-floor` (above basemaps, Wayback and Earth Engine), hidden by Space, and a class read-out at the
 // selected cell from the full-resolution pixel. Absent tile server -> the section stays hidden.
-const NOR = { layers: [], id: null, pt: null, seq: 0, local: false, product: null, shown: new Set(), srcs: [] };
+const NOR = { layers: [], id: null, pt: null, seq: 0, local: false, product: null, shown: new Set(), srcs: [], readAbort: null };
 const NOR_SRC = 'norway-map';
 /** The display options of the country-map box (the patch picker's, local-mosaic.ts MosaicOpts). */
 function norOpts() {
@@ -2985,7 +2994,8 @@ function norRebuild() {
     // a mosaic from a picked folder (local-mosaic.ts) is drawn in the browser through the lmosaic:// protocol
     const tiles = L.local ? `lmosaic://${L.id}/{z}/{x}/{y}?${q}` : `${location.origin}/norway/${L.id}/{z}/{x}/{y}.png`;
     map.addSource(id, { type: 'raster', tiles: [tiles], tileSize: 256,
-                        bounds: L.bounds, minzoom: 0, maxzoom: 22, attribution: `${L.name} (${L.file})` });
+                        // 10 m data: past zoom 16 MapLibre enlarges the z16 tiles (nearest) and reads nothing more
+                        bounds: L.bounds, minzoom: 0, maxzoom: L.local ? 16 : 22, attribution: L.name });
     map.addLayer({ id, type: 'raster', source: id, layout: { visibility: 'none' },
                    paint: { 'raster-fade-duration': 0, 'raster-resampling': 'nearest' } }, DECK_FLOOR);
     NOR.srcs.push(id);
@@ -3001,10 +3011,18 @@ function norRebuild() {
 function setMosaicDisplay(o) {
   const cur = norOpts();
   if (cur.layer === o.layer && cur.blend === o.blend && cur.filter === o.filter && cur.maxBelow === o.maxBelow) return;
+  const probsBefore = cur.layer !== 'class' || cur.maxBelow !== null;
   $('nor-kind').value = o.layer; $('nor-blend').value = o.blend; $('nor-filter').value = o.filter;
   $('nor-lowconf').checked = o.maxBelow !== null;
   if (o.maxBelow !== null) $('nor-t').value = String(o.maxBelow);
-  if (NOR.local) norRebuild();
+  if (!NOR.local) return;
+  // the same layers with new options: swap the tile URL in place (the old tiles stay up until the new ones are
+  // drawn, and the COG tiles behind them are cached, so this recolours rather than re-reads)
+  const act = norActive(), q = optsQuery(norOpts());
+  if (map && act.length === NOR.srcs.length && NOR.srcs.every(id => map.getSource(id))) {
+    act.forEach((L, i) => map.getSource(NOR.srcs[i]).setTiles([`lmosaic://${L.id}/{z}/{x}/{y}?${q}`]));
+    if (probsBefore !== (o.layer !== 'class' || o.maxBelow !== null)) norReadout();
+  } else norRebuild();
 }
 /** Tell the app which picked country maps are drawn (its class mask and class list follow them). Turned off = none. */
 let norChangeCb = null;
@@ -3053,10 +3071,15 @@ async function norReadout() {
   const act = norActive();
   if (!act.length || !NOR.pt || !$('nor-on').checked) { el.textContent = ''; return; }
   const seq = ++NOR.seq;
+  // a new click cancels the last one's reads; max p only while a probability view is on (it reads the posterior)
+  if (NOR.readAbort) NOR.readAbort.abort();
+  const ac = NOR.readAbort = new AbortController();
+  const o = norOpts(), withProbs = o.layer !== 'class' || o.maxBelow !== null;
   try {
     const out = [];
     for (const L of act) {
-      const j = L.local ? await localMosaicValue(L.id, NOR.pt.lon, NOR.pt.lat)
+      if (L.local) { const [w, s, e, n] = L.bounds; if (NOR.pt.lon < w || NOR.pt.lon > e || NOR.pt.lat < s || NOR.pt.lat > n) continue; }
+      const j = L.local ? await localMosaicValue(L.id, NOR.pt.lon, NOR.pt.lat, withProbs, ac.signal)
         : await (await fetch(`/norway/${L.id}/value?lon=${NOR.pt.lon}&lat=${NOR.pt.lat}`)).json();
       if (j.label) out.push(`${act.length > 1 ? L.name + ': ' : ''}${j.label} [code ${j.code}]${j.maxp != null ? ` · max p ${j.maxp.toFixed(2)}` : ''}`);
     }

@@ -16,11 +16,22 @@
 // The posterior is one COG per class (`<name>_<product>_prob_<class>.tif`, percent), matched to the legend through
 // the product's `_prob.vrt` (band description -> file), or by the engine's file-name rule when the vrt is absent.
 //
+// Reading is built for a network drive (data/inference on CIFS) and a page that must stay responsive:
+//   * COG tiles are read by this module, not geotiff.js's readRasters: one Blob slice per 512 px tile, decoded
+//     once and kept in a byte-capped LRU (TILE_CACHE_BYTES) shared by the map tiles, the cell readout and the class
+//     mask -- neighbouring map tiles overlap the same COG tile, and an option change or a pan back reads nothing;
+//   * at most MAX_IO tile reads are in flight, newest first, and a queued read no map tile still wants is dropped;
+//   * the posterior (nine files, ~100x the class map's bytes) is opened on first use, and a map tile reads only
+//     the probability files of the classes present under it: max p over those classes, which is the true max p
+//     wherever the arg-max class is one of them (always, for an unsharpened product; the sharpened one can differ
+//     only where its stable-class swap moved a pixel to a class absent from the whole tile);
+//   * each map tile projects a 17 x 17 grid exactly and interpolates between (the residual is far below a pixel).
+//
 // Tiles reach MapLibre through a custom protocol, `lmosaic://<layer>/<z>/<x>/<y>?<options>`, so the existing
 // country-map box in imagery.ts draws them as it draws the server's PNGs; the options are in the URL so a
 // changed option is a different tile, never a stale cached one.
 import type { GeoTIFFImage } from "geotiff";
-import { addDecoder, fromBlob } from "geotiff";
+import { addDecoder, fromBlob, getDecoder } from "geotiff";
 import proj4 from "proj4";
 import { ZSTDDecoder } from "zstddec";
 import { crs, gridBounds, RES } from "../patchmap/geo.js";
@@ -42,7 +53,8 @@ class ZstdDecoder {
     const spp = dir.PlanarConfiguration === 2 ? 1 : (dir.SamplesPerPixel ?? 1);
     const w = dir.TileWidth ?? dir.ImageWidth ?? 0, h = dir.TileLength ?? dir.RowsPerStrip ?? 0;
     const size = Math.ceil((w * bits * spp) / 8) * h;
-    return zstd.decode(new Uint8Array(buffer), size).slice().buffer;
+    const out = zstd.decode(new Uint8Array(buffer), size);       // already a fresh copy off the wasm heap
+    return out.byteOffset === 0 && out.byteLength === out.buffer.byteLength ? out.buffer as ArrayBuffer : out.slice().buffer;
   }
 }
 addDecoder(50000, async () => ZstdDecoder);
@@ -57,8 +69,12 @@ const WEB_R = 6378137;
 export interface MosaicOpts { layer: PatchLayerKind; blend: BlendStyle; filter: PatchFilter; maxBelow: number | null }
 export const DEFAULT_OPTS: MosaicOpts = { layer: "class", blend: "suppress", filter: "all", maxBelow: null };
 export interface LegendEntry { code: number; color: string; label: string; alpha: number }
-interface Level { img: GeoTIFFImage; res: number; w: number; h: number }
-interface Raster { levels: Level[] }
+interface Level {
+  img: GeoTIFFImage; res: number; w: number; h: number;
+  /** the COG tile size, the tiles per row, and where each tile's bytes are */
+  tw: number; th: number; across: number; offsets: ArrayLike<number>; counts: ArrayLike<number>;
+}
+interface Raster { file: File; key: number; levels: Level[] }
 export interface LocalMosaicLayer {
   /** `<mosaic>__<product>`: unique across every open mosaic, and safe in a URL */
   id: string;
@@ -73,7 +89,9 @@ export interface LocalMosaicLayer {
   local: true;
 }
 interface Opened extends LocalMosaicLayer {
-  epsg: number; xmin: number; ymax: number; cls: Raster; probs: (Raster | null)[]; probScale: number;
+  epsg: number; xmin: number; ymax: number; w0: number; h0: number; cls: Raster;
+  /** the posterior's files per class code, opened on first use (`probsOf`) */
+  probFiles: (File | null)[]; probs: Promise<(Raster | null)[]> | null; probScale: number;
   lut: Uint8Array; rgb: [number, number, number][]; stable: boolean[];
   fwd: (p: [number, number]) => [number, number];
 }
@@ -110,19 +128,23 @@ export function looksLikeMosaic(files: File[]): boolean {
   return files.some((f) => PRODUCT_RE.test(f.name));
 }
 
-async function openRaster(file: File, w0: number, h0: number): Promise<Raster> {
-  const tiff = await fromBlob(file);
+let rasterKeys = 0;
+async function openRaster(file: File, w0: number, h0: number, tiff?: Awaited<ReturnType<typeof fromBlob>>): Promise<Raster> {
+  const t = tiff ?? await fromBlob(file);
   const levels: Level[] = [];
-  const n = await tiff.getImageCount();
+  const n = await t.getImageCount();
   for (let i = 0; i < n; i++) {
-    const img = await tiff.getImage(i);
+    const img = await t.getImage(i);
+    const fd = img.getFileDirectory() as { NewSubfileType?: number; TileOffsets?: ArrayLike<number>; TileByteCounts?: ArrayLike<number> };
     // a COG may carry mask IFDs beside the overviews (NewSubfileType bit 2): skip them
-    const sub = (img.getFileDirectory() as { NewSubfileType?: number }).NewSubfileType ?? 0;
-    if (i > 0 && (sub & 4)) continue;
-    levels.push({ img, w: img.getWidth(), h: img.getHeight(), res: RES * (w0 / img.getWidth()) });
+    if (i > 0 && ((fd.NewSubfileType ?? 0) & 4)) continue;
+    if (!img.isTiled || !fd.TileOffsets || !fd.TileByteCounts) throw new Error(`${file.name}: not a tiled GeoTIFF (COG)`);
+    const tw = img.getTileWidth(), th = img.getTileHeight();
+    levels.push({ img, w: img.getWidth(), h: img.getHeight(), res: RES * (w0 / img.getWidth()), tw, th,
+      across: Math.ceil(img.getWidth() / tw), offsets: fd.TileOffsets, counts: fd.TileByteCounts });
   }
   if (levels[0]!.w !== w0 || levels[0]!.h !== h0) throw new Error(`${file.name}: ${levels[0]!.w} x ${levels[0]!.h}, expected ${w0} x ${h0}`);
-  return { levels };
+  return { file, key: ++rasterKeys, levels };
 }
 
 /** Open every mosaic in the picked files (one per folder): headers only, a few small reads per file. Returns the
@@ -140,14 +162,19 @@ export async function openLocalMosaics(files: File[]): Promise<LocalMosaicLayer[
     if (!found.length) continue;
     const name = found.map((m) => m[1]!).sort()[0]!;              // one mosaic per folder; the first name if several
     for (const id of [...opened.keys()]) if (opened.get(id)!.name === name) opened.delete(id);   // a re-pick replaces
-    for (const product of PRODUCTS) {
+    // the products' headers in parallel; each one's posterior waits for first use
+    const got = await Promise.all(PRODUCTS.map(async (product) => {
       const tif = dir.get(`${name}_${product}.tif`), qml = dir.get(`${name}_${product}.qml`);
-      if (!tif || !qml) continue;
-      try {
-        out.push(await openProduct(name, product, tif, qml, dir));
-      } catch (e) {
-        throw new Error(`${folder}/${tif.name}: ${(e as Error).message}`);
-      }
+      if (!tif || !qml) return null;
+      try { return await openProduct(name, product, tif, qml, dir); }
+      catch (e) { throw new Error(`${folder}/${tif.name}: ${(e as Error).message}`); }
+    }));
+    for (const g of got) {
+      if (!g) continue;
+      out.push(g);
+      // opened in parallel, they reached the map in finishing order: put them back in product order (9class first)
+      const o = opened.get(g.id)!;
+      opened.delete(g.id); opened.set(g.id, o);
     }
   }
   if (!out.length) throw new Error("no mosaic products (<name>_9class.tif with its .qml) in that folder");
@@ -172,7 +199,7 @@ async function openProduct(name: string, product: string, tif: File, qml: File, 
   if (!epsg) throw new Error("no EPSG code");
   const [xmin = NaN, ymax = NaN] = img0.getOrigin();
   const w0 = img0.getWidth(), h0 = img0.getHeight();
-  const cls = await openRaster(tif, w0, h0);
+  const cls = await openRaster(tif, w0, h0, tiff);          // the same parsed file, not a second one
 
   // the posterior: one file per legend class, matched by the vrt's band descriptions (else by file name)
   const byLabel = new Map<string, string>();
@@ -188,18 +215,18 @@ async function openProduct(name: string, product: string, tif: File, qml: File, 
       if (desc && src) byLabel.set(desc, src.split(/[\\/]/).pop()!);
     }
   }
-  const probs: (Raster | null)[] = [];
+  const probFiles: (File | null)[] = [];
   let nProbs = 0;
   for (const e of legend) {
-    const f = dir.get(byLabel.get(e.label) ?? `${name}_${product}_prob_${probStem(e.label)}.tif`);
-    probs[e.code] = f ? await openRaster(f, w0, h0) : null;
+    const f = dir.get(byLabel.get(e.label) ?? `${name}_${product}_prob_${probStem(e.label)}.tif`) ?? null;
+    probFiles[e.code] = f;
     if (f) nProbs++;
   }
   const hasProbs = nProbs === legend.length && legend.length > 1;
   const layer: Opened = {
     id: `${name}__${product}`, name, product, file: tif.name, legend, local: true, hasProbs,
     bounds: gridBounds({ epsg, xmin, ymax, w: w0, h: h0 }),
-    epsg, xmin, ymax, cls, probs: hasProbs ? probs : [], probScale, lut, rgb, stable,
+    epsg, xmin, ymax, w0, h0, cls, probFiles: hasProbs ? probFiles : [], probs: null, probScale, lut, rgb, stable,
     fwd: proj4("EPSG:4326", crs(epsg)).forward as (p: [number, number]) => [number, number],
   };
   opened.set(layer.id, layer);
@@ -211,28 +238,143 @@ export function allLayers(): LocalMosaicLayer[] {
   return [...opened.values()].map(({ id, name, product, file, legend, bounds, hasProbs }) => ({ id, name, product, file, legend, bounds, hasProbs, local: true as const }));
 }
 
-let emptyPng: ArrayBuffer | null = null;
-async function encode(rgba: Uint8ClampedArray<ArrayBuffer> | null): Promise<ArrayBuffer> {
-  if (!rgba && emptyPng) return emptyPng;
-  const cv = new OffscreenCanvas(TILE, TILE);
-  const ctx = cv.getContext("2d")!;                              // convertToBlob needs a context, even for an empty tile
-  if (rgba) ctx.putImageData(new ImageData(rgba, TILE, TILE), 0, 0);
-  const buf = await (await cv.convertToBlob({ type: "image/png" })).arrayBuffer();
-  if (!rgba) emptyPng = buf;
-  return buf;
+/** The posterior's rasters, opened on first use (headers only; all files at once). A failed open is retried. */
+function probsOf(L: Opened): Promise<(Raster | null)[]> {
+  if (!L.probs) {
+    L.probs = Promise.all(L.probFiles.map((f) => (f ? openRaster(f, L.w0, L.h0) : Promise.resolve(null))));
+    L.probs.catch(() => { L.probs = null; });
+  }
+  return L.probs;
+}
+
+// ---- COG tiles: read once, kept decoded, shared ---------------------------------------------------------------
+/** Decoded COG tiles kept in memory: 512 x 512 uint8 is 256 KB, so ~1000 tiles. */
+const TILE_CACHE_BYTES = 256 * 1024 * 1024;
+/** Tile reads in flight at once: enough to keep the drive busy, few enough that a new view is not queued behind an
+ *  old one (MapLibre asks for up to 16 map tiles at once, and a probability view is several COG tiles each). */
+const MAX_IO = 8;
+const tileCache = new Map<string, Uint8Array>();                // insertion order = LRU order
+let cacheBytes = 0;
+interface Job { key: string; r: Raster; li: number; tx: number; ty: number; signals: (AbortSignal | undefined)[];
+  ok: (b: Uint8Array) => void; bad: (e: unknown) => void; promise: Promise<Uint8Array> }
+const inflight = new Map<string, Job>();
+const queue: Job[] = [];
+let active = 0;
+type Decoder = { decode(fd: object, b: ArrayBuffer): Promise<ArrayBuffer> };
+const decoders = new WeakMap<Level, Promise<Decoder>>();
+const abortError = () => new DOMException("aborted", "AbortError");
+
+function remember(key: string, band: Uint8Array): void {
+  tileCache.set(key, band); cacheBytes += band.byteLength;
+  for (const [k, v] of tileCache) {
+    if (cacheBytes <= TILE_CACHE_BYTES) break;
+    tileCache.delete(k); cacheBytes -= v.byteLength;
+  }
+}
+/** Coalescing (the idea of @developmentseed/range-reader): a COG stores a row of tiles back to back, so the
+ *  queued tiles of one level whose bytes adjoin (or sit within RUN_GAP of each other) are read as ONE slice of at
+ *  most RUN_BYTES. On a network drive every read is a round trip; a window of four tiles becomes one. */
+const RUN_BYTES = 8 * 1024 * 1024, RUN_GAP = 64 * 1024;
+const span = (j: Job): [number, number] => {
+  const lv = j.r.levels[j.li]!, i = j.ty * lv.across + j.tx;
+  return [lv.offsets[i]!, lv.counts[i]!];
+};
+const dead = (j: Job) => j.signals.every((s) => s?.aborted);
+let pumpQueued = false;
+/** Pump after the current task, so the tiles asked for together (one window, one frame) are merged. */
+function schedulePump(): void {
+  if (pumpQueued) return;
+  pumpQueued = true;
+  queueMicrotask(() => { pumpQueued = false; pump(); });
+}
+function pump(): void {
+  while (active < MAX_IO && queue.length) {
+    const job = queue.pop()!;                                  // newest first: the view the user is looking at now
+    // nobody waiting still wants it (every map tile that asked was cancelled): drop it unread
+    if (dead(job)) { inflight.delete(job.key); job.bad(abortError()); continue; }
+    const group = [job];
+    let [lo, n] = span(job), hi = lo + n;
+    for (let grown = n > 0; grown && hi - lo < RUN_BYTES;) {
+      grown = false;
+      for (let i = queue.length - 1; i >= 0; i--) {
+        const q = queue[i]!;
+        if (q.r !== job.r || q.li !== job.li || dead(q)) continue;
+        const [o, m] = span(q);
+        if (!m) continue;
+        if (o >= hi && o - hi <= RUN_GAP) hi = o + m;
+        else if (o + m <= lo && lo - (o + m) <= RUN_GAP) lo = o;
+        else continue;
+        group.push(q); queue.splice(i, 1); grown = true;
+      }
+    }
+    active++;
+    void runGroup(group, lo, hi).finally(() => { active--; pump(); });
+  }
+}
+async function decodeTile(lv: Level, bytes: ArrayBuffer): Promise<Uint8Array> {
+  let dec = decoders.get(lv);
+  if (!dec) { dec = getDecoder(lv.img.getFileDirectory()) as unknown as Promise<Decoder>; decoders.set(lv, dec); }
+  return new Uint8Array(await (await dec).decode(lv.img.getFileDirectory(), bytes));
+}
+async function runGroup(group: Job[], lo: number, hi: number): Promise<void> {
+  let bytes: ArrayBuffer | null = null;
+  try { if (hi > lo) bytes = await group[0]!.r.file.slice(lo, hi).arrayBuffer(); }
+  catch (e) { for (const j of group) { inflight.delete(j.key); j.bad(e); } return; }
+  await Promise.all(group.map(async (j) => {
+    try {
+      const lv = j.r.levels[j.li]!, [o, m] = span(j);
+      // a sparse COG leaves empty tiles unwritten
+      const band = !m ? new Uint8Array(lv.tw * lv.th).fill(NODATA) : await decodeTile(lv, bytes!.slice(o - lo, o - lo + m));
+      remember(j.key, band);
+      j.ok(band);
+    } catch (e) { j.bad(e); }
+    finally { inflight.delete(j.key); }
+  }));
+}
+/** One decoded COG tile (row-major, tw x th), from memory or the drive. */
+function cogTile(r: Raster, li: number, tx: number, ty: number, signal?: AbortSignal): Promise<Uint8Array> {
+  const key = `${r.key}/${li}/${tx}/${ty}`;
+  const hit = tileCache.get(key);
+  if (hit) { tileCache.delete(key); tileCache.set(key, hit); return Promise.resolve(hit); }
+  const busy = inflight.get(key);
+  if (busy) { busy.signals.push(signal); return busy.promise; }
+  let ok!: (b: Uint8Array) => void, bad!: (e: unknown) => void;
+  const promise = new Promise<Uint8Array>((a, b) => { ok = a; bad = b; });
+  const job: Job = { key, r, li, tx, ty, signals: [signal], ok, bad, promise };
+  inflight.set(key, job); queue.push(job); schedulePump();
+  return promise;
 }
 
 /** A window of one raster covering a UTM box, at the coarsest overview no coarser than `ground` metres. */
 interface Win { band: Uint8Array; res: number; c0: number; r0: number; w: number; h: number }
+function levelFor(r: Raster, ground: number): number {
+  let li = 0;
+  r.levels.forEach((l, i) => { if (l.res <= ground && l.res > r.levels[li]!.res) li = i; });
+  return li;
+}
 async function readWin(r: Raster, ground: number, box: [number, number, number, number], L: Opened, signal?: AbortSignal): Promise<Win | null> {
-  let lv = r.levels[0]!;
-  for (const l of r.levels) if (l.res <= ground && l.res > lv.res) lv = l;
+  const li = levelFor(r, ground), lv = r.levels[li]!;
   const [x0, y0, x1, y1] = box;
   const c0 = Math.max(0, Math.floor((x0 - L.xmin) / lv.res)), c1 = Math.min(lv.w, Math.floor((x1 - L.xmin) / lv.res) + 1);
   const r0 = Math.max(0, Math.floor((L.ymax - y1) / lv.res)), r1 = Math.min(lv.h, Math.floor((L.ymax - y0) / lv.res) + 1);
   if (c1 <= c0 || r1 <= r0) return null;
-  const rs = (await lv.img.readRasters({ window: [c0, r0, c1, r1], samples: [0], interleave: false, signal })) as unknown as Uint8Array[];
-  return { band: rs[0]!, res: lv.res, c0, r0, w: c1 - c0, h: r1 - r0 };
+  const tx0 = Math.floor(c0 / lv.tw), tx1 = Math.floor((c1 - 1) / lv.tw), ty0 = Math.floor(r0 / lv.th), ty1 = Math.floor((r1 - 1) / lv.th);
+  const jobs: Promise<[number, number, Uint8Array]>[] = [];
+  for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++)
+    jobs.push(cogTile(r, li, tx, ty, signal).then((b) => [tx, ty, b]));
+  const tiles = await Promise.all(jobs);
+  if (signal?.aborted) throw abortError();
+  const w = c1 - c0, h = r1 - r0, band = new Uint8Array(w * h);
+  for (const [tx, ty, b] of tiles) {
+    // the part of this COG tile inside the window, row by row
+    const ca = Math.max(c0, tx * lv.tw), cb = Math.min(c1, (tx + 1) * lv.tw);
+    const ra = Math.max(r0, ty * lv.th), rb = Math.min(r1, (ty + 1) * lv.th);
+    for (let row = ra; row < rb; row++) {
+      const src = (row - ty * lv.th) * lv.tw + (ca - tx * lv.tw);
+      band.set(b.subarray(src, src + (cb - ca)), (row - r0) * w + (ca - c0));
+    }
+  }
+  return { band, res: lv.res, c0, r0, w, h };
 }
 function sample(wn: Win, L: Opened, x: number, y: number): number {
   const col = Math.floor((x - L.xmin) / wn.res) - wn.c0, row = Math.floor((L.ymax - y) / wn.res) - wn.r0;
@@ -247,35 +389,83 @@ function probRgb(p: number, floor: number): [number, number, number] {
   return [Math.round(a[0] + f * (b[0] - a[0])), Math.round(a[1] + f * (b[1] - a[1])), Math.round(a[2] + f * (b[2] - a[2]))];
 }
 
-/** One 256 px Web Mercator tile of a layer, as PNG bytes. */
-export async function renderTile(id: string, z: number, x: number, y: number, o: MosaicOpts, signal?: AbortSignal): Promise<ArrayBuffer> {
-  const L = opened.get(id);
-  if (!L) return encode(null);                                 // re-picked while this tile was in flight: the new layer redraws
+/** A map tile goes to MapLibre as an ImageBitmap (it takes one from a protocol as is: no PNG encode and decode). */
+const bitmap = (rgba: Uint8ClampedArray<ArrayBuffer> | null): Promise<ImageBitmap> =>
+  createImageBitmap(rgba ? new ImageData(rgba, TILE, TILE) : new ImageData(TILE, TILE));
+
+/** Every output pixel centre of a Web Mercator tile in the raster's UTM: a GRID x GRID lattice projected exactly,
+ *  bilinear in between (Transverse Mercator is smooth at this scale: far below a pixel). */
+function projectTile(L: Opened, z: number, x: number, y: number): { xs: Float64Array; ys: Float64Array; box: [number, number, number, number]; lat0: number } {
   const n = 2 ** z, size = (2 * Math.PI * WEB_R) / n, px = size / TILE;
   const left = -Math.PI * WEB_R + x * size, top = Math.PI * WEB_R - y * size;
-  const lon = (mx: number) => (mx / WEB_R) * 180 / Math.PI;
+  const G = z < 8 ? 33 : 17, step = (TILE - 1) / (G - 1);
   const lat = (my: number) => (2 * Math.atan(Math.exp(my / WEB_R)) - Math.PI / 2) * 180 / Math.PI;
-  const [bw, bs, be, bn] = L.bounds;
-  if (lon(left + size) < bw || lon(left) > be || lat(top) < bs || lat(top - size) > bn) return encode(null);
-  // every output pixel centre, projected exactly into the raster's UTM
+  const gx = new Float64Array(G * G), gy = new Float64Array(G * G);
+  for (let j = 0; j < G; j++) {
+    const la = lat(top - (j * step + 0.5) * px);
+    for (let i = 0; i < G; i++) {
+      const [ux, uy] = L.fwd([((left + (i * step + 0.5) * px) / WEB_R) * 180 / Math.PI, la]);
+      gx[j * G + i] = ux; gy[j * G + i] = uy;
+    }
+  }
+  const k = new Int32Array(TILE), f = new Float64Array(TILE);
+  for (let c = 0; c < TILE; c++) { const u = c / step; k[c] = Math.min(G - 2, Math.floor(u)); f[c] = u - k[c]!; }
   const xs = new Float64Array(TILE * TILE), ys = new Float64Array(TILE * TILE);
   let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
   for (let r = 0; r < TILE; r++) {
-    const la = lat(top - (r + 0.5) * px);
+    const kr = k[r]!, fr = f[r]!;
     for (let c = 0; c < TILE; c++) {
-      const [ux, uy] = L.fwd([lon(left + (c + 0.5) * px), la]);
+      const kc = k[c]!, fc = f[c]!, a = kr * G + kc, b = a + G;
+      const ux = (gx[a]! * (1 - fc) + gx[a + 1]! * fc) * (1 - fr) + (gx[b]! * (1 - fc) + gx[b + 1]! * fc) * fr;
+      const uy = (gy[a]! * (1 - fc) + gy[a + 1]! * fc) * (1 - fr) + (gy[b]! * (1 - fc) + gy[b + 1]! * fc) * fr;
       const i = r * TILE + c;
       xs[i] = ux; ys[i] = uy;
       if (ux < x0) x0 = ux; if (ux > x1) x1 = ux; if (uy < y0) y0 = uy; if (uy > y1) y1 = uy;
     }
   }
+  return { xs, ys, box: [x0, y0, x1, y1], lat0: lat(top - size / 2) };
+}
+
+/** One 256 px Web Mercator tile of a layer. */
+export async function renderTile(id: string, z: number, x: number, y: number, o: MosaicOpts, signal?: AbortSignal): Promise<ImageBitmap> {
+  const L = opened.get(id);
+  if (!L || signal?.aborted) return bitmap(null);              // re-picked while this tile was in flight: the new layer redraws
+  const n = 2 ** z, size = (2 * Math.PI * WEB_R) / n, px = size / TILE;
+  const left = -Math.PI * WEB_R + x * size, top = Math.PI * WEB_R - y * size;
+  const lon = (mx: number) => (mx / WEB_R) * 180 / Math.PI;
+  const lat = (my: number) => (2 * Math.atan(Math.exp(my / WEB_R)) - Math.PI / 2) * 180 / Math.PI;
+  const [bw, bs, be, bn] = L.bounds;
+  if (lon(left + size) < bw || lon(left) > be || lat(top) < bs || lat(top - size) > bn) return bitmap(null);
+  const { xs, ys, box, lat0 } = projectTile(L, z, x, y);
   // the coarsest overview still at least as fine as one screen pixel on the ground (as GDAL's overview choice)
-  const ground = px * Math.cos((lat(top - size / 2) * Math.PI) / 180);
-  const box: [number, number, number, number] = [x0, y0, x1, y1];
+  const ground = px * Math.cos((lat0 * Math.PI) / 180);
+  const cw = await readWin(L.cls, ground, box, L, signal);
+  if (!cw) return bitmap(null);
+  const N = TILE * TILE, codes = new Uint8Array(N);
+  const present = new Set<number>();
+  for (let i = 0; i < N; i++) {
+    const c = sample(cw, L, xs[i]!, ys[i]!);
+    codes[i] = c;
+    if (c !== NODATA && L.lut[c * 4 + 3]) present.add(c);
+  }
+  if (!present.size) return bitmap(null);
+  // max p from the probability files of the classes present here only (see the header)
   const needProbs = L.hasProbs && (o.layer !== "class" || o.maxBelow !== null);
-  const [cw, ...pws] = await Promise.all([readWin(L.cls, ground, box, L, signal),
-    ...(needProbs ? L.probs.map((r) => (r ? readWin(r, ground, box, L, signal) : Promise.resolve(null))) : [])]);
-  if (!cw) return encode(null);
+  let best: Int16Array | null = null;
+  if (needProbs) {
+    const rasters = await probsOf(L);
+    const pws = await Promise.all([...present].map((c) => (rasters[c] ? readWin(rasters[c]!, ground, box, L, signal) : Promise.resolve(null))));
+    best = new Int16Array(N).fill(-1);
+    for (const wn of pws) {
+      if (!wn) continue;
+      for (let i = 0; i < N; i++) {
+        if (codes[i] === NODATA) continue;
+        const v = sample(wn, L, xs[i]!, ys[i]!);
+        if (v !== NODATA && v > best[i]!) best[i] = v;
+      }
+    }
+  }
+  if (signal?.aborted) return bitmap(null);
   const K = L.legend.length, floor = 1 / K;
   // colour tables over the percent values 0..100 (built per tile: 101 x K entries)
   const steps = Math.round(1 / L.probScale);
@@ -285,49 +475,57 @@ export async function renderTile(id: string, z: number, x: number, y: number, o:
     ? L.rgb.map((c) => (c ? Array.from({ length: steps + 1 }, (_, v) => blendColor(c, Math.min(1, Math.max(0, (pOf(v) - floor) / (1 - floor))), o.blend)) : null))
     : null;
   const maxBelowV = o.maxBelow === null ? null : o.maxBelow / L.probScale;
-  const rgba = new Uint8ClampedArray(TILE * TILE * 4);
+  const rgba = new Uint8ClampedArray(N * 4);
   let any = false;
-  for (let i = 0; i < TILE * TILE; i++) {
-    const code = sample(cw, L, xs[i]!, ys[i]!);
+  for (let i = 0; i < N; i++) {
+    const code = codes[i]!;
     if (code === NODATA) continue;
     const a = L.lut[code * 4 + 3]!;
     if (!a) continue;
     if (o.filter === "change" && L.stable[code]) continue;
     if (o.filter === "stable" && !L.stable[code]) continue;
     let col: readonly number[] = L.rgb[code]!;
-    if (needProbs) {
-      let best = -1;
-      for (const wn of pws) {
-        if (!wn) continue;
-        const v = sample(wn, L, xs[i]!, ys[i]!);
-        if (v !== NODATA && v > best) best = v;
-      }
-      if (best < 0) continue;                                    // no posterior here: nothing to say about confidence
-      if (maxBelowV !== null && best >= maxBelowV) continue;
-      const v = Math.min(best, steps);
+    if (best) {
+      const b = best[i]!;
+      if (b < 0) continue;                                       // no posterior here: nothing to say about confidence
+      if (maxBelowV !== null && b >= maxBelowV) continue;
+      const v = Math.min(b, steps);
       if (probTab) col = probTab[v]!;
       else if (blendTab) col = blendTab[code]![v]!;
     }
     rgba[i * 4] = col[0]!; rgba[i * 4 + 1] = col[1]!; rgba[i * 4 + 2] = col[2]!; rgba[i * 4 + 3] = o.layer === "class" ? a : 255;
     any = true;
   }
-  return encode(any ? rgba : null);
+  return bitmap(any ? rgba : null);
 }
 
-/** The class (and, with a posterior, max p) at a lon/lat from the full-resolution pixel (norway_tiles.py `value_at`). */
-export async function valueAt(id: string, lon: number, lat: number): Promise<{ code: number | null; label: string | null; maxp?: number }> {
+/** The class at a lon/lat from the full-resolution pixel, and with `withProbs` its max p (over the classes present
+ *  in the COG tile around it, as the map draws it). Cached tiles make a repeat click free. */
+export async function valueAt(id: string, lon: number, lat: number, withProbs = true, signal?: AbortSignal): Promise<{ code: number | null; label: string | null; maxp?: number }> {
   const L = opened.get(id);
   if (!L) return { code: null, label: null };
   const [ux, uy] = L.fwd([lon, lat]);
-  const box: [number, number, number, number] = [ux, uy, ux, uy];
-  const cw = await readWin(L.cls, 0, box, L);
-  if (!cw) return { code: null, label: null };
-  const v = sample(cw, L, ux, uy);
+  const lv = L.cls.levels[0]!;
+  const col = Math.floor((ux - L.xmin) / RES), row = Math.floor((L.ymax - uy) / RES);
+  if (col < 0 || row < 0 || col >= lv.w || row >= lv.h) return { code: null, label: null };
+  const tx = Math.floor(col / lv.tw), ty = Math.floor(row / lv.th);
+  const tile = await cogTile(L.cls, 0, tx, ty, signal);
+  const v = tile[(row - ty * lv.th) * lv.tw + (col - tx * lv.tw)]!;
   const e = L.legend.find((x) => x.code === v);
   if (!e) return { code: null, label: null };
-  if (!L.hasProbs) return { code: v, label: e.label };
-  const ps = await Promise.all(L.probs.map((r) => (r ? readWin(r, 0, box, L) : null)));
-  const best = Math.max(...ps.map((w) => (w ? sample(w, L, ux, uy) : -1)).filter((x) => x !== NODATA));
+  if (!L.hasProbs || !withProbs) return { code: v, label: e.label };
+  const present = new Set<number>();
+  for (let i = 0; i < tile.length; i++) if (tile[i] !== NODATA) present.add(tile[i]!);
+  const rasters = await probsOf(L);
+  let best = -1;
+  for (const c of present) {
+    const r = rasters[c];
+    if (!r) continue;
+    const pl = r.levels[0]!, ptx = Math.floor(col / pl.tw), pty = Math.floor(row / pl.th);
+    const pt = await cogTile(r, 0, ptx, pty, signal);
+    const p = pt[(row - pty * pl.th) * pl.tw + (col - ptx * pl.tw)]!;
+    if (p !== NODATA && p > best) best = p;
+  }
   return { code: v, label: e.label, maxp: best >= 0 ? best * L.probScale : undefined };
 }
 
@@ -336,7 +534,7 @@ export const optsQuery = (o: MosaicOpts): string =>
   `l=${o.layer}&b=${o.blend}&f=${o.filter}&t=${o.maxBelow === null ? "" : o.maxBelow.toFixed(2)}`;
 
 /** The MapLibre protocol handler: `lmosaic://<layer>/<z>/<x>/<y>?<optsQuery>`. */
-export async function mosaicProtocol(params: { url: string }, abort: AbortController): Promise<{ data: ArrayBuffer }> {
+export async function mosaicProtocol(params: { url: string }, abort: AbortController): Promise<{ data: ImageBitmap }> {
   const m = /^lmosaic:\/\/([^/]+)\/(\d+)\/(\d+)\/(\d+)(?:\?(.*))?$/.exec(params.url);
   if (!m) throw new Error(`bad mosaic tile url ${params.url}`);
   const q = new URLSearchParams(m[5] ?? "");

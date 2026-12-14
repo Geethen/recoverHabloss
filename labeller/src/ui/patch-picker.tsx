@@ -93,7 +93,7 @@ export function PatchPicker(p: PatchPickerProps) {
   };
   return (
     <Stack gap="2" data-testid="patch-picker">
-      <HStack gap="2" alignItems="flex-end">
+      {(!p.noServer || patches.length > 0) && <HStack gap="2" alignItems="flex-end">
         <Field label="Patch">
           <NativeSelect.Root size="sm">
             <NativeSelect.Field data-testid="patch-select" value={cur}
@@ -105,7 +105,7 @@ export function PatchPicker(p: PatchPickerProps) {
           </NativeSelect.Root>
         </Field>
         <Field label="Seed block">
-          <NativeSelect.Root size="sm" width="20" disabled={!cur}>
+          <NativeSelect.Root size="sm" minW="28" disabled={!cur}>
             <NativeSelect.Field data-testid="block-select" value={p.entry?.block ?? ""}
               onChange={(e) => { pick(cur, e.target.value); e.target.blur(); }}>
               {cur ? blocks(cur).map((b) => <option key={b} value={b}>{b}</option>) : <option value="">-</option>}
@@ -113,7 +113,7 @@ export function PatchPicker(p: PatchPickerProps) {
             <NativeSelect.Indicator />
           </NativeSelect.Root>
         </Field>
-      </HStack>
+      </HStack>}
       {p.index && p.index.length > 0 && !p.entry && (
         <Text fontSize="xs" color="var(--muted)" data-testid="patch-hint">
           {p.index.length > 0 ? `${new Set(p.index.map((m) => m.patch)).size} patch maps are open: choose one in the Patch list above to draw it.` : ""}
@@ -168,8 +168,8 @@ function DisplayOptions(p: PatchPickerProps) {
         <SegmentGroup.Root size="xs" value={p.layer} data-testid="patch-layer"
           onValueChange={(d) => { if (d.value) p.onLayer(d.value as PatchLayerKind); }}>
           <SegmentGroup.Indicator />
-          <SegmentGroup.Items items={[{ value: "class", label: "Class map" }, { value: "prob", label: "Max-class probability", disabled: p.noProbs },
-            { value: "blend", label: "Class × confidence", disabled: p.noProbs }]} />
+          <SegmentGroup.Items items={[{ value: "class", label: "Class" }, { value: "prob", label: "Max p", disabled: p.noProbs },
+            { value: "blend", label: "Class × p", disabled: p.noProbs }]} />
         </SegmentGroup.Root>
       </Field>
       {p.layer === "blend" && (
@@ -178,7 +178,7 @@ function DisplayOptions(p: PatchPickerProps) {
             <SegmentGroup.Root size="xs" value={p.blend} data-testid="patch-blend"
               onValueChange={(d) => { if (d.value) p.onBlend(d.value as BlendStyle); }}>
               <SegmentGroup.Indicator />
-              <SegmentGroup.Items items={[{ value: "suppress", label: "Suppress (fade to grey)" }, { value: "shade", label: "Shade (darken, hillshade-like)" }]} />
+              <SegmentGroup.Items items={[{ value: "suppress", label: "Fade to grey" }, { value: "shade", label: "Shade (hillshade-like)" }]} />
             </SegmentGroup.Root>
           </Field>
           <chakra.div data-testid="patch-blend-legend" fontSize="2xs">
@@ -280,17 +280,18 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
       {viewApi && (
         <HStack justifyContent="space-between" data-testid="drive-status">
           <Text fontSize="xs" color={folders ? "var(--ok, #15803d)" : "var(--muted)"}>
-            {folders ? `✓ Project drive connected (${folders.length} map folder${folders.length === 1 ? "" : "s"})` : "Project drive not connected yet"}
+            {folders ? `✓ Project drive connected (${folders.length} map folder${folders.length === 1 ? "" : "s"})` : "1. Connect the project drive, 2. open a map"}
           </Text>
-          <Button size="2xs" variant={folders ? "ghost" : "solid"} disabled={busy !== null} onClick={() => void connect()} data-testid="drive-connect">
+          <Button size={folders ? "2xs" : "xs"} variant={folders ? "ghost" : "solid"} colorPalette={folders ? undefined : "blue"} disabled={busy !== null} onClick={() => void connect()} data-testid="drive-connect">
             {busy === "connect" ? "Connecting…" : folders ? "change" : "Connect the P drive…"}
           </Button>
         </HStack>
       )}
       <Text fontSize="xs" fontWeight="600">Quick select</Text>
       <Stack gap="1" data-testid="quick-folders">
-        {QUICK_FOLDERS.map((q) => {
-          const absent = q.missing || (folders !== null && !folders.some((f) => f.toLowerCase() === q.folder.toLowerCase()));
+        {QUICK_FOLDERS.filter((q) => !q.missing).map((q) => {
+          const absent = folders !== null && !folders.some((f) => f.toLowerCase() === q.folder.toLowerCase());
+          if (absent) return null;
           return (
             <Button key={q.folder} size="xs" variant="outline" justifyContent="flex-start" disabled={absent || busy !== null}
               title={folderPath(q.folder)} data-folder={q.folder} onClick={() => void openNamed(q.folder)}>
@@ -317,13 +318,16 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
         {busy === "open" ? "Opening…" : any ? "Open another folder from anywhere…" : "Open a folder from anywhere…"}
       </Button>
       {note && <Text fontSize="xs" color={note.err ? "var(--err)" : "var(--muted)"} data-testid="folder-note" wordBreak="break-all">{note.text}</Text>}
-      <Text fontSize="xs" color="var(--muted)">
-        {viewApi
-          ? <>Connect once: in the dialog choose the data\inference folder ({INFERENCE_PATH}; on Linux the same folders under the P drive mount). The browser remembers it, and after that every map folder opens in one click. A folder higher up (even the whole P drive) also works, but the site is then allowed to read everything under it, so choose inference.</>
-          : <>Maps live in {INFERENCE_PATH} (on Linux, the same folders under the P drive mount). This browser cannot remember a folder, so each quick select copies its path for the dialog; Chrome or Edge open them in one click.</>}
-        {" "}Each folder opened adds to what is shown; folders can also be dropped here from the file manager. The maps are
-        read from the drive by your browser and stay there: nothing is sent to the website.
-      </Text>
+      <details data-testid="folder-help">
+        <chakra.summary fontSize="xs" color="var(--muted)" cursor="pointer">How folder access works</chakra.summary>
+        <Text fontSize="xs" color="var(--muted)" mt="1">
+          {viewApi
+            ? <>Connect once: in the dialog choose the data\inference folder ({INFERENCE_PATH}; on Linux the same folders under the P drive mount). The browser remembers it, and after that every map folder opens in one click. A folder higher up (even the whole P drive) also works, but the site is then allowed to read everything under it, so choose inference.</>
+            : <>Maps live in {INFERENCE_PATH} (on Linux, the same folders under the P drive mount). This browser cannot remember a folder, so each quick select copies its path for the dialog; Chrome or Edge open them in one click.</>}
+          {" "}Each folder opened adds to what is shown; folders can also be dropped here from the file manager. The maps are
+          read from the drive by your browser and stay there: nothing is sent to the website.
+        </Text>
+      </details>
     </Stack>
   );
 }

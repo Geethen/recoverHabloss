@@ -458,7 +458,7 @@ def test_probability_layer_values_colours_filters_readout_and_laziness(s):
     time.sleep(1)
     # lazy: nothing about the probabilities has been fetched, and the page holds none
     assert not any("_probs" in u for u in requests) and p.evaluate("window.__labellerPatch.probs === undefined")
-    p.get_by_text("Max-class probability", exact=True).first.click()
+    p.get_by_text("Max p", exact=True).first.click()
     p.wait_for_function("window.__labellerPatch && window.__labellerPatch.probs", timeout=60000)
     assert any("_nine_probs.tif" in u for u in requests), "turning the layer on fetches the probability tif"
     # the legend: 1/9 .. 1

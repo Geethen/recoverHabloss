@@ -57,7 +57,21 @@ class × confidence as suppress or shade, change / stable only, low confidence o
 probability COGs. *Label only these classes* (in *Model maps*, once a map is loaded) narrows a polygon or box to the cells
 the loaded map shows as the picked classes, like the cluster mask: the patch map from memory, a country map by one
 full-resolution read under the shape (`classesAtCells`, at most 6 M cells, so the 500 km² scan limit is the zoom
-limit). It composes with the mode masks (classifier, clusters, change). Labels are per browser *and per site*: labels made on `localhost:5180` must be exported and
+limit). It composes with the mode masks (classifier, clusters, change).
+
+**Reading country maps over the network drive** (`local-mosaic.ts`). COG tiles are read by the module itself, one
+`Blob.slice` per run of tiles: decoded once into a 256 MB LRU shared by map tiles, the cell readout and the class
+mask; at most 8 reads in flight, newest first, with queued reads no map tile still wants dropped; tiles adjacent in
+the file merged into one read (the coalescing idea of `@developmentseed/range-reader`). The posterior (nine files,
+~100x the class map's bytes per tile) is opened on first use and a map tile reads only the probability files of
+the classes present under it. Each map tile projects a 17 x 17 grid exactly and interpolates, goes to MapLibre as an
+ImageBitmap (no PNG round trip), and country maps are requested only up to zoom 16 (10 m data; MapLibre enlarges
+beyond that). A display option swaps the tile URL in place (`setTiles`), so it recolours cached data instead of
+re-reading it. Measured on a cropped South Africa copy with 8 ms added per read: the probability view 285 reads /
+26 MB against 1,205 / 97 MB before; a later option change, pan back or zoom in reads nothing.
+
+**Defaults**: the AlphaEarth overlay starts off and the mode is RGB, and the mode masks (classifier, clusters,
+change) apply to a drawn shape only while the overlay is on, so a shape never labels by a layer nobody can see. Labels are per browser *and per site*: labels made on `localhost:5180` must be exported and
 imported to appear there. The old labelling app's deploy (`pages.yml`) is manual-only now; running it by hand puts
 that app back.
 

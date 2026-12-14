@@ -41,7 +41,8 @@ export type LabelPanelProps = {
   savedCount: number;
   toast: string | null;
   expert: string;
-  yearShown: number;
+  /** the AlphaEarth year on screen, or null while the overlay is off (then it is not mentioned) */
+  yearShown: number | null;
   onExpert: (name: string) => void;
   onPick: (year: "2018" | "2024", cls: string) => void;
   onFlag: (key: string) => void;
@@ -116,8 +117,13 @@ export function LabelPanel(p: LabelPanelProps) {
   return (
     <div className="lp" data-testid="label-panel">
       <div className="lp-scroll">
-        <div className="row" style={{ justifyContent: "space-between" }}>
+        <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
           <b data-testid="saved-count">{p.savedCount} saved label{p.savedCount === 1 ? "" : "s"}</b>
+          {/* who is labelling: at the top, so it is set before the first label rather than after twenty */}
+          <input className="who" placeholder="your name" title="Labeller (blank = me): each name has its own saved labels"
+            aria-label="Labeller" value={name} onChange={(e) => setName(e.target.value)}
+            onBlur={() => { if (name !== p.expert) p.onExpert(name); }}
+            onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} data-testid="expert" style={{ flex: 1, minWidth: 0 }} />
           <button className="mini" onClick={p.onHelp} title="Keyboard shortcuts (?)"><kbd>?</kbd> keys</button>
         </div>
         <div className="cellbox" style={{ marginTop: 8 }}>
@@ -131,7 +137,7 @@ export function LabelPanel(p: LabelPanelProps) {
               Polygon, EPSG:{p.poly.epsg} · {p.poly.count.toLocaleString("en")} 10 m cells ({(p.poly.areaM2 / 1e4).toFixed(2)} ha) · centroid{" "}
               {p.poly.centroid[1].toFixed(6)}, {p.poly.centroid[0].toFixed(6)}{" "}
               {p.links && <ExtLinks links={p.links} />}<br />
-              {p.isSaved ? "saved (editing re-saves)" : "not saved"} · embedding year on screen: {p.yearShown}
+              {p.isSaved ? "saved (editing re-saves)" : "not saved"}{p.yearShown !== null ? ` · embedding year on screen: ${p.yearShown}` : ""}
               {p.poly.crossesSeam && <><br /><span style={{ color: "var(--warn)" }}>Crosses a UTM zone seam: the cells are clipped to zone {p.poly.epsg % 100}.</span></>}
             </>
           ) : p.cell ? (
@@ -139,9 +145,9 @@ export function LabelPanel(p: LabelPanelProps) {
               <b data-testid="cell-id">{p.cellId}</b><br />
               10 m cell, EPSG:{p.cell.epsg} · {p.centre ? `${p.centre[1].toFixed(6)}, ${p.centre[0].toFixed(6)}` : ""}{" "}
               {p.links && <ExtLinks links={p.links} />}<br />
-              {p.isSaved ? "saved (editing re-saves)" : "not saved"} · embedding year on screen: {p.yearShown}
+              {p.isSaved ? "saved (editing re-saves)" : "not saved"}{p.yearShown !== null ? ` · embedding year on screen: ${p.yearShown}` : ""}
             </>
-          ) : "Click the map to select a 10 m cell (O: the point tool, for a run of point samples), or press P to draw a polygon (or use the box tool)."}
+          ) : "Click the map to select a 10 m cell, or draw a polygon (P) or a box with the toolbar."}
           {p.modelRead.length > 0 && (
             <div data-testid="model-read" style={{ marginTop: 4 }}>
               {p.modelRead.map((l, i) => <div key={i}>{l}</div>)}
@@ -151,7 +157,7 @@ export function LabelPanel(p: LabelPanelProps) {
 
         {([["2018", "Land cover in 2018", "ASD", "c2018"], ["2024", "Land cover in 2024", "ZXC", "c2024"]] as const).map(([year, title, keys, field]) => (
           <div className="sec" key={year}>
-            <div className="lab" role="heading" aria-level={2}>{title} <span className="kbd-hint">{[...keys].map((k) => <kbd key={k}>{k}</kbd>)}</span>
+            <div className="lab" role="heading" aria-level={2} title={`keys ${[...keys].join(" ")}`}>{title}
               {year === "2018" && (
                 // app/label_app.html 417-419 (`#legend-crib`): the full definitions one click from the class buttons
                 <a className="crib" data-testid="cribsheet-link" href={cribsheetUrl()} target="_blank" rel="noopener"
@@ -195,7 +201,7 @@ export function LabelPanel(p: LabelPanelProps) {
         )}
 
         <div className="sec" style={un ? { opacity: 0.45 } : undefined}>
-          <div className="lab" role="heading" aria-level={2}>Confidence <span className="req" aria-hidden="true">required</span> <span className="kbd-hint"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></span></div>
+          <div className="lab" role="heading" aria-level={2} title="keys 1 2 3">Confidence <span className="req" aria-hidden="true">required</span></div>
           <div className="conf">
             {CONF.map(([v, l, t]) => (
               <button key={v} {...press(d.conf === Number(v))} disabled={un} title={t} data-testid={`conf-${v}`}
@@ -230,41 +236,34 @@ export function LabelPanel(p: LabelPanelProps) {
         <div className="actions">
           <button id="btn-save" data-testid="save" disabled={!ok} onClick={(e) => { p.onSave(); e.currentTarget.blur(); }}>{saveLabel}</button>
         </div>
+        {p.canDelete && (
+          <button className="mini" data-testid="delete-label" style={{ marginTop: 6 }} onClick={(e) => { p.onDelete(); e.currentTarget.blur(); }}
+            title="Delete the selected saved label (asks first)">Delete this label <kbd>Del</kbd></button>
+        )}
         {p.toast && (
           <div id="toast" role="status" aria-live="polite" data-testid="toast"
             style={/^(Not stored|Needs|Nothing|Click)/.test(p.toast) ? { background: "var(--errbg)", color: "var(--err)" } : undefined}>
             <span>{p.toast}</span>
           </div>
         )}
-        <div className="row" style={{ marginTop: 10 }}>
-          <span style={{ fontSize: 12, color: "var(--muted)" }}>Labeller</span>
-          <input className="who" placeholder="name (blank = me)" value={name} onChange={(e) => setName(e.target.value)}
-            onBlur={() => { if (name !== p.expert) p.onExpert(name); }}
-            onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} data-testid="expert" />
-        </div>
-        <div className="row" style={{ marginTop: 6 }}>
-          <button className="mini" data-testid="draw-polygon" onClick={(e) => { p.onDraw(); e.currentTarget.blur(); }}
-            title="Draw a polygon on the map and label it like a cell (P)">{p.drawing != null ? "Cancel polygon" : "Draw polygon"} <kbd>P</kbd></button>
-          <button className="mini" data-testid="draw-box" onClick={(e) => { p.onBox(); e.currentTarget.blur(); }}
-            title="Draw a box on the map and label every 10 m cell in it as one label (the toolbar's box tool)">{p.boxing ? "Cancel box" : "Draw box"}</button>
-          <button className="mini" data-testid="delete-label" disabled={!p.canDelete} onClick={(e) => { p.onDelete(); e.currentTarget.blur(); }}
-            title="Delete the selected saved label (asks first)">Delete label <kbd>Del</kbd></button>
-        </div>
-        <div className="row" style={{ marginTop: 6 }}>
-          <button className="mini" onClick={p.onExport} disabled={p.savedCount === 0} data-testid="export">Export CSV</button>
-          <button className="mini" onClick={() => fileRef.current?.click()}>Import CSV</button>
-          <button className="mini" onClick={p.onExportGeo} disabled={p.savedCount === 0} data-testid="export-geojson"
-            title="Saved polygon labels as GeoJSON (EPSG:4326)">Polygons GeoJSON</button>
-          <button className="mini" onClick={p.onExportPoints} disabled={p.savedCount === 0} data-testid="export-points"
-            title="Saved point samples (single 10 m cell labels) as GeoJSON points at the cell centre (EPSG:4326), with the cell's UTM grid position">Points GeoJSON</button>
-          <button className="mini" onClick={p.onExportCells} disabled={p.savedCount === 0} data-testid="export-cells"
-            title="Every labelled 10 m cell, with the model's read where a patch map is loaded: the file src/build_hard_negatives.py --cells reads">Cells CSV</button>
-          <input ref={fileRef} type="file" accept=".csv,text/csv" hidden data-testid="import-file"
-            onChange={(e) => { const f = e.target.files?.[0]; if (f) p.onImport(f); e.target.value = ""; }} />
-        </div>
-        <div className="legend" style={{ marginTop: 8 }} aria-label="transition colours">
-          {TRANSITION_LEGEND.map(([t, c]) => <span key={t}><i style={{ background: `rgb(${c.join(",")})` }} />{t.replace(" -> ", "→")}</span>)}
-        </div>
+        <details className="lp-files" data-testid="files">
+          <summary data-testid="files-menu">Export, import and label colours</summary>
+          <div className="row" style={{ marginTop: 6, flexWrap: "wrap" }}>
+            <button className="mini" onClick={p.onExport} disabled={p.savedCount === 0} data-testid="export">Export CSV</button>
+            <button className="mini" onClick={() => fileRef.current?.click()}>Import CSV</button>
+            <button className="mini" onClick={p.onExportGeo} disabled={p.savedCount === 0} data-testid="export-geojson"
+              title="Saved polygon labels as GeoJSON (EPSG:4326)">Polygons GeoJSON</button>
+            <button className="mini" onClick={p.onExportPoints} disabled={p.savedCount === 0} data-testid="export-points"
+              title="Saved point samples (single 10 m cell labels) as GeoJSON points at the cell centre (EPSG:4326), with the cell's UTM grid position">Points GeoJSON</button>
+            <button className="mini" onClick={p.onExportCells} disabled={p.savedCount === 0} data-testid="export-cells"
+              title="Every labelled 10 m cell, with the model's read where a patch map is loaded: the file src/build_hard_negatives.py --cells reads">Cells CSV</button>
+            <input ref={fileRef} type="file" accept=".csv,text/csv" hidden data-testid="import-file"
+              onChange={(e) => { const f = e.target.files?.[0]; if (f) p.onImport(f); e.target.value = ""; }} />
+          </div>
+          <div className="legend" style={{ marginTop: 8 }} aria-label="saved label colours">
+            {TRANSITION_LEGEND.map(([t, c]) => <span key={t}><i style={{ background: `rgb(${c.join(",")})` }} />{t.replace(" -> ", "→")}</span>)}
+          </div>
+        </details>
       </div>
     </div>
   );
