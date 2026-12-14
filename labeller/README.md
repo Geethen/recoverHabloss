@@ -172,7 +172,7 @@ The **Map controls** card (top, left of the labelling panel) is the deployed app
 * **Esri Wayback**: the release list, the *only releases with new imagery here* filter (on by default),
   the capture-date read-out (two probe waves, dated rows only, band nearest the working zoom; `no dated
   survey` is an answer, not a failure), the swipe split snapped to 2018 and 2024 in two passes, and the
-  swipe's two date labels in one row at the top (left of x = 396 px here, clear of the Embeddings panel).
+  swipe's two date labels in one row at the top (left of x = 396 px here, clear of the left panel).
   Turning it on opens the swipe at the two endpoints. With no cell selected it reads the map centre.
 * **Earth Engine**: the app's `EE_PRESETS` / `EE_LAYERS` (Dynamic World, ESRI land cover, WorldCover,
   Hansen, JRC, GHSL, Open Buildings, terrain), every layer with its end year and a legend. The token comes
@@ -391,7 +391,11 @@ here). `Backspace` stays "back to the previous cell" outside polygon drawing, as
   app). `label.css` now carries the whole of `app/app.css`'s dark token block; `theme/theme.ts` is
   `applyTheme` from `app.js` plus the `dark` class Chakra's own controls key off. It applies to all three
   panels, the toolbar, the box bar and the notices.
-* **Left panel.** Same card as the right ones. Sections: Location & year, Model map, Mode, *<Mode>* settings,
-  Display & overlay (colormap, result opacity, embeddings underneath), Engine & diagnostics (collapsed by
-  default). Each slider/select/checkbox is a row with its own label and its current value; open/closed is
-  remembered per section. Nothing was removed.
+* **Left panel ("Maps & tools").** Same card as the right ones, in the order of the work. **Model maps** first:
+  the folder chooser (connect, quick selects, other folders; folded into *Open more maps* once a map is open),
+  then Country maps, the patch maps, Display with the one legend, and *Label only these classes*. Then
+  **AlphaEarth embeddings**, one group that is closed until the overlay is on, with the overlay switch in its
+  header (the same switch as Map controls' checkbox, kept in step both ways): Location & year, Mode,
+  *<Mode>* settings, Result display (colormap, result opacity, embeddings underneath), Engine & diagnostics
+  (collapsed) and the data source. Each slider/select/checkbox is a row with its own label and its current
+  value; open/closed is remembered per section.
