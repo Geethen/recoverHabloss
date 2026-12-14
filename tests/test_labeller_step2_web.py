@@ -128,6 +128,10 @@ class Session:
             host = urlparse(msg.location.get("url", "")).hostname or ""
             if host.endswith(TILE_HOSTS + self.extra_hosts):
                 return
+            # the optional country-map tile server (labeller/server/norway_tiles.py) is not started by these tests:
+            # the dev proxy answers 502 for it, and the app goes on without the server's layer list, as designed
+            if "/norway/layers.json" in msg.location.get("url", "") and "502" in msg.text:
+                return
         # deck.gl's TileLayer cancels the in-flight AlphaEarth (source.coop zarr) tile requests when the view
         # moves and the upstream example logs each cancellation with console.error. It is a cancelled
         # third-party tile fetch, not a fault; the signature is exact (AbortError + the tile pruner's frame).
@@ -420,13 +424,13 @@ def test_eox_V_B_layer_order_and_year_less_sources(s):
     # the buttons in the card do the same as the keys
     p.locator("#btn-year-a").click()
     p.wait_for_function("document.querySelector('#base-select').value === 's2c2018'")
-    # a source with no year pair says so
+    # a source with no year pair: V turns the Wayback archive on and shows 2018 there (it used to refuse)
     p.locator("#base-select").select_option("osm")
     p.keyboard.press("v")
-    toast = p.locator("[data-testid=toast]")
-    toast.wait_for(timeout=5000)
-    assert "no year pair" in toast.inner_text() and "OpenStreetMap" in toast.inner_text()
-    assert p.evaluate("document.querySelector('#base-select').value") == "osm"
+    p.wait_for_function("document.getElementById('wb-on').checked", timeout=30000)
+    assert p.evaluate("getComputedStyle(document.getElementById('wb-select')).display") != "none"   # its controls appear
+    p.locator("#wb-on").uncheck(force=True)
+    assert p.evaluate("getComputedStyle(document.getElementById('wb-select').parentElement).display") == "none"
     # the raster stack sits BELOW the deck layers: every base-*, the archive slot and `labels` come before the
     # first deck (custom) layer, which is the embeddings, placed just under the deck-floor sentinel; every
     # other deck layer is above the sentinel
@@ -465,11 +469,13 @@ def test_eox_V_B_layer_order_and_year_less_sources(s):
 
 
 def test_defaults_change_mode_and_imagery_basemap(s):
-    """The app opens in Change mode on Esri World Imagery (it was Similarity on the Carto dark map); Carto's
-    boundaries and labels are hidden over imagery and come back with the 'Dark map' option."""
+    """The app opens on plain Esri World Imagery: RGB mode with the AlphaEarth overlay OFF (it was Change mode with the
+    overlay on, which covered the imagery and silently masked drawn shapes); Carto's boundaries and labels are hidden
+    over imagery and come back with the 'Dark map' option."""
     p = s.page
-    assert p.evaluate("document.querySelector('[data-testid=control-side] [data-state=checked]').textContent") == "Change"
-    assert p.evaluate("window.__labellerBench.mode") == "change"
+    assert p.evaluate("document.querySelector('[data-testid=control-side] [data-state=checked]').textContent") == "RGB"
+    assert p.evaluate("window.__labellerBench.mode") == "rgb"
+    assert not p.locator("#ov-embed").is_checked()
     assert p.locator("#base-select").input_value() == "esri"
     vis = p.evaluate("(() => { const m = window.__labellerMap; return { esri: m.getLayoutProperty('base-esri', 'visibility'), osm: m.getLayoutProperty('base-osm', 'visibility'), b: m.getLayoutProperty('boundary_country_outline', 'visibility') }; })()")
     assert vis == {"esri": "visible", "osm": "none", "b": "none"}, vis
@@ -874,6 +880,7 @@ def test_point_tool_labels_cells_inside_a_polygon_and_stays_on(s):
     p.evaluate("window.__labellerMap.jumpTo({ zoom: 12 })")
     p.wait_for_function("window.__labellerDeck.find(l => l.id === 'saved-points')?.visible === true")
     with p.expect_download() as dl:
+        p.evaluate("document.querySelector('[data-testid=files]').open = true")   # the export buttons sit in a closed menu
         p.locator("[data-testid=export-points]").click()
     gj = json.loads(Path(dl.value.path()).read_text())
     assert [f["geometry"]["type"] for f in gj["features"]] == ["Point", "Point"]

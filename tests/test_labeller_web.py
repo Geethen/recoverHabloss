@@ -101,7 +101,7 @@ class Session:
         self.errors: list[str] = []
         self.ctx = browser.new_context(viewport={"width": 1500, "height": 900}, accept_downloads=True)
         self.page = self.ctx.new_page()
-        self.page.on("pageerror", lambda e: self.errors.append(f"pageerror: {e}"))
+        self.page.on("pageerror", lambda e: self.errors.append(f"pageerror: {e} @ {(getattr(e, 'stack', '') or '')[:300]}"))
         self.page.on("console", self._console)
         self.page.goto(url)
         self.page.wait_for_function("document.querySelector('[data-testid=backend]')?.textContent.includes('CPU')",
@@ -140,6 +140,8 @@ class Session:
 
     def export(self, path: Path) -> list[dict]:
         with self.page.expect_download() as dl:
+            # the export buttons sit in a menu that starts closed (a click would close an open one)
+            self.page.evaluate("document.querySelector('[data-testid=files]').open = true")
             self.page.locator("[data-testid=export]").click()
         dl.value.save_as(str(path))
         return list(csv.DictReader(io.StringIO(path.read_text())))
@@ -158,6 +160,9 @@ def test_labeller_end_to_end(server, browser, tmp_path):
     p = s.page
     # 1. similarity runs (CPU backend asserted in Session; WebGPU really is off)
     assert p.evaluate("navigator.gpu ? navigator.gpu.requestAdapter().then(a => a === null) : true")
+    # the AlphaEarth overlay and Change mode are opt-in now (plain imagery first): turn both on
+    p.locator("#ov-embed").check(force=True)
+    p.get_by_text("Change", exact=True).first.click()
     # (the Engine & diagnostics section is collapsed by default, so read its status line by textContent; the default
     # Change mode has its task before the tiles, so each tile runs as it loads and the line says that, not 'Last pass')
     p.wait_for_function("/Last pass|as they loaded/.test(document.querySelector('[data-testid=engine-status]')?.textContent || '')", timeout=180000)

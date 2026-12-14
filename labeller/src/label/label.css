@@ -227,7 +227,8 @@
 .lp-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 14px 18px 4px; }
 .lp-foot { flex: 0 0 auto; padding: 0 18px 14px; }
 .lp button, .lp textarea, .lp input { font-family: inherit; }
-.lp .cellbox { font-size: 12.5px; color: var(--muted); line-height: 1.4; word-break: break-all; }
+.lp .cellbox { font-size: 12.5px; color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
+.lp .cellbox #cell-id, .lp .cellbox [data-testid=cell-id] { word-break: break-all; }
 .lp .cellbox b { color: var(--ink); font-weight: 500; font-variant-numeric: tabular-nums; }
 .lp .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .lp .mini { border: 1px solid var(--line-strong); background: var(--control); color: var(--ink);
@@ -332,3 +333,8 @@
 /* the class-definitions link beside "Land cover in 2018" (app/app.css 710-714: `details.legend summary .crib`) */
 .lab .crib { float: right; font-size: 12px; font-weight: 500; color: var(--accent); text-decoration: none; }
 .lab .crib:hover { text-decoration: underline; }
+
+/* the rarely used file actions and the saved-label colours, one click away instead of always open */
+.lp .lp-files { margin-top: 8px; font-size: 12px; }
+.lp .lp-files > summary { cursor: pointer; color: var(--muted); list-style: revert; }
+.lp .lp-files[open] > summary { color: var(--ink); }

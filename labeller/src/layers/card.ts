@@ -75,13 +75,13 @@ export const CARD_HTML = `
           <div class="row">
             <select id="base-select" aria-label="Basemap">
               <option value="esri" selected>Esri World Imagery</option>
-              <option value="carto">Dark map (the example's own style)</option>
+              <option value="carto">Dark map</option>
               <option value="esri-labels">Esri imagery + place labels</option>
               <optgroup label="Sentinel-2 cloudless (10 m)" id="base-eox"></optgroup>
               <option value="osm">OpenStreetMap</option>
             </select>
           </div>
-          <label><input type="checkbox" id="ov-embed" checked>
+          <label><input type="checkbox" id="ov-embed">
             <span>AlphaEarth embedding overlay — <b>Space</b> hides every layer but the basemap</span></label>
           <div id="nor-box" style="display:none" data-testid="norway-map">
             <label><input type="checkbox" id="nor-on">

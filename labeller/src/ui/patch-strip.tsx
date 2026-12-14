@@ -52,7 +52,7 @@ export function PatchStrip({ patches, current, onGo }: { patches: StripPatch[]; 
   };
 
   return (
-    <div id="strip" ref={ref} role="toolbar" aria-label="Patches (H_p13a05 maps)" data-testid="strip"
+    <div id="strip" ref={ref} role="toolbar" aria-label="Patches" data-testid="strip"
       onClick={(e) => { const dot = (e.target as HTMLElement).closest(".dot") as HTMLElement | null; if (dot) onGo(Number(dot.dataset.i)); }}
       onKeyDown={onKeyDown}>
       {patches.map((p, i) => {

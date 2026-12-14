@@ -1,32 +1,15 @@
-import { Box, Text } from "@chakra-ui/react";
+import { Box } from "@chakra-ui/react";
 
 /**
- * Notice explaining why no data is shown when zoomed out past the layer's
- * `minZoom`, in the middle of the page.
+ * Why the AlphaEarth overlay is blank when zoomed out: a slim pill at the top of the map, out of the way of the map
+ * centre and of clicks (it is shown only while the overlay is on).
  */
 export function ZoomNotice() {
   return (
-    <Box
-      position="absolute"
-      top="50%"
-      left="50%"
-      transform="translate(-50%, -50%)"
-      width="max-content"
-      maxWidth="min(300px, calc(100% - 40px))"
-      bg="var(--surface)"
-      textAlign="center"
-      px="4"
-      py="3"
-      borderRadius="md"
-      boxShadow="md"
-    >
-      <Text fontWeight="semibold" color="var(--ink)">
-        Zoom in to see the data
-      </Text>
-      <Text fontSize="xs" color="var(--muted)">
-        Data does not have multiscales, so we prevent it from loading when
-        zoomed out too far.
-      </Text>
+    <Box position="absolute" top="64px" left="50%" transform="translateX(-50%)" pointerEvents="none" zIndex={2}
+      bg="var(--surface)" color="var(--muted)" fontSize="xs" px="3" py="1" borderRadius="full" boxShadow="sm"
+      data-testid="zoom-notice">
+      AlphaEarth overlay: zoom in to see it
     </Box>
   );
 }

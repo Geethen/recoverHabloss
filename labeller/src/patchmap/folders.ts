@@ -30,10 +30,10 @@ export interface QuickFolder { folder: string; label: string; note: string; miss
 /** The quick selections: the two country maps and the 100 patch maps of the model that made them, and the
  *  first model's patch maps for comparison. */
 export const QUICK_FOLDERS: QuickFolder[] = [
-  { folder: "engine_norway_XPc2rNo_c2", label: "Norway country map", note: "XPc2rNo_c2, the current model" },
-  { folder: "engine_za_XPc2rNo_c2", label: "South Africa country map", note: "XPc2rNo_c2, the current model" },
-  { folder: "nature4_20261211_014612_20261118b_XPc2rNo_c2_s0", label: "100 patches, current model", note: "XPc2rNo_c2, the model of the country maps" },
-  { folder: "nature4_20261120_000419_20261118b_H_p13a05_s0", label: "100 patches, first model", note: "H_p13a05; not on the drive at the moment", missing: true },
+  { folder: "engine_norway_XPc2rNo_c2", label: "Norway country map", note: "current model" },
+  { folder: "engine_za_XPc2rNo_c2", label: "South Africa country map", note: "current model" },
+  { folder: "nature4_20261211_014612_20261118b_XPc2rNo_c2_s0", label: "100 patches", note: "current model (XPc2rNo_c2)" },
+  { folder: "nature4_20261120_000419_20261118b_H_p13a05_s0", label: "100 patches", note: "H_p13a05; not on the drive at the moment", missing: true },
 ];
 
 type DirHandle = FileSystemDirectoryHandle & {

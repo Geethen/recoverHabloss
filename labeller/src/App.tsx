@@ -173,7 +173,7 @@ export default function App() {
     DEFAULT_LOCATION.zoom < MIN_ZOOM,
   );
 
-  const [mode, setMode] = useState<Mode>("change");
+  const [mode, setMode] = useState<Mode>("rgb");   // the overlay starts off: plain imagery first
   // Which ONNX Runtime execution provider this browser gets; `null` until known
   const [backend, setBackend] = useState<Backend | null>(null);
   const [colormapName, setColormapName] =
@@ -626,7 +626,7 @@ export default function App() {
     draft: Draft; yearIdx: number; expert: string; help: boolean; patch: PatchMap | null }>(null!);
   const imagery = useRef<ImageryApi | null>(null);
   const [layersReady, setLayersReady] = useState(false);
-  const [showEmbedding, setShowEmbedding] = useState(true);
+  const [showEmbedding, setShowEmbedding] = useState(false);
   const compareOverlay = useRef<MapLibreOverlay | null>(null);
   const makeLayersRef = useRef<(zarr: boolean) => unknown[]>(() => []);
   // ── the patch picker's state ──
@@ -1180,7 +1180,8 @@ export default function App() {
   const commitRing = useCallback(async (ring: LonLat[], what: "polygon" | "box"): Promise<boolean> => {
     // classifier / clusters / change mode label only what the overlay shows (or the picked clusters), so the shape is merely
     // scanned and may be much larger
-    const modeMasked = mode === "classifier" || mode === "clusters" || mode === "change";
+    // only while the overlay is on: a mask from a layer that is not on screen would label what nobody can see
+    const modeMasked = showEmbedding && (mode === "classifier" || mode === "clusters" || mode === "change");
     const masked = modeMasked || classOn.length > 0;
     const cap = masked ? MAX_SCAN_CELLS : MAX_POLY_CELLS;
     const pc = polygonCells(ring, cap);
@@ -1217,7 +1218,7 @@ export default function App() {
     if (pc.crossesSeam) flash(`The ${what} crosses a UTM zone seam: its cells are clipped to zone ${pc.epsg % 100} (EPSG:${pc.epsg}). ${note}`);
     else if (note) flash(note);
     return true;
-  }, [flash, showPoly, mode, modelMask, probabilityThreshold, segSel, changeThreshold, classOn, classMask]);
+  }, [flash, showPoly, mode, modelMask, probabilityThreshold, segSel, changeThreshold, classOn, classMask, showEmbedding]);
   const finishDraw = useCallback(() => {
     const bx = live.current.box;
     if (bx) { void commitRing(boxRing(bx), "box"); return; }
@@ -1226,7 +1227,8 @@ export default function App() {
     if (verts.length < 3) { flash("A polygon needs at least 3 vertices."); return; }
     void commitRing([...verts, verts[0]!], "polygon");
   }, [flash, commitRing]);
-  const boxCap = mode === "classifier" || mode === "clusters" || mode === "change" || classOn.length > 0 ? MAX_SCAN_CELLS : MAX_POLY_CELLS;
+  const modeMasks = showEmbedding && (mode === "classifier" || mode === "clusters" || mode === "change");
+  const boxCap = modeMasks || classOn.length > 0 ? MAX_SCAN_CELLS : MAX_POLY_CELLS;
   const boxCells = useMemo(() => (box ? polygonCells(boxRing(box), boxCap) : null), [box, boxCap]);
 
   /** Delete the selected saved label, after a confirm. Cell or polygon. */
@@ -1293,6 +1295,11 @@ export default function App() {
         });
         const runs = new Set(found.map((m) => m.run)).size;
         notes.push(`${new Set(found.map((m) => m.patch)).size} patch maps from ${runs} run folder${runs > 1 ? "s" : ""}`);
+        // nothing shown yet and no country map in this pick: open the first patch rather than asking for a pick
+        if (!shownPatchName.current && !looksLikeMosaic(files)) {
+          const first = [...found].sort((a, b) => a.patch.localeCompare(b.patch) || a.block.localeCompare(b.block))[0];
+          if (first) void pickPatchRef.current?.(first);
+        }
       }
       if (!notes.length) { setPatchIndexErr("no maps there: pick run folders (nature4_…, patch maps) or engine folders (engine_…, country maps)"); return; }
       setPatchIndexErr(null);
@@ -1301,6 +1308,7 @@ export default function App() {
   }, [flash]);
   const patchToken = useRef(0);
   const shownPatchName = useRef<string | null>(null);
+  const pickPatchRef = useRef<((e: IndexEntry | null) => Promise<void>) | null>(null);
   const pickPatch = useCallback(async (entry: IndexEntry | null) => {
     dropTools();
     const token = ++patchToken.current;
@@ -1327,6 +1335,7 @@ export default function App() {
       setPatchStatus(`Could not load ${entry.patch}: ${(err as Error).message}`);
     }
   }, []);
+  pickPatchRef.current = pickPatch;
   // ── step 3: the patch strip (ui/patch-strip.tsx) ──
   // one dot per patch (the seed block stays the picker's choice); `done` = a saved label inside its bbox
   const stripPatches = useMemo<(StripPatch & { entry: IndexEntry })[]>(() => {
@@ -1795,12 +1804,12 @@ export default function App() {
           onDeviceInitialized={setDevice}
         />
       </MaplibreMap>
-      {belowMinZoom && <ZoomNotice />}
+      {belowMinZoom && showEmbedding && !layersHidden && <ZoomNotice />}
       <DrawToolbar tool={draw ? "polygon" : box ? "box" : pointTool ? "point" : "hand"} onTool={setTool}
         labelsHidden={labelsHidden} onToggleLabels={() => setLabelsHidden((h) => !h)} />
       {box && boxCells && mapRef.current && (
         <BoxTool map={mapRef.current} box={box} onBox={setBox} count={boxCells.count} areaHa={boxCells.areaM2 / 1e4}
-          tooBig={boxCells.tooBig} limit={boxCap} masked={mode === "classifier" || mode === "clusters" || mode === "change" || classOn.length > 0} crossesSeam={boxCells.crossesSeam} onCommit={finishDraw} onCancel={cancelDraw} />
+          tooBig={boxCells.tooBig} limit={boxCap} masked={modeMasks || classOn.length > 0} crossesSeam={boxCells.crossesSeam} onCommit={finishDraw} onCancel={cancelDraw} />
       )}
       {layersHidden && (
         <div id="hidden-pill" role="status" data-testid="hidden-pill" title="Click, or press Space, to bring the layers back"
@@ -1838,7 +1847,7 @@ export default function App() {
           savedCount={Object.keys(labels).length}
           toast={toast}
           expert={expert}
-          yearShown={YEAR_ORIGIN + yearIdx}
+          yearShown={showEmbedding && mode !== "change" ? YEAR_ORIGIN + yearIdx : null}
           onExpert={switchExpert}
           onPick={pick}
           onFlag={toggleFlag}
@@ -1917,7 +1926,7 @@ export default function App() {
     </div>
       {stripPatches.length > 0 && <PatchStrip patches={stripPatches} current={stripCurrent} onGo={goPatch} />}
       {stripPatches.length > 0 && <div id="counts" data-testid="counts">
-        {`${stripPatches.length} patches · ${stripPatches.filter((p) => p.labels > 0).length} with labels · `
+        {`${stripPatches.length} patch${stripPatches.length === 1 ? "" : "es"} · ${stripPatches.filter((p) => p.labels > 0).length} with labels · `
           + `${stripPatches.filter((p) => p.checked).length} checked`}
         <button className="mini" data-testid="mark-checked" disabled={stripCurrent < 0}
           onClick={(e) => { toggleChecked(); e.currentTarget.blur(); }}

@@ -235,3 +235,6 @@
   /* The V/B furniture (year pill, the swipe's second map, divider, date labels) is NOT here: Space leaves the
      V/B imagery alone. */
   html.layers-hidden #ee-legend-box { display: none !important; }
+
+/* Wayback: only the master switch until the archive is on; its dates, swipe and opacity then appear */
+#b-wayback:not(.wb-is-on) > :not(.master) { display: none; }
