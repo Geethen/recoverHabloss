@@ -93,7 +93,7 @@ export function PatchPicker(p: PatchPickerProps) {
           </Button>
           {!p.index?.length && (
             <Text fontSize="xs" color="var(--muted)">
-              Pick a run folder on the project drive: …\155069_habloss\Geethen\recoverHabloss\data\inference\nature4_…_s0.
+              Pick a folder under …\155069_habloss\Geethen\recoverHabloss\data\inference on the project drive: a run folder (nature4_…_s0) for its patch maps, or an engine folder (engine_…) for a country map.
               The maps are read from there and nothing is uploaded. Picking data\inference itself also works, but the
               browser lists every file under it first.
             </Text>

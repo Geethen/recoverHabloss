@@ -78,6 +78,7 @@ import { PatchStrip } from "./ui/patch-strip.js";
 import type { IndexEntry, PatchMap } from "./patchmap/load.js";
 import { classAt, classAtUtmCell, fetchIndex, loadPatch, loadProbs, NODATA, PROB_SCALE } from "./patchmap/load.js";
 import { indexFromFiles } from "./patchmap/local.js";
+import { looksLikeMosaic, openLocalMosaic } from "./layers/local-mosaic.js";
 /** The served run's block label (server/maps.mjs RUN_RE); comparison runs carry their own labels. */
 const SERVED_BLOCK = "s0";
 /** The block a "differs from" comparison reads against, or null for the served block itself. */
@@ -1213,8 +1214,20 @@ export default function App() {
   }, []);
   const pickMapFolder = useCallback(async (files: File[]) => {
     try {
+      // an inference-engine folder (engine_<region>_<model>) is one country-scale mosaic, not patch maps: it is
+      // drawn tile by tile in the country-map box of the layer controls (layers/local-mosaic.ts)
+      if (looksLikeMosaic(files)) {
+        if (!imagery.current) { setPatchIndexErr("the layer controls are still loading; pick the folder again in a moment"); return; }
+        const layers = await openLocalMosaic(files);
+        imagery.current.setLocalMosaic(layers);
+        setPatchIndexErr(null);
+        const [w, s, e, n] = layers[0]!.bounds;
+        mapRef.current?.fitBounds([[w, s], [e, n]], { padding: { top: 40, bottom: 40, left: 400, right: 440 }, duration: 0 });
+        flash(`Country map ${layers[0]!.name}: ${layers.map((l) => l.id).join(", ")}. It is under Basemap & overlays; zoom in to label.`);
+        return;
+      }
       const found = await indexFromFiles(files);
-      if (!found.length) { setPatchIndexErr("no nine-class maps (*_nature4_nine.tif with its .qml) in that folder"); return; }
+      if (!found.length) { setPatchIndexErr("no maps in that folder: pick a run folder (nature4_…, patch maps) or an engine folder (engine_…, a country map)"); return; }
       setPatchIndexErr(null);
       // a second pick adds runs; the same run picked again replaces its entries
       setPatchIndex((prev) => {
@@ -1222,7 +1235,7 @@ export default function App() {
         return [...(prev ?? []).filter((m) => !runs.has(m.run)), ...found];
       });
     } catch (e) { setPatchIndexErr((e as Error).message); }
-  }, []);
+  }, [flash]);
   const patchToken = useRef(0);
   const shownPatchName = useRef<string | null>(null);
   const pickPatch = useCallback(async (entry: IndexEntry | null) => {

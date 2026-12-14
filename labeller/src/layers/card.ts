@@ -85,7 +85,7 @@ export const CARD_HTML = `
             <span>AlphaEarth embedding overlay — <b>Space</b> hides every layer but the basemap</span></label>
           <div id="nor-box" style="display:none" data-testid="norway-map">
             <label><input type="checkbox" id="nor-on">
-              <span>Norway classification map <span id="nor-name" class="note" style="display:inline"></span></span></label>
+              <span>Country classification map <span id="nor-name" class="note" style="display:inline"></span></span></label>
             <div class="row">
               <select id="nor-layer" aria-label="Norway map product" style="flex:1"></select>
               <input type="range" id="nor-op" min="0.1" max="1" step="0.05" value="0.7" aria-label="Norway map opacity"
