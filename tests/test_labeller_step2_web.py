@@ -496,7 +496,9 @@ def test_space_hides_every_layer_but_the_basemap(s):
     p.wait_for_function("window.__labellerImagery.debug().hidden === true")
     assert vis() == {"esri": "visible", "labels": "none"}                      # the basemap stays, the place labels go
     assert p.locator("[data-testid=hidden-pill]").inner_text().startswith("layers hidden")
-    assert not [l for l in p.evaluate("window.__labellerDeck") if l["visible"]]
+    # every deck layer goes but the saved labels: only the eye / L hides those
+    LABEL_LAYERS = {"saved-points", "saved-casing", "saved-cells", "saved-polys", "saved-poly-masks"}
+    assert {l["id"] for l in p.evaluate("window.__labellerDeck") if l["visible"]} == LABEL_LAYERS
     p.keyboard.press(" ")
     p.wait_for_function("window.__labellerImagery.debug().hidden === false")
     assert vis() == {"esri": "visible", "labels": "visible"}                   # exactly what was there
@@ -578,6 +580,97 @@ def test_drawing_toolbar_esc_and_the_box_label_is_a_polygon_label(s):
     # the stored geometry is a 4-vertex ring and its cells are the ones the panel announced
     n = int(re.search(r"([\d,]+) 10 m cells", p.locator(".lp .cellbox").inner_text()).group(1).replace(",", ""))
     assert n > 100
+
+
+def test_the_label_form_waits_while_a_box_or_polygon_is_open(s):
+    p = s.page
+    t = lambda tid: p.locator(f"[data-testid={tid}]")
+    p.mouse.click(600, 500)                                      # a cell, with a 2018 class picked
+    p.keyboard.press("a")
+    picked = t("transition").inner_text()
+    assert t("panel-locked").count() == 0 and t("label-form").get_attribute("disabled") is None
+    t("tool-box").click()
+    assert t("panel-locked").count() == 1 and t("label-form").get_attribute("disabled") is not None
+    assert t("save").is_disabled() and t("save").inner_text() == "Label these cells first"
+    assert t("class-2018-Cropland").is_disabled()
+    p.keyboard.press("s")                                        # the keys are held too, and say why
+    assert t("transition").inner_text() == picked and "Label these cells first" in t("toast").inner_text()
+    p.keyboard.press("Escape")
+    assert t("panel-locked").count() == 0 and not t("class-2018-Cropland").is_disabled()
+    p.keyboard.press("p")
+    assert t("panel-locked").count() == 1 and t("save").inner_text() == "Close the polygon first"
+    p.keyboard.press("Escape")
+    assert t("panel-locked").count() == 0
+
+
+def test_paint_tool_paints_erases_sizes_and_labels_exactly_the_painted_cells(s):
+    p = s.page
+    t = lambda tid: p.locator(f"[data-testid={tid}]")
+    # the paint is redrawn once a frame: wait for the count rather than read it at once
+    count_is = lambda n: p.wait_for_function(f"document.querySelector('[data-testid=paint-count]')?.textContent.startsWith('{n} cells')", timeout=3000)
+    tif = _mapspec("cov_p0026")
+    s.pick_patch("cov_p0026")
+    with rasterio.open(tif) as r:
+        h, w = r.height, r.width
+    cx = _cell_lonlat(tif, h // 2, w // 2)
+    p.evaluate("([lon, lat]) => window.__labellerMap.jumpTo({ center: [lon, lat], zoom: 17 })", list(cx))
+    s.wait_idle(800)
+    t("tool-paint").click()
+    assert p.evaluate("document.querySelector('#draw-tools button.on').dataset.tool") == "paint"
+    assert t("panel-locked").count() == 0                        # nothing painted yet: nothing to wait for
+    # brush size: Ctrl+= / Ctrl+- step it and the page itself is not zoomed
+    zoom0 = p.evaluate("[window.devicePixelRatio, window.visualViewport.scale]")
+    b0 = t("brush-size").inner_text()
+    p.keyboard.press("Control+Equal")
+    assert t("brush-size").inner_text() != b0
+    for _ in range(12):
+        p.keyboard.press("Control+Minus")
+    assert t("brush-size").inner_text().startswith("1 cell ")
+    assert p.evaluate("[window.devicePixelRatio, window.visualViewport.scale]") == zoom0
+    # a 1-cell brush: a click paints exactly the 10 m cell of the label grid under it (the patch map's own pixel)
+    want = set()
+    with rasterio.open(tif) as r:
+        for dr, dc in [(0, 0), (0, 1), (2, 3)]:
+            row, col = h // 2 + dr, w // 2 + dc
+            x, y = r.transform * (col + 0.5, row + 0.5)
+            want.add((int(y // 10), int(x // 10)))
+            s.click_lonlat(*_cell_lonlat(tif, row, col))
+    count_is(3)
+    assert t("panel-locked").count() == 1 and t("save").is_disabled()
+    # a right-drag erases, Backspace undoes it
+    x, y = s.screen(*_cell_lonlat(tif, h // 2 + 2, w // 2 + 3))
+    p.mouse.move(x, y); p.mouse.down(button="right"); p.mouse.move(x + 2, y + 1); p.mouse.up(button="right")
+    count_is(2)
+    p.keyboard.press("Backspace")
+    count_is(3)
+    s.shot("s2_paint_1_painted.png")
+    # Enter: exactly those cells are the selection, the form unlocks, and the label stores them as its cell mask
+    p.keyboard.press("Enter")
+    p.wait_for_function("document.querySelector('[data-testid=cell-id]')?.textContent === 'new polygon'")
+    assert t("panel-locked").count() == 0
+    assert "3 10 m cells" in p.locator(".lp .cellbox").inner_text()
+    assert p.evaluate("document.querySelector('#draw-tools button.on').dataset.tool") == "paint"   # stays on, empty
+    for k in ("a", "z", "3", "Enter"):
+        p.keyboard.press(k)
+    p.wait_for_function("document.querySelector('[data-testid=saved-count]').textContent.startsWith('1 ')")
+    rec = next(iter(s.labels().values()))
+    got = set()
+    for grp in rec["cell_mask"].split(";"):
+        row, cols = grp.split(":")
+        for part in cols.split(","):
+            a, _, b = part.partition("-")
+            for c in range(int(a), int(b or a) + 1):
+                got.add((int(row), c))
+    assert got == want and int(rec["epsg"]) == 32612
+    # a drag paints a stroke with no gaps; Esc ends the tool and drops what was not labelled
+    p.keyboard.press("Control+Equal"); p.keyboard.press("Control+Equal")
+    p.mouse.move(520, 600); p.mouse.down(); p.mouse.move(700, 640, steps=3); p.mouse.up()
+    time.sleep(0.3)
+    n = int(t("paint-count").inner_text().split()[0].replace(",", ""))
+    assert n > 30
+    p.keyboard.press("Escape")
+    assert t("paint-bar").count() == 0 and "dropped" in t("toast").inner_text()
+    assert p.evaluate("window.__labellerMap.dragPan.isEnabled()")
 
 
 def test_theme_toggle_is_remembered(s):

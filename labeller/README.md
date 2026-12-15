@@ -364,7 +364,7 @@ here). `Backspace` stays "back to the previous cell" outside polygon drawing, as
 
 * **Opens in Change mode** (it was Similarity) **on Esri World Imagery** (it was the Carto dark map).
 * **Toolbar** (top right of the map, just left of the Map controls card; it follows the two right-hand panels'
-  widths through `--rpanel-w` / `--ctrl-w` in `layers/layers.css`): hand, polygon, box, in the manner of Earth
+  widths through `--rpanel-w` / `--ctrl-w` in `layers/layers.css`): hand, point, polygon, box, paint, in the manner of Earth
   Engine's drawing tools. Exactly one is active; `Esc` returns to the hand. `P` and the panel's *Draw polygon*
   button go through the same state (`setTool` in `App.tsx`), so they cannot disagree with the toolbar.
 * **Box tool.** A rectangle starting at 40% of the map's width and height, centred in the free space between the
@@ -379,8 +379,23 @@ here). `Backspace` stays "back to the previous cell" outside polygon drawing, as
   (a stored run list per label, its CSV column, and the three exporters reading it), and the mask itself is a
   per-pixel GPU output on the AlphaEarth grid, which would have to be sampled at each UTM cell centre. The
   polygon path has no such filter either, so nothing was mirrored.
-* **Space** hides every layer but the basemap imagery: the embedding overlay, the model map, saved cell and
-  polygon fills, the selection and drawing outlines, Wayback and its swipe, Earth Engine and its legend, place
+* **Paint tool** (the brush, `ui/paint-tool.tsx`). Hold the left button to paint 10 m cells, the right to erase,
+  the middle to pan (MapLibre's drag-pan and drag-rotate are off while it is on; the wheel zooms). `Ctrl+=` /
+  `Ctrl+-` (or the bar's − / +) step the round brush through 1-81 cells across (stored in `labeller:brush`; the
+  browser's own zoom is kept off those keys while the tool is on), `Backspace` undoes a stroke. Cells are on the
+  label grid of the first dab's UTM zone (`utmEpsg`, the cell rule `s2Cell` uses), so they are the patch map's
+  own pixels. *Label these cells* / `Enter` makes **exactly** the painted cells the selection: a polygon label
+  whose ring is their bounding rectangle and whose `cell_mask` is the painted cells, the same record a box drawn
+  in Clusters mode saves, so every exporter already reads it. No mode or class mask narrows paint. The tool stays
+  on, empty, for the next patch; `Esc` ends it and drops anything not yet labelled.
+* **The label form waits while a shape is open.** A box, a polygon being drawn, or paint not yet labelled has no
+  selection to take classes, so the class, flag, confidence, notes and Save controls are disabled (one
+  `<fieldset disabled>`) with a note saying what unlocks them, and the class / flag / confidence keys flash the
+  same note instead of editing whatever was selected before.
+* **Saved labels are always drawn**: Space does not hide them, only the eye button / `L` does. They have a dark
+  casing under their coloured outline, since they share the model maps' transition colours.
+* **Space** hides every layer but the basemap imagery and the saved labels: the embedding overlay, the model map,
+  the selection and drawing outlines, Wayback and its swipe, Earth Engine and its legend, place
   labels and the V/B pill. A pill at the bottom says `layers hidden - Space`. A second Space (or a click on the
   pill) restores exactly what was on. A Space *held* for 450 ms or more is a peek, which keeps the old
   hold-to-hide behaviour: the layers return on release. It follows `keys.ts` precedence: not in a text field, not

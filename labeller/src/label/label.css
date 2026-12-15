@@ -358,3 +358,11 @@
   .lp .actions button { padding: 8px 14px; font-size: 14px; }
   #strip { min-height: 32px; padding: 4px 10px; }
 }
+
+/* NEW (labeller): the form waits while a box, a polygon or the paint is open (label-panel.tsx `lockedBy`) */
+.lp .lp-form { border: 0; padding: 0; margin: 0; min-width: 0; }
+.lp .lp-form.locked { opacity: .42; filter: saturate(.4); }
+.lp .lp-form.locked button { cursor: not-allowed; }
+.lp .lock-note { margin-top: 10px; padding: 8px 10px; border-radius: 8px; font-size: 12.5px; line-height: 1.4;
+  background: rgba(255,235,0,.14); border: 1px solid rgba(255,214,0,.55); color: var(--ink); }
+.lp .lock-note kbd { font-size: 11px; }

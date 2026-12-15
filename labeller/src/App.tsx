@@ -41,7 +41,7 @@ import type { Backend } from "./onnx/runtime.js";
 import { backendName, onBackendChange } from "./onnx/runtime.js";
 import { ClassifierNotice } from "./ui/classifier-notice.js";
 import type { S2Cell } from "./label/cell.js";
-import { s2Cell, utmInverse } from "./label/cell.js";
+import { s2Cell, utmEpsg, utmForward, utmInverse } from "./label/cell.js";
 import { transitionRgb } from "./label/classes.js";
 import type { KeyActions } from "./label/keys.js";
 import { useLabelKeys } from "./label/keys.js";
@@ -62,6 +62,8 @@ import type { Theme } from "./theme/theme.js";
 import { currentTheme, setTheme } from "./theme/theme.js";
 import type { Tool } from "./ui/draw-toolbar.js";
 import { DrawToolbar } from "./ui/draw-toolbar.js";
+import type { Paint } from "./ui/paint-tool.js";
+import { BRUSH_MAX, BRUSH_MIN, BRUSH_STORE, clonePaint, emptyPaint, nextBrush, PaintBar, paintRing, paintRuns, strokeSegment } from "./ui/paint-tool.js";
 import type { BoxB } from "./ui/box-tool.js";
 import { BoxTool, boxRing, initialBox } from "./ui/box-tool.js";
 // ── step 2 ──
@@ -495,6 +497,8 @@ export default function App() {
       if (live.current.draw) { addVertex(longitude, latitude); return; }
       // The box tool owns the map: a click outside the box neither selects a cell nor feeds the mode
       if (live.current.box) return;
+      // so does the paint tool (a click is a one-dab stroke, handled by its own pointer listeners)
+      if (live.current.paintOn) return;
       // The point tool: the click is a point sample, nothing else -- the cell under it even inside a saved
       // polygon (no Alt needed), and no Similarity query or Classifier example taken from it.
       if (live.current.pointTool) { selectAt(longitude, latitude); return; }
@@ -637,8 +641,25 @@ export default function App() {
   const [box, setBox] = useState<BoxB | null>(null);
   // the point-sample tool: no geometry of its own, so it survives a save, a patch step and a jump to a label
   const [pointTool, setPointTool] = useState(false);
-  /** Leave the polygon / box tool without a word: the map is about to go somewhere else (a saved label, a patch). */
-  const dropTools = () => { setDraw(null); setDrawCursor(null); setBox(null); };
+  // the paint tool (ui/paint-tool.tsx): on/off, the painted cells (a ref, mutated per pointer move; `paintVer` redraws),
+  // the strokes to undo, the brush diameter in cells and where the brush is on the map
+  const [paintOn, setPaintOn] = useState(false);
+  const paintRef = useRef<Paint | null>(null);
+  const [paintVer, setPaintVer] = useState(0);
+  const paintUndo = useRef<Paint[]>([]);
+  const [brush, setBrushState] = useState(() => {
+    const v = Number(localStorage.getItem(BRUSH_STORE));
+    return Number.isFinite(v) && v >= BRUSH_MIN && v <= BRUSH_MAX ? v : 3;
+  });
+  const brushRef = useRef(brush);
+  brushRef.current = brush;
+  const stepBrush = useCallback((dir: 1 | -1) => setBrushState((b) => { const n = nextBrush(b, dir); localStorage.setItem(BRUSH_STORE, String(n)); return n; }), []);
+  const [brushAt, setBrushAt] = useState<{ at: LonLat; erase: boolean } | null>(null);
+  const clearPaint = () => { paintRef.current = null; paintUndo.current = []; setBrushAt(null); setPaintVer((v) => v + 1); };
+  /** cells painted and not yet made the selection: the label panel waits for them (`lockedBy`) */
+  const paintPending = paintOn && (paintRef.current?.count ?? 0) > 0;
+  /** Leave the polygon / box / paint tool without a word: the map is about to go somewhere else (a saved label, a patch). */
+  const dropTools = () => { setDraw(null); setDrawCursor(null); setBox(null); setPaintOn(false); clearPaint(); };
   const [theme, setThemeState] = useState<Theme>(currentTheme);
   const changeTheme = useCallback((t: Theme) => { setTheme(t); setThemeState(t); }, []);
   // Only which side of zoom 16 and 17 the map is on matters (the saved-point dots, the selection ring). Kept as that
@@ -647,7 +668,7 @@ export default function App() {
   const [zoomBand, setZoomBand] = useState(() => zoomBandOf(DEFAULT_LOCATION.zoom));
   // Cells visited, most recent last: Backspace goes back along it.
   const history = useRef<{ lon: number; lat: number }[]>([]);
-  const live = useRef<{ labels: Record<string, LabelRecord>; selected: S2Cell | null; poly: PolySel | null; draw: LonLat[] | null; box: BoxB | null; pointTool: boolean;
+  const live = useRef<{ labels: Record<string, LabelRecord>; selected: S2Cell | null; poly: PolySel | null; draw: LonLat[] | null; box: BoxB | null; pointTool: boolean; paintOn: boolean; paintPending: boolean;
     draft: Draft; yearIdx: number; expert: string; help: boolean; patch: PatchMap | null }>(null!);
   const imagery = useRef<ImageryApi | null>(null);
   /** Settles when the layer controls have mounted (or failed to): a folder opened before then WAITS for them rather than
@@ -743,7 +764,7 @@ export default function App() {
   const [patchOn, setPatchOn] = useState(true);
   const [quads, setQuads] = useState<QuadImage[]>([]);
   hiddenRef.current = layersHidden;
-  live.current = { labels, selected, poly, draw, box, pointTool, draft, yearIdx, expert, help, patch };
+  live.current = { labels, selected, poly, draw, box, pointTool, paintOn, paintPending, draft, yearIdx, expert, help, patch };
 
   const showCell = useCallback((cell: S2Cell, saved: LabelRecord | undefined) => {
     setSelected(cell);
@@ -986,10 +1007,20 @@ export default function App() {
     setDraft(sel && mine[cellId(sel)] ? draftFromRecord(mine[cellId(sel)]!) : emptyDraft());
   }, []);
 
+  /** The label panel waits while a shape is open: the classes, flags, confidence and Save belong to the cells a box, a
+   *  polygon or the paint WILL select, and until "Label these cells" (Enter) there is no such selection -- a click there
+   *  used to go to whatever was selected before. The keys are held by the same rule. */
+  const lockedBy: "polygon" | "box" | "paint" | null = draw ? "polygon" : box ? "box" : paintPending ? "paint" : null;
+  const lockedNow = () => {
+    const l = live.current;
+    const by = l.draw ? "polygon" : l.box ? "box" : l.paintPending ? "paint" : null;
+    if (by) flash(by === "polygon" ? "Close the polygon first (Enter or double-click); then pick its classes." : "Label these cells first (Enter), or Esc; then pick their classes.");
+    return !!by;
+  };
   const keyActions: KeyActions = {
-    pick,
-    toggleFlag,
-    setConf,
+    pick: (y, c) => { if (!lockedNow()) pick(y, c); },
+    toggleFlag: (k) => { if (!lockedNow()) toggleFlag(k); },
+    setConf: (n) => { if (!lockedNow()) setConf(n); },
     save,
     step,
     patchStep: (d) => patchStepRef.current(d),
@@ -1016,9 +1047,9 @@ export default function App() {
     togglePolygon: () => togglePolygon(),
     togglePoint: () => setTool(live.current.pointTool ? "hand" : "point"),
     del: () => deleteSelected(),
-    drawing: () => !!live.current.draw || !!live.current.box,
+    drawing: () => !!live.current.draw || !!live.current.box || live.current.paintOn && live.current.paintPending,
     closePoly: () => finishDraw(),
-    dropVertex: () => { if (live.current.draw) setDraw((d) => d && d.slice(0, -1)); },
+    dropVertex: () => { if (live.current.draw) setDraw((d) => d && d.slice(0, -1)); else if (live.current.paintOn) undoPaint(); },
     cancelDraw: () => cancelDraw(),
   };
   useLabelKeys(keyActions, save);
@@ -1043,6 +1074,7 @@ export default function App() {
     }),
     [labels, ringOf],
   );
+  const savedCasing = useMemo(() => [...savedCells, ...savedPolys], [savedCells, savedPolys]);
   // a masked polygon is drawn as its cells (one strip per run), its outline unfilled; so is the selection's mask
   const maskStrips = useMemo(() => {
     const out: { ring: LonLat[]; rgb: [number, number, number] }[] = [];
@@ -1088,6 +1120,13 @@ export default function App() {
       flash("Point tool off.");
       return true;
     }
+    if (live.current.paintOn) {
+      const had = live.current.paintPending;
+      setPaintOn(false);
+      clearPaint();
+      flash(had ? "Paint tool off; the unlabelled painted cells were dropped." : "Paint tool off.");
+      return true;
+    }
     if (!live.current.draw) return false;
     setDraw(null);
     setDrawCursor(null);
@@ -1100,16 +1139,18 @@ export default function App() {
    *  `draw !== null`, the box is `box !== null`, the hand is neither, so the P key, the panel's button, the
    *  toolbar and Esc cannot disagree. Leaving a tool drops its unfinished geometry. */
   const setTool = useCallback((t: Tool) => {
-    const cur: Tool = live.current.draw ? "polygon" : live.current.box ? "box" : live.current.pointTool ? "point" : "hand";
+    const cur: Tool = live.current.draw ? "polygon" : live.current.box ? "box" : live.current.pointTool ? "point" : live.current.paintOn ? "paint" : "hand";
     if (t === cur) return;
-    if (t === "box" && (mapRef.current?.getZoom() ?? 0) < BOX_MIN_ZOOM) {
-      flash(`Zoom in to zoom ${BOX_MIN_ZOOM} or closer to use the box (at this scale it would hold millions of 10 m cells).`);
+    if ((t === "box" || t === "paint") && (mapRef.current?.getZoom() ?? 0) < BOX_MIN_ZOOM) {
+      flash(`Zoom in to zoom ${BOX_MIN_ZOOM} or closer to use the ${t} (at this scale a 10 m cell is far smaller than a screen pixel).`);
       return;
     }
     setDraw(null);
     setDrawCursor(null);
     setBox(null);
     setPointTool(t === "point");
+    setPaintOn(t === "paint");
+    clearPaint();
     window.clearTimeout(toastTimer.current);          // an old "cancelled" timer must not erase this tool's hint
     if (t === "hand") setToast(null);
     if (t === "point") {
@@ -1121,6 +1162,8 @@ export default function App() {
       setMapBearingNorth();
       setBox(initialBox(mapRef.current));
       setToast("Drag the box's edges or corners to size it and its inside to move it. Enter labels every 10 m cell in it, Esc cancels.");
+    } else if (t === "paint") {
+      setToast("Hold the left button to paint 10 m cells, the right to erase, the middle to pan. Ctrl+= / Ctrl+- size the brush. Enter makes the painted cells one label; Esc ends the tool.");
     }
   }, [flash]);
   // The box is axis-aligned on screen only on a flat north-up map: while it is on, undo any rotation or pitch at once
@@ -1132,6 +1175,110 @@ export default function App() {
     m.on("move", f);
     return () => { m.off("move", f); };
   }, [!!box]);
+  // The paint tool owns the mouse buttons: left held paints, right held erases, the middle pans (MapLibre's drag-pan and
+  // drag-rotate are off meanwhile; the wheel still zooms). Strokes go into `paintRef` on the zone of the first dab and
+  // are redrawn once a frame.
+  useEffect(() => {
+    const m = mapRef.current?.getMap();
+    if (!paintOn || !m) return;
+    m.dragPan.disable(); m.dragRotate.disable(); m.doubleClickZoom.disable();
+    const el = m.getCanvasContainer();
+    let mode: "paint" | "erase" | "pan" | null = null;
+    let last: [number, number] | null = null, panAt: [number, number] = [0, 0], frame = 0, capWarned = false, dirty = false;
+    let cursor: { at: LonLat; erase: boolean } | null = null;
+    // at most one React update a frame, for the paint and the brush cursor together (a pointermove is far more often)
+    const redraw = () => {
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        setBrushAt(cursor);
+        if (dirty) { dirty = false; setPaintVer((v) => v + 1); }
+      });
+    };
+    const where = (e: PointerEvent) => {
+      const r = el.getBoundingClientRect(), ll = m.unproject([e.clientX - r.left, e.clientY - r.top]);
+      return [wrapLon(ll.lng), ll.lat] as LonLat;
+    };
+    const dab = (e: PointerEvent) => {
+      const [lon, lat] = where(e);
+      if (!paintRef.current) paintRef.current = emptyPaint(utmEpsg(lon, lat));
+      const p = paintRef.current, [x, y] = utmForward(lon, lat, p.epsg), at: [number, number] = [x / 10, y / 10];
+      const ok = strokeSegment(p, last, at, brushRef.current, mode === "erase", MAX_POLY_CELLS);
+      last = at;
+      if (!ok && !capWarned) { capWarned = true; flash(`One label holds at most ${MAX_POLY_CELLS.toLocaleString("en")} cells: label these, then paint on.`); }
+      dirty = true;
+      redraw();
+    };
+    const down = (e: PointerEvent) => {
+      if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+      e.preventDefault(); e.stopPropagation();
+      el.setPointerCapture(e.pointerId);
+      if (e.button === 1) { mode = "pan"; panAt = [e.clientX, e.clientY]; return; }
+      mode = e.button === 2 ? "erase" : "paint";
+      if (mode === "erase" && !paintRef.current) { mode = null; return; }   // nothing to erase
+      cursor = { at: where(e), erase: mode === "erase" };
+      paintUndo.current.push(paintRef.current ? clonePaint(paintRef.current) : emptyPaint(0));
+      if (paintUndo.current.length > 30) paintUndo.current.shift();
+      last = null; capWarned = false;
+      dab(e);
+    };
+    const move = (e: PointerEvent) => {
+      if (mode === "pan") { m.panBy([panAt[0] - e.clientX, panAt[1] - e.clientY], { duration: 0 }); panAt = [e.clientX, e.clientY]; return; }
+      cursor = { at: where(e), erase: mode === "erase" };
+      if (mode) dab(e); else redraw();
+    };
+    const up = (e: PointerEvent) => {
+      if (!mode) return;
+      if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+      mode = null; last = null;
+      if (cursor) cursor = { ...cursor, erase: false };
+      redraw();
+    };
+    const leave = () => { if (!mode) { cursor = null; redraw(); } };
+    const noMenu = (e: MouseEvent) => e.preventDefault();
+    el.addEventListener("pointerdown", down, true);
+    el.addEventListener("pointermove", move);
+    el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
+    el.addEventListener("pointerleave", leave);
+    el.addEventListener("contextmenu", noMenu);
+    return () => {
+      cancelAnimationFrame(frame);
+      el.removeEventListener("pointerdown", down, true);
+      el.removeEventListener("pointermove", move);
+      el.removeEventListener("pointerup", up);
+      el.removeEventListener("pointercancel", up);
+      el.removeEventListener("pointerleave", leave);
+      el.removeEventListener("contextmenu", noMenu);
+      m.dragPan.enable(); m.doubleClickZoom.enable();
+      if (!live.current.box) m.dragRotate.enable();
+      setBrushAt(null);
+    };
+  }, [paintOn, flash]);
+  /** Backspace / the bar's Undo: the paint as it was before the last stroke. */
+  const undoPaint = useCallback(() => {
+    const prev = paintUndo.current.pop();
+    if (!prev) return;
+    paintRef.current = prev.count ? prev : null;
+    setPaintVer((v) => v + 1);
+  }, []);
+  // Ctrl+= / Ctrl++ / Ctrl+- size the brush while the paint tool is on (and not the page: the browser's zoom is kept off)
+  useEffect(() => {
+    if (!paintOn) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const up = e.key === "=" || e.key === "+" || e.code === "NumpadAdd", dn = e.key === "-" || e.key === "_" || e.code === "NumpadSubtract";
+      if (!up && !dn) return;
+      e.preventDefault();
+      stepBrush(up ? 1 : -1);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [paintOn, stepBrush]);
+  const paintStrips = useMemo(() => {
+    const p = paintRef.current;
+    return paintOn && p && p.count ? runRings(p.epsg, paintRuns(p)) : [];
+  // biome-ignore lint/correctness/useExhaustiveDependencies: paintRef is mutated in place; paintVer says when
+  }, [paintOn, paintVer]);
   const togglePolygon = useCallback(() => {
     if (live.current.draw) { cancelDraw(); return; }
     setTool("polygon");
@@ -1327,14 +1474,32 @@ export default function App() {
     else if (note) flash(note);
     return true;
   }, [flash, showPoly, mode, modelMask, probabilityThreshold, segSel, changeThreshold, classOn, classMask, showEmbedding]);
+  /** The painted cells become the selection: a polygon whose ring is their bounding rectangle and whose cell mask is the
+   *  cells themselves (the record a masked box saves). Exactly the painted cells: no mode or class mask narrows them,
+   *  the brush is already the choice. The tool stays on, empty, for the next patch of paint. */
+  const commitPaint = useCallback((): boolean => {
+    const p = paintRef.current;
+    if (!p || !p.count) { flash("Nothing is painted yet: hold the left button and drag over the map."); return false; }
+    const runs = paintRuns(p);
+    if (runs.length > MAX_MASK_RUNS) { flash(`The paint is ${runs.length.toLocaleString("en")} separate pieces: too speckled to store as one label (limit ${MAX_MASK_RUNS.toLocaleString("en")}). Use a larger brush.`); return false; }
+    const ring = paintRing(p.epsg, runs);
+    const pc = polygonCells(ring, MAX_SCAN_CELLS);
+    if (pc.tooBig) { flash(`The painted cells are spread over ${pc.count.toLocaleString("en")} cells' worth of ground; the most one label may span is ${MAX_SCAN_CELLS.toLocaleString("en")}. Label them in parts.`); return false; }
+    if (pc.epsg !== p.epsg) { flash(`The paint crosses a UTM zone seam (painted on EPSG:${p.epsg}). Label each side on its own.`); return false; }
+    clearPaint();
+    showPoly({ id: null, ring, pc, mask: { runs } });
+    flash(`${runCount(runs).toLocaleString("en")} painted cells are the selection: pick the two classes and the confidence, Enter saves.`);
+    return true;
+  }, [flash, showPoly]);
   const finishDraw = useCallback(() => {
+    if (live.current.paintOn) { commitPaint(); return; }
     const bx = live.current.box;
     if (bx) { void commitRing(boxRing(bx), "box"); return; }
     const verts = live.current.draw;
     if (!verts) return;
     if (verts.length < 3) { flash("A polygon needs at least 3 vertices."); return; }
     void commitRing([...verts, verts[0]!], "polygon");
-  }, [flash, commitRing]);
+  }, [flash, commitRing, commitPaint]);
   const modeMasks = showEmbedding && (mode === "classifier" || mode === "clusters" || mode === "change");
   const boxCap = modeMasks || classOn.length > 0 ? MAX_SCAN_CELLS : MAX_POLY_CELLS;
   const boxCells = useMemo(() => (box ? polygonCells(boxRing(box), boxCap) : null), [box, boxCap]);
@@ -1629,7 +1794,7 @@ export default function App() {
   const imageryHost = useMemo(() => ({
     toast: (m: string) => flash(m),
     flagImageryGap: () => { if (!live.current.draft.flags.has("imagery_gap")) toggleFlag("imagery_gap"); },
-    drawing: () => !!live.current.draw || !!live.current.box,
+    drawing: () => !!live.current.draw || !!live.current.box || live.current.paintOn,
     embeddingVisible: (on: boolean) => setShowEmbedding(on),
     compareReady: (cmap: import("maplibre-gl").Map) => {
       const ov = new MapLibreOverlay({ interleaved: true, layers: makeLayersRef.current(false) as never,
@@ -1663,6 +1828,10 @@ export default function App() {
   // A factory, because the Wayback swipe's second map gets the SAME layers (minus the embeddings) from a
   // second deck.gl overlay: each deck needs its own layer instances.
   const vis = !layersHidden;
+  // The saved labels are on whatever else is shown: Space (hide the layers) leaves them, only the eye / L hides them.
+  // They are also the top of the deck stack bar the selection and the tool in hand (the raster stack is all below
+  // DECK_FLOOR), and drawn with a dark casing, since they share the model maps' transition colours.
+  const labVis = !labelsHidden;
   // Every deck layer here is flat on the ground at z = 0: the Change overlay's tiles, the 9-class patch map, the labels.
   // With deck's default depth test, two of them overlapping at the same depth are decided per triangle by rounding,
   // which drew tile-shaped blocks of one layer through the other. No depth test: the layer order decides, as in 2D.
@@ -1734,7 +1903,7 @@ export default function App() {
         // point samples can be found again; the square itself takes over once it is a few pixels wide.
         new ScatterplotLayer<{ id: string; ring: [number, number][]; rgb: [number, number, number]; at: [number, number] }>({
           id: "saved-points",
-          visible: vis && !labelsHidden && zoomBand < 2,
+          visible: labVis && zoomBand < 2,
           data: savedCells,
           getPosition: (c) => c.at,
           getFillColor: (c) => [...c.rgb, 230],
@@ -1745,10 +1914,24 @@ export default function App() {
           getRadius: 4,
           pickable: false,
         }),
+        // the dark casing under the saved cells' and polygons' coloured outlines: a label on a model map of the same
+        // colours (or on the class mask's yellow) would otherwise vanish into it
+        new PolygonLayer<{ ring: [number, number][] }>({
+          id: "saved-casing",
+          visible: labVis,
+          data: savedCasing,
+          getPolygon: (c) => c.ring,
+          getLineColor: [0, 0, 0, 210],
+          getLineWidth: 4,
+          lineWidthUnits: "pixels",
+          stroked: true,
+          filled: false,
+          pickable: false,
+        }),
         // Saved cells, coloured by transition: the exact UTM 10 m square, as a lon/lat polygon.
         new PolygonLayer<{ id: string; ring: [number, number][]; rgb: [number, number, number] }>({
           id: "saved-cells",
-          visible: vis && !labelsHidden,
+          visible: labVis,
           data: savedCells,
           getPolygon: (c) => c.ring,
           getFillColor: (c) => [...c.rgb, 150],
@@ -1762,7 +1945,7 @@ export default function App() {
         // step 2: saved polygons, coloured by transition like saved cells
         new PolygonLayer<{ id: string; ring: LonLat[]; masked: boolean; rgb: [number, number, number] }>({
           id: "saved-polys",
-          visible: vis && !labelsHidden,
+          visible: labVis,
           data: savedPolys,
           getPolygon: (c) => c.ring,
           getFillColor: (c) => [...c.rgb, c.masked ? 0 : 90],
@@ -1776,7 +1959,7 @@ export default function App() {
         }),
         new PolygonLayer<{ ring: LonLat[]; rgb: [number, number, number] }>({
           id: "saved-poly-masks",
-          visible: vis && !labelsHidden,
+          visible: labVis,
           data: maskStrips,
           getPolygon: (c) => c.ring,
           getFillColor: (c) => [...c.rgb, 140],
@@ -1826,6 +2009,34 @@ export default function App() {
           lineWidthMinPixels: 1.5,
           radiusUnits: "pixels",
           getRadius: (d) => (d.first ? 7 : 5),
+        }),
+        // the paint tool: the cells painted so far (one strip per run of a row), and the brush where the pointer is
+        new PolygonLayer<LonLat[]>({
+          id: "paint-cells",
+          visible: paintOn,
+          data: paintStrips,
+          getPolygon: (c) => c,
+          getFillColor: [255, 235, 0, 150],
+          stroked: false,
+          filled: true,
+          pickable: false,
+        }),
+        new ScatterplotLayer<{ at: LonLat; erase: boolean }>({
+          id: "paint-brush",
+          visible: paintOn,
+          data: paintOn && brushAt ? [brushAt] : [],
+          getPosition: (d) => d.at,
+          getRadius: Math.max(brush, 1) * 5,
+          radiusUnits: "meters",
+          radiusMinPixels: 3,
+          stroked: true,
+          filled: true,
+          getFillColor: (d) => (d.erase ? [239, 68, 68, 50] : [255, 235, 0, 40]),
+          getLineColor: (d) => (d.erase ? [239, 68, 68, 255] : [255, 255, 255, 255]),
+          lineWidthUnits: "pixels",
+          getLineWidth: 1.5,
+          pickable: false,
+          updateTriggers: { getFillColor: brushAt?.erase, getLineColor: brushAt?.erase },
         }),
         // The selected cell: outline only, so the pixel underneath stays visible.
         new PolygonLayer<S2Cell>({
@@ -1929,7 +2140,7 @@ export default function App() {
         // the box tool's rectangle is axis-aligned on screen only on a north-up map
         dragRotate={!box}
         cursor={
-          draw || pointTool || mode === "similarity" || mode === "classifier" ? "crosshair" : "grab"
+          draw || pointTool || paintOn || mode === "similarity" || mode === "classifier" ? "crosshair" : "grab"
         }
       >
         <DeckGlOverlay
@@ -1941,18 +2152,24 @@ export default function App() {
       </MaplibreMap>
       {belowMinZoom && showEmbedding && !layersHidden && <ZoomNotice />}
       <LoadingPill getMap={getMainMap} deckLoading={deckLoading} busy={busyNow} />
-      <DrawToolbar tool={draw ? "polygon" : box ? "box" : pointTool ? "point" : "hand"} onTool={setTool}
+      <DrawToolbar tool={draw ? "polygon" : box ? "box" : pointTool ? "point" : paintOn ? "paint" : "hand"} onTool={setTool}
         labelsHidden={labelsHidden} onToggleLabels={() => setLabelsHidden((h) => !h)} />
       {box && boxCells && mapRef.current && (
         <BoxTool map={mapRef.current} box={box} onBox={setBox} count={boxCells.count} areaHa={boxCells.areaM2 / 1e4}
           tooBig={boxCells.tooBig} limit={boxCap} masked={modeMasks || classOn.length > 0} crossesSeam={boxCells.crossesSeam} onCommit={finishDraw} onCancel={cancelDraw} />
       )}
+      {paintOn && mapRef.current && (
+        <PaintBar map={mapRef.current} count={paintRef.current?.count ?? 0} brush={brush}
+          full={(paintRef.current?.count ?? 0) >= MAX_POLY_CELLS} canUndo={paintUndo.current.length > 0}
+          onBrush={stepBrush} onCommit={finishDraw} onClear={() => { if (paintRef.current) { paintUndo.current.push(clonePaint(paintRef.current)); paintRef.current = null; setPaintVer((v) => v + 1); } }}
+          onUndo={undoPaint} onDone={() => setTool("hand")} />
+      )}
       {layersHidden && (
         <div id="hidden-pill" role="status" data-testid="hidden-pill" title="Click, or press Space, to bring the layers back"
           onClick={() => { spaceDownAt.current = null; hiddenRef.current = false; setLayersHidden(false); }}>layers hidden — <kbd>Space</kbd></div>
       )}
-      {labelsHidden && !layersHidden && (
-        <div id="labels-hidden-pill" role="status" data-testid="labels-hidden-pill" title="Click, or press L, to show the saved labels again"
+      {labelsHidden && (
+        <div id="labels-hidden-pill" role="status" style={layersHidden ? { bottom: 48 } : undefined} data-testid="labels-hidden-pill" title="Click, or press L, to show the saved labels again"
           onClick={() => setLabelsHidden(false)}>labels hidden — <kbd>L</kbd></div>
       )}
       {mode === "classifier" && !classifier && (
@@ -1966,6 +2183,8 @@ export default function App() {
           poly={poly ? { id: poly.id, count: runCount(selRuns(poly)), areaM2: poly.mask ? runCount(poly.mask.runs) * 100 : poly.pc.areaM2, centroid: poly.pc.centroid, epsg: poly.pc.epsg, crossesSeam: poly.pc.crossesSeam } : null}
           drawing={draw ? draw.length : null}
           boxing={!!box}
+          painting={paintOn}
+          lockedBy={lockedBy}
           onBox={toggleBox}
           links={links}
           modelRead={modelRead}
