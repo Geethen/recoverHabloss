@@ -650,6 +650,33 @@ export default function App() {
   const live = useRef<{ labels: Record<string, LabelRecord>; selected: S2Cell | null; poly: PolySel | null; draw: LonLat[] | null; box: BoxB | null; pointTool: boolean;
     draft: Draft; yearIdx: number; expert: string; help: boolean; patch: PatchMap | null }>(null!);
   const imagery = useRef<ImageryApi | null>(null);
+  /** Settles when the layer controls have mounted (or failed to): a folder opened before then WAITS for them rather than
+   *  failing. They mount on the map's `load`, which waits for the base style, and then read the app config, so on a slow
+   *  network a folder can easily be opened first. */
+  const imageryWait = useRef<{ p: Promise<ImageryApi>; ok: (a: ImageryApi) => void; bad: (e: Error) => void } | null>(null);
+  if (!imageryWait.current) {
+    let ok!: (a: ImageryApi) => void, bad!: (e: Error) => void;
+    const p = new Promise<ImageryApi>((a, b) => { ok = a; bad = b; });
+    p.catch(() => { /* reported where it is awaited */ });
+    imageryWait.current = { p, ok, bad };
+  }
+  const [waitingImagery, setWaitingImagery] = useState(false);
+  /** The layer controls, waiting up to `ms` for them to mount; throws a message that says why they are not there. */
+  const needImagery = useCallback(async (ms: number): Promise<ImageryApi> => {
+    if (imagery.current) return imagery.current;
+    setWaitingImagery(true);
+    try {
+      return await Promise.race([
+        imageryWait.current!.p.catch((e: Error) => { throw new Error(`the layer controls failed to start (${e.message}); reload the page`); }),
+        new Promise<never>((_, bad) => setTimeout(() => {
+          const map = mapRef.current?.getMap();
+          bad(new Error(!map || !map.isStyleLoaded()
+            ? `the map has not finished loading after ${ms / 1000} s: its base style (basemaps.cartocdn.com) did not arrive. Check the network or an ad/content blocker, then reload the page`
+            : `the layer controls have not started after ${ms / 1000} s; reload the page`));
+        }, ms)),
+      ]);
+    } finally { setWaitingImagery(false); }
+  }, []);
   const [layersReady, setLayersReady] = useState(false);
   const [showEmbedding, setShowEmbedding] = useState(false);
 
@@ -1358,9 +1385,10 @@ export default function App() {
     const notes: string[] = [];
     try {
       if (looksLikeMosaic(files)) {
-        if (!imagery.current) { setPatchIndexErr("the layer controls are still loading; pick the folder again in a moment"); return; }
+        // opened before the layer controls are up (early, or a slow map load): wait for them instead of failing
+        const api = await needImagery(60_000);
         const opened = await openLocalMosaics(files);
-        imagery.current.setLocalMosaic(allMosaicLayers(), opened);
+        api.setLocalMosaic(allMosaicLayers(), opened);
         const names = [...new Set(opened.map((l) => l.name))];
         const bs = opened.map((l) => l.bounds);
         const w = Math.min(...bs.map((b) => b[0])), s2 = Math.min(...bs.map((b) => b[1])), e = Math.max(...bs.map((b) => b[2])), n = Math.max(...bs.map((b) => b[3]));
@@ -1386,7 +1414,7 @@ export default function App() {
       setPatchIndexErr(null);
       flash(`Opened ${notes.join(" and ")}.`);
     } catch (e) { setPatchIndexErr((e as Error).message); }
-  }, [flash]);
+  }, [flash, needImagery]);
   const patchToken = useRef(0);
   const shownPatchName = useRef<string | null>(null);
   const pickPatchRef = useRef<((e: IndexEntry | null) => Promise<void>) | null>(null);
@@ -1840,6 +1868,7 @@ export default function App() {
     ...(patchStatus.startsWith("Loading") ? ["patch map"] : []),
     ...(probsStatus && probsStatus.entry === patch?.entry && /loading/i.test(probsStatus.text) ? ["probabilities"] : []),
     ...(masking ? ["class mask"] : []),
+    ...(waitingImagery ? ["the map (the country map opens when it is ready)"] : []),
   ];
   // Space: the map-style and DOM layers (Wayback, Earth Engine, labels) follow `layersHidden` through the imagery
   // module, which restores exactly what it hid; the deck layers get `visible` props in makeLayers.
@@ -1885,11 +1914,12 @@ export default function App() {
           // step 2: the imagery stack and the layer-controls card go onto this map
           void mountImagery(e.target as never, imageryHost).then((api) => {
             imagery.current = api;
+            imageryWait.current?.ok(api);
             api.onMosaicChange(setMosaicOn);
             api.onMosaicMeta(setMosaicMeta);
             (window as unknown as { __labellerImagery?: unknown }).__labellerImagery = api;
             setLayersReady(true);
-          }).catch((err) => console.error("layer controls failed to mount", err));
+          }).catch((err) => { console.error("layer controls failed to mount", err); imageryWait.current?.bad(err instanceof Error ? err : new Error(String(err))); });
         }}
         onDblClick={() => { if (live.current.draw) finishDraw(); }}
         onMouseMove={(e) => { if (live.current.draw) setDrawCursor([e.lngLat.lng, e.lngLat.lat]); }}
