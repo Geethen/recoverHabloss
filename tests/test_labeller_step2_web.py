@@ -32,6 +32,8 @@ ROOT = Path(__file__).parents[1]
 APP = ROOT / "labeller"
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).parent))
+import labeller_maps_fixture as FX  # noqa: E402
+
 import label_cell as LC  # noqa: E402
 
 sync_api = pytest.importorskip("playwright.sync_api")
@@ -64,7 +66,8 @@ BUILT: dict = {}
 def server(tmp_path_factory):
     out = tmp_path_factory.mktemp("dist")
     cache = tmp_path_factory.mktemp("vcache")
-    env = dict(os.environ, LABELLER_VITE_CACHE=str(cache))
+    # the maps come from a fixed four-patch fixture, not the drive (tests/labeller_maps_fixture.py)
+    env = dict(os.environ, LABELLER_VITE_CACHE=str(cache), LABELLER_INFERENCE_DIR=str(FX.inference_dir()))
     b = subprocess.run([NODE, str(VITE), "build", "--outDir", str(out), "--emptyOutDir"], cwd=APP, capture_output=True, text=True, env=env)
     assert b.returncode == 0, b.stdout[-2000:] + b.stderr[-2000:]
     BUILT.update(out=out, cache=cache)
@@ -185,11 +188,8 @@ class Session:
 
 
 def _mapspec(patch):
-    for d in sorted(INFER.glob("nature4_*_20261118b_W1ac25_s0")):
-        f = next(d.glob(f"{patch}_nature4_nine.tif"), None)
-        if f:
-            return f
-    pytest.skip(f"no {patch} nine-class map on disk")
+    """the map the app draws for `patch` by default: the fixture's first seed block"""
+    return FX.mapspec(patch)
 
 
 def _qml(path):
@@ -358,7 +358,8 @@ def test_wayback_swipe_V_B_and_exclusivity(s):
     labels = p.locator("#wb-swipe-labels").inner_text()
     assert "◀" in labels and "▶" in labels
     box = p.locator("#wb-swipe-labels").bounding_box()
-    assert box["x"] >= 380, "the date labels must clear the labeller's left panel (they are top-left, section AL13.6)"
+    cp = p.locator("[data-testid=control-side]").bounding_box()      # the left panel's width follows the window
+    assert box["x"] >= cp["x"] + cp["width"], "the date labels must clear the labeller's left panel (they are top-left, section AL13.6)"
     time.sleep(4)
     s.shot("s2_05_wayback_swipe.png")
     # V: the single view of the 2018 release, swipe off
@@ -684,7 +685,7 @@ def test_polygon_label_persists_exports_and_deletes(s, tmp_path):
     p.keyboard.press("Enter")
     assert p.locator("[data-testid=cell-id]").inner_text() == "new polygon"
     s.shot("s2_11_polygon_selected.png")
-    assert "Model (cov_p0026, s0)" in p.locator("[data-testid=model-read]").inner_text()
+    assert f"Model (cov_p0026, {FX.block_a()})" in p.locator("[data-testid=model-read]").inner_text()
     # label it with the app's own keys: 2018 = Nature (A), 2024 = Cropland (X), confidence 2, Enter saves
     for k in ("a", "x", "2", "Enter"):
         p.keyboard.press(k)
@@ -732,6 +733,8 @@ def test_polygon_label_persists_exports_and_deletes(s, tmp_path):
     assert p.locator("[data-testid=cell-id]").inner_text() == pid
     # ---- exports ----
     def download(testid, name):
+        # the export buttons sit in the folded "Export, import and label colours" section: open it, as a user does
+        p.evaluate("document.querySelector('[data-testid=files]').open = true")
         with p.expect_download() as dl:
             p.locator(f"[data-testid={testid}]").click()
         path = tmp_path / name

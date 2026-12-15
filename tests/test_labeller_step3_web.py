@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
+import labeller_maps_fixture as FX  # noqa: E402
 from test_labeller_step2_web import (  # noqa: E402,F401  (fixtures are used by name)
     BUILT,
     PIL,
@@ -137,7 +138,8 @@ def test_strip_one_dot_per_patch_click_keys_and_done_state(s):
 
     def settle(name, block=None):
         """the patch is LOADED: the final status line (`name · sN · EPSG:...`), not 'Loading ...' and not 'Could not load ...'"""
-        rx = rf"^{name} · {block or 's[05]'} · EPSG:"
+        blk = re.escape(block) if block else "(" + "|".join(re.escape(b) for b in (FX.block_a(), FX.block_b())) + ")"
+        rx = rf"^{name} · {blk} · EPSG:"
         p.wait_for_function("rx => { const t = document.querySelector('[data-testid=patch-status]').textContent; "
                             "if (t.startsWith('Could not load')) throw new Error(t); return new RegExp(rx).test(t); }", arg=rx, timeout=30000)
         assert p.evaluate("!!window.__labellerPatch") and p.evaluate("window.__labellerPatch.entry.patch") == name
@@ -177,17 +179,19 @@ def test_strip_one_dot_per_patch_click_keys_and_done_state(s):
     assert p.evaluate("[window.__labellerMap.getZoom(), window.__labellerMap.getCenter().lng]") == before
     assert cur_patch(p) == order[0]
     # the seed block stays the picker's choice across ←/→
-    p.locator("[data-testid=block-select]").select_option("s5")
-    settle(order[0], "s5")
+    p.locator("[data-testid=block-select]").select_option(FX.block_b())
+    settle(order[0], FX.block_b())
     p.keyboard.press("ArrowRight")
-    settle(order[1], "s5")                                                            # xian_slide4 has s5 too
-    assert p.locator("[data-testid=block-select]").input_value() == "s5"
+    settle(order[1], FX.block_b())                                                    # every fixture patch is in both blocks
+    assert p.locator("[data-testid=block-select]").input_value() == FX.block_b()
     # saved labels: none yet, so Shift+← does nothing
     p.keyboard.press("Shift+ArrowLeft")
     assert cur_patch(p) == order[1]
     # --- a label inside cov_p0026 makes its dot `done`, and Shift+←/→ walk the labels, not the patches ---
     p.locator("[data-testid=patch-select]").select_option("cov_p0026")
-    settle("cov_p0026", "s0")
+    settle("cov_p0026", FX.block_b())                                                 # the picker keeps the block where the patch has it
+    p.locator("[data-testid=block-select]").select_option(FX.block_a())
+    settle("cov_p0026", FX.block_a())
     time.sleep(1)
     ids = []
     for xy in [(500, 300), (560, 620)]:
@@ -219,20 +223,23 @@ def test_strip_one_dot_per_patch_click_keys_and_done_state(s):
     settle(order[1])
     time.sleep(1.0)
     assert cur_patch(p) == order[1] and p.evaluate("document.activeElement.dataset.i") == "1"
-    # Enter and Space on a focused dot that is NOT the current patch LOAD it (a state they change)
-    dot(order[3]).focus()
+    # Enter and Space on a focused dot that is NOT the current patch LOAD it (a state they change); Space lands on the
+    # labelled patch, cov_p0026, for the Shift+arrow check below
+    ci = order.index("cov_p0026")
+    ei = next(i for i in (3, 2, 0) if i not in (1, ci))
+    dot(order[ei]).focus()
     assert cur_patch(p) == order[1]
     p.keyboard.press("Enter")
-    settle(order[3])
-    assert cur_patch(p) == order[3] and p.evaluate("document.activeElement.dataset.i") == "3"
-    dot(order[2]).focus()
-    assert cur_patch(p) == order[3]
+    settle(order[ei])
+    assert cur_patch(p) == order[ei] and p.evaluate("document.activeElement.dataset.i") == str(ei)
+    dot(order[ci]).focus()
+    assert cur_patch(p) == order[ei]
     p.keyboard.press("Space")
-    settle(order[2])
-    assert cur_patch(p) == order[2] and p.evaluate("document.activeElement.dataset.i") == "2"
+    settle(order[ci])
+    assert cur_patch(p) == order[ci] and p.evaluate("document.activeElement.dataset.i") == str(ci)
     # modified arrows on a focused dot are NOT the strip's: Shift+arrows step the saved labels, the patch stays
-    assert order[2] == "cov_p0026" and p.locator("[data-testid=saved-count]").inner_text().startswith("2 ")
-    dot(order[2]).focus()
+    assert p.locator("[data-testid=saved-count]").inner_text().startswith("2 ")
+    dot(order[ci]).focus()
     here_id = p.locator("[data-testid=cell-id]").inner_text()
     p.keyboard.press("Shift+ArrowLeft")
     # (selecting a label blurs the focused control, as selectAt always has: only the patch and the label are asserted)
@@ -414,7 +421,7 @@ def test_strip_is_the_apps_full_width_bar_under_the_map_with_counts(s):
     cb = p.locator("#counts").bounding_box()
     assert bb["x"] == 0 and bb["width"] == 1500 and abs(bb["height"] - 38) < 1.5
     assert abs(cb["y"] - (bb["y"] + bb["height"])) < 1.5 and cb["y"] + cb["height"] <= 900.5          # the counts row is under the strip
-    assert p.locator("#counts").inner_text() == "4 patches · 0 with labels"
+    assert p.locator("#counts").inner_text().startswith("4 patches · 0 with labels · 0 checked")
     map_bottom = p.evaluate("document.querySelector('canvas.maplibregl-canvas').getBoundingClientRect().bottom")
     assert map_bottom <= bb["y"] + 1, "the strip is a row under the map, not floating over it"
     css = p.evaluate("""(() => { const d = document.querySelector('#strip .dot'), st = getComputedStyle(document.querySelector('#strip')), c = getComputedStyle(d);
@@ -429,7 +436,7 @@ def test_strip_is_the_apps_full_width_bar_under_the_map_with_counts(s):
     for k in ("a", "z", "2", "Enter"):
         p.keyboard.press(k)
     p.wait_for_function("document.querySelector('[data-testid=saved-count]').textContent.startsWith('1 ')")
-    assert p.locator("#counts").inner_text() == "4 patches · 1 with labels"
+    assert p.locator("#counts").inner_text().startswith("4 patches · 1 with labels · 0 checked")
     done = p.evaluate("(() => { const d = document.querySelector('#strip .dot.done'); const c = getComputedStyle(d); return [c.backgroundColor, c.color, d.textContent]; })()")
     assert done == ["rgb(31, 111, 67)", "rgb(255, 255, 255)", ""]                      # var(--ok) fill, var(--on-ok); no number once labelled
     cur = p.evaluate("(() => { const c = getComputedStyle(document.querySelector('#strip .dot.cur')); return [c.outlineWidth, c.outlineStyle, c.outlineColor, c.outlineOffset]; })()")
@@ -609,8 +616,8 @@ def noprobs_server(tmp_path):
     """A second `vite preview` of the same build over a data directory whose only map has NO probability tif."""
     import shutil as sh
     import subprocess as sp
-    run = "nature4_20261119_110528_20261118b_W1ac25_s0"
-    src = Path(__file__).parents[1] / "data" / "inference" / run
+    run = FX.runs()[0]
+    src = FX.inference_dir() / run
     inf = tmp_path / "inference"
     (inf / run).mkdir(parents=True)
     for f in ("cov_p0026_nature4_nine.tif", "cov_p0026_nature4_nine.qml", "cov_p0026_nature4.json"):
@@ -642,7 +649,7 @@ def test_a_patch_without_a_probability_map_disables_the_probability_controls_and
         item = p.locator("[data-testid=patch-layer] input[value=prob]")
         assert item.is_disabled(), "Max-class probability is not offered where there is no probability map"
         assert p.locator("[data-testid=patch-lowconf]").is_disabled()
-        assert "no probability map" in p.get_by_text(re.compile("Low confidence only")).first.inner_text()
+        assert "no probability files" in p.locator("label:has([data-testid=patch-lowconf])").inner_text()
         # the class map is still drawn (not blanked)
         time.sleep(1.5)
         assert p.evaluate("window.__labellerDeck.filter(l => l.id.startsWith('patch-') && l.visible).length") > 0

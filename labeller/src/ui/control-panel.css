@@ -2,7 +2,7 @@
    label.css tokens (both themes) and borrows from layers.css: the glass shell and radius of `.lp`, the
    `.hdr`/`.card` section header of `#ctrl-right`, its pill select and its note. Chakra's own sliders, selects,
    segmented controls and checkboxes stay (their behaviour is what was tested); only their surfaces are retinted. */
-.cp { position: absolute; top: 12px; left: 12px; z-index: 1000; width: min(360px, calc(100% - 24px)); max-height: calc(100% - 24px);
+.cp { position: absolute; top: 12px; left: 12px; z-index: 1000; width: min(var(--lpanel-w, 360px), calc(100% - 24px)); max-height: calc(100% - 24px);
   display: flex; flex-direction: column; overflow: hidden;
   font-family: "Google Sans", Roboto, Arial, sans-serif; font-size: 14px; color: var(--ink);
   background: var(--glass); backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
@@ -21,6 +21,8 @@
 .cp-pill:hover { background: var(--control-hover); }
 .cp-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 0 8px; }
 .cp-scroll[hidden], .cp-body[hidden] { display: none; }
+/* folded to its header, the panel is only as wide as the header: the map gets the rest */
+.cp:has(> .cp-scroll[hidden]) { width: auto; }
 
 .cp-sec { border-top: 1px solid var(--line); padding: 10px 20px 12px 20px; }
 .cp-hdr { display: flex; align-items: center; gap: 6px; min-height: 28px; margin-bottom: 2px; }
@@ -77,3 +79,18 @@
 .cp-swatch { width: 24px; height: 20px; border-radius: 3px; border: 2px solid transparent; font-size: 10px; line-height: 1;
   color: #fff; text-shadow: 0 0 2px #000; cursor: pointer; opacity: 0.45; padding: 0; }
 .cp-swatch.on { opacity: 1; border-color: var(--fg, #fff); box-shadow: 0 0 0 1px #000; }
+
+/* COMPACT (laptop screens; the breakpoint is layers.css's): the same content in less room */
+@media (max-width: 1480px), (max-height: 820px) {
+  .cp { border-radius: 22px; font-size: 13px; }
+  .cp-head { padding: 8px 10px 6px 16px; }
+  .cp-title .title { font-size: 18px; }
+  .cp-pill { padding: 4px 9px; font-size: 12px; }
+  .cp-sec { padding: 8px 14px 10px 16px; }
+  .cp .hdr { font-size: 14px; min-height: 24px; }
+  .cp-sec .cp-sec .hdr { font-size: 12.5px; }
+  .cp-body { gap: 8px; }
+  .cp-lab .name, .cp-inline { font-size: 12.5px; }
+  .cp-lab .val, .cp-line { font-size: 12px; }
+  .cp-note { font-size: 12px; }
+}

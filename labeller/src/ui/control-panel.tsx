@@ -178,8 +178,8 @@ export type ControlPanelProps = {
  * so that each slider and checkbox sits on a row with its own label and its current value:
  *
  *   Model maps  (open maps, then how they are drawn, then the class mask: what labelling starts from)
- *   AlphaEarth embeddings  (closed until the overlay is on; its switch is in the header)
- *     Location & year · Mode · <Mode> settings · Display & overlay · Engine & diagnostics
+ *   Labelling tools  (open; the tool picker always shown, its Overlay switch in the header)
+ *     Tool (always shown) · <Tool> settings · Location & year · Result display · Engine & diagnostics
  *
  * Collapsed sections stay MOUNTED (hidden), so what they show is still in the DOM and nothing is re-fetched or
  * re-fitted by opening one. Engine & diagnostics starts collapsed, as the app's reference cards do.
@@ -205,7 +205,7 @@ export function ControlPanel(props: ControlPanelProps) {
       <div className="cp-scroll" hidden={!open}>
         {props.topSlot && <Section id="model-map" title="Model maps">{props.topSlot}</Section>}
 
-        <Section id="embed" title="AlphaEarth embeddings" defaultOpen={false} openWhen={props.showEmbedding}
+        <Section id="tools" title="Labelling tools"
           hint={
             <Checkbox.Root size="sm" className="cp-check" checked={props.showEmbedding}
               onCheckedChange={(d) => props.onShowEmbeddingChange(d.checked === true)}>
@@ -214,35 +214,36 @@ export function ControlPanel(props: ControlPanelProps) {
               <Checkbox.Label>Overlay</Checkbox.Label>
             </Checkbox.Root>
           }>
-          {!props.showEmbedding && <p className="cp-note">The overlay is off: switch it on to draw the embeddings (and to let the
-            classifier, cluster and change masks narrow a polygon).</p>}
-        <Section id="loc" title="Location & year"><LocationAndYear {...props} /></Section>
-        <Section id="mode" title="Mode"
-          hint={<HelpTooltip label="About Mode">
-            {"What is drawn over the basemap.\n\n" +
-              "• RGB: three of the 64 embedding bands as red, green and blue.\n" +
-              "• Similarity: how close each pixel is to one you click.\n" +
-              "• Clusters: pixels grouped by how alike they are.\n" +
-              "• Classifier: a model trained on the points you click.\n" +
-              "• Change: how much each pixel moved between 2018 and 2024."}
-          </HelpTooltip>}>
-          <SegmentGroup.Root
-            size="xs"
-            width="full"
-            // five modes must fit the panel: the items share the width instead of widening the row
-            css={{ "& [data-part=item]": { flex: 1, minWidth: 0, justifyContent: "center", paddingInline: "4px" } }}
-            value={mode}
-            onValueChange={(details) => {
-              if (details.value) {
+          <div className="cp-row" data-testid="tool-picker">
+            <div className="cp-lab"><span className="name">Tool
+              <HelpTooltip label="About the tools">
+                {"The AlphaEarth embedding tools, drawn over the basemap.\n\n" +
+                  "• Similarity: how close each pixel is to one you click.\n" +
+                  "• Clusters: pixels grouped by how alike they are; pick clusters to label them.\n" +
+                  "• Classifier: a model trained on the points you click.\n" +
+                  "• Change: how much each pixel moved between 2018 and 2024.\n" +
+                  "• RGB: three of the 64 embedding bands as red, green and blue."}
+              </HelpTooltip></span></div>
+            <SegmentGroup.Root
+              size="xs"
+              width="full"
+              // five tools must fit the panel: the items share the width instead of widening the row
+              css={{ "& [data-part=item]": { flex: 1, minWidth: 0, justifyContent: "center", paddingInline: "4px" } }}
+              value={mode}
+              onValueChange={(details) => {
+                if (!details.value) return;
                 onModeChange(details.value as Mode);
-              }
-            }}
-          >
-            <SegmentGroup.Indicator />
-            <SegmentGroup.Items items={MODES} />
-          </SegmentGroup.Root>
-          <p className="cp-note">{MODE_NOTE[mode]}</p>
-        </Section>
+                // a tool draws on the embeddings: choosing one switches the overlay on
+                if (details.value !== "rgb" && !props.showEmbedding) props.onShowEmbeddingChange(true);
+              }}
+            >
+              <SegmentGroup.Indicator />
+              <SegmentGroup.Items items={MODES} />
+            </SegmentGroup.Root>
+            <p className="cp-note">{MODE_NOTE[mode]}</p>
+            {!props.showEmbedding && <p className="cp-note">The overlay is off: choosing a tool (or ticking Overlay) switches it
+              on, and with it the classifier, cluster and change masks that can narrow a polygon.</p>}
+          </div>
 
         <Section id="settings" title={`${modeName} settings`}>
           {(mode === "similarity" || mode === "clusters" || mode === "classifier") && <FeatureSelect {...props} />}
@@ -253,6 +254,8 @@ export function ControlPanel(props: ControlPanelProps) {
           {mode === "rgb" && <RgbControls {...props} />}
           {props.notice && <p className="cp-note warn">{props.notice}</p>}
         </Section>
+
+        <Section id="loc" title="Location & year"><LocationAndYear {...props} /></Section>
 
         {mode !== "rgb" && (
           <Section id="display" title="Result display">

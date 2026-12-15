@@ -5,10 +5,15 @@
    capture-date read-out (1104). The tokens (--glass-2, --line ...) are label.css's, which is app.css's.
    Every rule that was GLOBAL in app.css (`input[type=checkbox]`, `.row`, `details > summary`) is scoped to
    #ctrl-right: the labeller's own panels use their own. Change it in app.css first. */
-  /* The widths the two right-hand panels share with the drawing-tools toolbar (ui/draw-toolbar.css), which sits
-     just left of them: one definition, so the toolbar moves with them. `--rpanel-w` is the label panel's
-     (label.css `.lp`), `--ctrl-w` the Map controls card's. */
-  :root { --rpanel-w: clamp(320px, 26vw, 380px); --ctrl-w: 300px; }
+  /* THE PANEL WIDTHS, one definition for the whole app, each a share of the window: `--lpanel-w` is the left
+     panel's (ui/control-panel.css `.cp`), `--rpanel-w` the label panel's (label.css `.lp`), `--ctrl-w` the Map
+     controls card's. Everything placed off a panel (the drawing toolbar, the year and swipe pills, the EE
+     legend) reads these, so it moves with them. At 1600 px and wider they are the old fixed 360 / 380 / 300;
+     below that they shrink with the window (a 1366 px laptop: 307 / 324 / 256) down to floors that still hold
+     the label panel's three class buttons in a row. The COMPACT block below tightens the type and padding on
+     the same small screens, so a narrower panel is not a taller one. */
+  :root { --lpanel-w: clamp(260px, 22.5vw, 360px); --rpanel-w: clamp(268px, 23.75vw, 380px);
+          --ctrl-w: clamp(228px, 18.75vw, 300px); }
   #labeller-layers { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
   #labeller-layers > * { pointer-events: auto; }
   /* ── control stack over the map ─────────────────────────────────────── */
@@ -183,9 +188,9 @@
      z-index 3 is the MAP layer (compare-map 1, divider 2, filmstrip 3, panel 4)
      -- outranking the panel would only turn "hidden" into "a date pill over
      the form". */
-  #wb-swipe-labels { position: absolute; top: 14px; left: 396px; z-index: 3;
+  #wb-swipe-labels { position: absolute; top: 14px; left: calc(var(--lpanel-w) + 36px); z-index: 3;
     display: flex; gap: 6px; pointer-events: none;
-    max-width: calc(100% - 396px - clamp(320px, 26vw, 380px) - 60px); }
+    max-width: calc(100% - var(--lpanel-w) - 36px - var(--rpanel-w) - 60px); }
   .wb-swipe-label { background: rgba(17,17,17,.78); color: #fff;
     font-size: 12px; font-weight: 500; padding: 3px 9px; border-radius: 5px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -227,7 +232,7 @@
 
   /* NEW (labeller): the V / B read-out pill. Same pill as the swipe's date labels, same corner; the
      swipe's own row takes over while the swipe is on. */
-  #img-year-label { position: absolute; top: 14px; left: 396px; z-index: 3; max-width: calc(100% - 396px - clamp(320px, 26vw, 380px) - 60px); }
+  #img-year-label { position: absolute; top: 14px; left: calc(var(--lpanel-w) + 36px); z-index: 3; max-width: calc(100% - var(--lpanel-w) - 36px - var(--rpanel-w) - 60px); }
   #ctrl-right .card kbd { font-size: 11px; padding: 0 4px; }
 
   /* Space: the DOM furniture of the layers that were hidden (layers/imagery.ts `syncHidden`). !important so a
@@ -238,3 +243,15 @@
 
 /* Wayback: only the master switch until the archive is on; its dates, swipe and opacity then appear */
 #b-wayback:not(.wb-is-on) > :not(.master) { display: none; }
+
+/* COMPACT: a laptop screen (the same breakpoint in control-panel.css, label.css and imagery.ts `COMPACT_MQ`).
+   Smaller titles and tighter padding, so the narrower card does not grow taller; the card also starts with its
+   sections folded there (imagery.ts initChrome), because open it covers the middle of a small map. */
+@media (max-width: 1480px), (max-height: 820px) {
+  #ctrl-right { top: 12px; border-radius: 30px; padding-bottom: 8px; scroll-padding-top: 54px; }
+  #ctrl-right .controls-head { min-height: 54px; padding: 10px 14px 8px 18px; gap: 8px; }
+  #ctrl-right .controls-head .title { font-size: 18px; }
+  #ctrl-right .card { padding: 8px 14px 10px 18px; font-size: 12.5px; }
+  #ee-legend-box { width: 210px; padding: 10px 12px 12px 14px; }
+  #draw-tools { top: 12px; }
+}

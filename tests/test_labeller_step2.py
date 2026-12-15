@@ -32,6 +32,8 @@ import pytest
 ROOT = Path(__file__).parents[1]
 LAB = ROOT / "labeller"
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).parent))
+import labeller_maps_fixture as FX  # noqa: E402
 
 NODE = shutil.which("node") or shutil.which("nodejs")
 NM = Path(os.environ.get("LABELLER_NODE_MODULES") or Path.home() / ".cache" / "labeller-node" / "node_modules")
@@ -43,9 +45,10 @@ rasterio = pytest.importorskip("rasterio")
 pyproj = pytest.importorskip("pyproj")
 shapely = pytest.importorskip("shapely")
 
-RUN_RE = re.compile(r"^nature4_20261210_154801_20261118b_XPc2rNo_rv02_s(0)$")   # the run server/maps.mjs serves
-# candidate runs served beside it for visual comparison (server/maps.mjs EXTRA_RUNS): run -> block label
-EXTRA_RUNS = {"nature4_20261120_000419_20261118b_H_p13a05_s0": "H_p13a05 (first full patch set)·s0", "nature4_20261211_014612_20261118b_XPc2rNo_c2_s0": "XPc2rNo_c2 + grazing polygons, pasture, mountain, river — newest·s0", "nature4_20261211_021014_20261118b_XPc2rNo_c1_s0": "XPc2rNo_c1 = c2 without the grazing polygons·s0"}
+# the run server/maps.mjs serves, and the candidate runs served beside it (run -> block label): read from
+# server/runs.mjs, so the tests follow the list instead of naming runs that come and go on the drive
+RUN_RE = FX.run_re() if NODE else re.compile(r"(?!)")
+EXTRA_RUNS = FX._extra_runs() if NODE else {}
 
 
 def expected_maps(root: Path = INFER) -> list[tuple[str, str]]:
@@ -161,7 +164,8 @@ def mapserver(tmp_path_factory):
     port = _free_port()
     cfg = d / "config.js"
     cfg.write_text("window.LABEL_APP_CONFIG = { sheetUrl: 'x' };\n")
-    proc = subprocess.Popen([NODE, str(d / "server.mjs"), str(INFER), str(cfg), str(port)], stdout=subprocess.PIPE, text=True)
+    # the fixed four-patch fixture in two runs (tests/labeller_maps_fixture.py), not the drive: what is listed is known
+    proc = subprocess.Popen([NODE, str(d / "server.mjs"), str(FX.inference_dir()), str(cfg), str(port)], stdout=subprocess.PIPE, text=True)
     assert proc.stdout.readline().strip() == "up"
     yield port
     proc.terminate()
@@ -181,21 +185,22 @@ def test_index_lists_exactly_the_w1ac25_nine_class_maps(mapserver):
     st, _, body = _get(mapserver, "/maps/index.json")
     assert st == 200
     got = json.loads(body)["maps"]
-    exp = expected_maps()
-    assert exp, "no served nine-class maps on disk: nothing to test"
+    root = FX.inference_dir()
+    exp = expected_maps(root)
+    assert len(exp) == 8, exp                       # four patches in each of the fixture's two runs
     assert sorted((m["run"], m["file"]) for m in got) == exp
-    # the served run (H_p13a05, seed block 0: oslo and the p00xx random patches) plus the comparison runs,
-    # each under its own block label so the picker can tell them apart
-    served = [m for m in got if m["run"] == "nature4_20261210_154801_20261118b_XPc2rNo_rv02_s0"]
-    assert {m["block"] for m in served} == {"s0", "s0 sharp"} and {"oslo", "p0000"} <= {m["patch"] for m in served}
+    # each run under its own block label so the picker can tell them apart
+    assert {m["block"] for m in got} == {FX.block_a(), FX.block_b()}
+    assert {m["patch"] for m in got} == {"cov_p0026", "cov_p0070", "oslo", "xian_slide4"}
     for m in got:
-        base = "s0" if m["run"] == "nature4_20261210_154801_20261118b_XPc2rNo_rv02_s0" else EXTRA_RUNS[m["run"]]
+        rm = RUN_RE.match(m["run"])
+        base = f"s{rm.group(1)}" if rm else EXTRA_RUNS[m["run"]]
         sharp = m["file"].endswith("_nine_sharp.tif")
         assert m["block"] == base + (" sharp" if sharp else "")
         # the sharpened map shares the plain map's posterior (sharpening moves the arg-max only)
         assert m["probs"] in (None, m["patch"] + "_nature4_nine_probs.tif")
     for m in got:  # bounds / epsg / size agree with the file itself
-        with rasterio.open(INFER / m["run"] / m["file"]) as r:
+        with rasterio.open(root / m["run"] / m["file"]) as r:
             assert r.crs.to_epsg() == m["epsg"] and [r.width, r.height] == m["size"]
             lo = pyproj.Transformer.from_crs(r.crs, 4326, always_xy=True).transform(r.bounds.left, r.bounds.bottom)
             assert abs(lo[0] - m["bounds"][0]) < 0.01 and abs(lo[1] - m["bounds"][1]) < 0.01
@@ -234,7 +239,7 @@ def test_traversal_and_unlisted_files_are_refused(mapserver, path):
 def test_range_requests(mapserver):
     m = json.loads(_get(mapserver, "/maps/index.json")[2])["maps"][0]
     url = f"/maps/{m['run']}/{m['file']}"
-    full = (INFER / m["run"] / m["file"]).read_bytes()
+    full = (FX.inference_dir() / m["run"] / m["file"]).read_bytes()
     st, h, body = _get(mapserver, url)
     assert st == 200 and body == full and h["accept-ranges"] == "bytes"
     st, h, body = _get(mapserver, url, {"Range": "bytes=0-7"})
@@ -662,9 +667,9 @@ def test_live_server_discovers_a_new_map_between_two_requests_and_survives_error
     proc, port = _serve(tmp_path, inf)
     try:
         assert json.loads(_get(port, "/maps/index.json")[2])["maps"] == []
-        run = "nature4_20261210_154801_20261118b_XPc2rNo_rv02_s0"
+        run = FX.runs()[0]
         (inf / run).mkdir()
-        src = next(INFER.glob(f"{run}/p00*_nature4_nine.tif"))
+        src = FX.mapspec("cov_p0026")
         shutil.copy(src, inf / run / "a_nature4_nine.tif")
         (inf / run / "a_nature4_nine.qml").write_text("<qgis/>")
         got = json.loads(_get(port, "/maps/index.json")[2])["maps"]            # same server, no restart
