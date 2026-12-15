@@ -78,7 +78,8 @@ import { PatchPicker } from "./ui/patch-picker.js";
 import type { StripPatch } from "./ui/patch-strip.js";
 import { PatchStrip } from "./ui/patch-strip.js";
 import type { IndexEntry, PatchMap } from "./patchmap/load.js";
-import { classAt, classAtUtmCell, fetchIndex, loadPatch, loadProbs, NODATA, PROB_SCALE } from "./patchmap/load.js";
+import { classAt, classAtUtmCell, fetchIndex, loadPatch, loadProbs, NODATA, prefetchPatch, PROB_SCALE } from "./patchmap/load.js";
+import { prefetch } from "./patchmap/filecache.js";
 import { indexFromFiles } from "./patchmap/local.js";
 import type { LocalMosaicLayer } from "./layers/local-mosaic.js";
 import { allLayers as allMosaicLayers, classesAtCells, looksLikeMosaic, onMosaicError, openLocalMosaics, valueAt as mosaicValueAt } from "./layers/local-mosaic.js";
@@ -1569,7 +1570,9 @@ export default function App() {
         mapRef.current?.fitBounds([[w, s2], [e, n]], { padding: { top: 40, bottom: 40, left: 400, right: 440 }, duration: 0 });
         notes.push(`country map${names.length > 1 ? "s" : ""} ${names.join(", ")} (under Basemap & overlays)`);
       }
-      const found = await indexFromFiles(files);
+      // the list is up as soon as the folder is listed; the sidecars' bboxes (the strip's label counts) may follow, written
+      // into the same entries, and a new array makes the strip count again
+      const found = await indexFromFiles(files, () => setPatchIndex((prev) => (prev ? [...prev] : prev)));
       if (found.length) {
         // a second pick adds runs; the same run picked again replaces its entries
         setPatchIndex((prev) => {
@@ -1706,6 +1709,21 @@ export default function App() {
     }).catch((e: Error) => setProbsStatus({ entry, text: `probabilities failed: ${e.message}` }))
       .finally(() => { if (probsInFlight.current === entry) probsInFlight.current = null; });
   }, [patch, needProbs]);
+
+  // Patches ahead of time (patchmap/filecache.ts): once the shown patch is drawn, the others' class maps are read in the
+  // background, nearest in the strip first, and with a probability view on, the posterior of the two either side as well.
+  // Stepping along the strip then waits on nothing; a later pick replaces the queue rather than waiting behind it.
+  const stripKey = stripPatches.map((s) => s.name).join("\n");
+  useEffect(() => {
+    if (!patch) return;
+    const names = stripKey.split("\n"), at = names.indexOf(patch.entry.patch), block = patch.entry.block;
+    if (at < 0 || names.length < 2) return;
+    const entryOf = (name: string) => (patchIndex ?? []).find((m) => m.patch === name && m.block === block)
+      ?? (patchIndex ?? []).find((m) => m.patch === name);
+    const order: string[] = [];
+    for (let d = 1; d < names.length; d++) { if (at + d < names.length) order.push(names[at + d]!); if (at - d >= 0) order.push(names[at - d]!); }
+    prefetch(order.map((name, k) => () => { const e = entryOf(name); return e ? prefetchPatch(e, needProbs && k < 4) : Promise.resolve(); }));
+  }, [patch?.entry, stripKey, patchIndex, needProbs]);
 
   // The picture is rebuilt when the patch or its filters change; opacity is a layer prop, not a rebuild. The previous
   // bitmaps are closed only once the new ones are in place and a frame has been drawn from them (never on a timer).

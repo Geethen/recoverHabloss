@@ -6,20 +6,30 @@ import type { GridGeo, LonLat } from "./geo.js";
 import { cellAt, fromUTM, gridBounds, RES, toUTM } from "./geo.js";
 import type { Legend } from "./qml.js";
 import { decodeEntities, parseAttrs, parseQml } from "./qml.js";
+import { fileBytes, urlBytes } from "./filecache.js";
 import { pickedFile } from "./local.js";
 
-/** One file of a run: from the folder the user picked (local.ts) when it is there, else from the server's /maps/. */
-async function readRunFile(run: string, file: string, base: string): Promise<Response> {
+/** The bytes of one file of a run: from the folder the user picked (local.ts) when it is there, else from the server's
+ *  /maps/. Either way through filecache.ts: read once per session (and, from a picked folder, once per computer). */
+function runFileBytes(run: string, file: string, base: string): Promise<ArrayBuffer> {
   const f = pickedFile(run, file);
-  if (f) return new Response(f);
-  return fetch(`${base}/maps/${encodeURIComponent(run)}/${encodeURIComponent(file)}`);
+  const p = f ? fileBytes(f, `${run}/${file}`) : urlBytes(`${base}/maps/${encodeURIComponent(run)}/${encodeURIComponent(file)}`);
+  return p.catch((e: Error) => { throw new Error(`${file}: ${e.message}`); });
+}
+/** Read a patch's files ahead of time, so picking it later costs no wait on the share: the class map and its legend, and
+ *  with `probs` its posterior too (~50x the bytes, so only for the patches next to the one shown). */
+export function prefetchPatch(entry: IndexEntry, probs: boolean, base = ""): Promise<unknown> {
+  return Promise.all([runFileBytes(entry.run, entry.file, base), runFileBytes(entry.run, entry.qml, base),
+    ...(probs && entry.probs ? [runFileBytes(entry.run, entry.probs, base)] : [])]);
 }
 
 export interface IndexEntry {
   run: string; block: string; patch: string; file: string; qml: string;
   /** step 3: the `*_nine_probs.tif` beside it (9 bands, posterior x 250), or null */
   probs: string | null;
-  bounds: [number, number, number, number] | null; epsg: number | null; size: [number, number] | null; bytes: number;
+  bounds: [number, number, number, number] | null; epsg: number | null; size: [number, number] | null;
+  /** the class map's size in bytes (0 for a folder-API file not yet read: filecache.ts) */
+  bytes: number;
 }
 export interface PatchMap {
   entry: IndexEntry;
@@ -44,10 +54,8 @@ export async function fetchIndex(base = ""): Promise<IndexEntry[]> {
 }
 
 export async function loadPatch(entry: IndexEntry, base = ""): Promise<PatchMap> {
-  const [tifRes, qmlRes] = await Promise.all([readRunFile(entry.run, entry.file, base), readRunFile(entry.run, entry.qml, base)]);
-  if (!tifRes.ok) throw new Error(`${entry.file}: HTTP ${tifRes.status}`);
-  if (!qmlRes.ok) throw new Error(`${entry.qml}: HTTP ${qmlRes.status}`);
-  return decodePatch(entry, await tifRes.arrayBuffer(), await qmlRes.text());
+  const [tif, qml] = await Promise.all([runFileBytes(entry.run, entry.file, base), runFileBytes(entry.run, entry.qml, base)]);
+  return decodePatch(entry, tif, new TextDecoder().decode(qml));
 }
 
 /** The decoding half of `loadPatch`, on bytes already in hand (the node tests call it on files on disk). */
@@ -93,9 +101,7 @@ export { toUTM };
  *  in the qml's code order. */
 export async function loadProbs(p: PatchMap, base = ""): Promise<PatchProbs> {
   if (!p.entry.probs) throw new Error(`${p.entry.patch}: no probability map beside the class map`);
-  const r = await readRunFile(p.entry.run, p.entry.probs, base);
-  if (!r.ok) throw new Error(`${p.entry.probs}: HTTP ${r.status}`);
-  return decodeProbs(p, await r.arrayBuffer());
+  return decodeProbs(p, await runFileBytes(p.entry.run, p.entry.probs, base));
 }
 
 export async function decodeProbs(p: PatchMap, tif: ArrayBuffer): Promise<PatchProbs> {

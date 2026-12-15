@@ -13,14 +13,16 @@
 // share is mounted at LINUX_MOUNT (/data/P-Prosjekter2), paths are written with "/", and the GTK dialog opens in the
 // home folder, so connecting copies the data/inference path for its location bar (Ctrl+L).
 //
-// Folders on the share are walked with MAX_PARALLEL requests in flight, not one at a time: every getFile() and every
-// sidecar read is a round trip to the file server, and a 650-file run folder over a VPN spent most of its opening
-// time waiting on them in turn.
+// Every request to the share is a round trip, and a 650-file run folder over a VPN spent most of its opening time
+// waiting on them one after another. Now a folder opens as its listing only: files are fetched when first read
+// (filecache.ts, which also keeps the folder's index and the files read across sessions), and what must be read is
+// read MAX_PARALLEL at a time.
 //
 // Either way the files are read where they are; the result is a list of Files with their paths kept
 // (layers/local-mosaic.ts `setRelativePath`), which patchmap/local.ts and layers/local-mosaic.ts sort into runs
 // and mosaics.
 import { setRelativePath } from "../layers/local-mosaic.js";
+import { lazyFile } from "./filecache.js";
 
 /** Where the maps live, as a labeller on Windows sees the project drive. */
 export const INFERENCE_PATH = "P:\\155069_habloss\\Geethen\\recoverHabloss\\data\\inference";
@@ -97,20 +99,21 @@ async function readable(h: DirHandle, ask: boolean): Promise<boolean> {
   return ask && (await h.requestPermission({ mode: "read" })) === "granted";
 }
 
-/** Every file under a directory handle, its path starting with the directory's own name (as a folder input's).
- *  The listing is one request per folder; the getFile() calls, one round trip each, go MAX_PARALLEL at a time. */
+/** Every file under a directory handle, its path starting with the directory's own name (as a folder input's). The
+ *  listing is one request per folder (subfolders side by side), and nothing more: the files are lazy stand-ins
+ *  (filecache.ts), each fetched from the share only when its contents are first read. */
 async function filesUnder(dir: DirHandle, prefix = dir.name): Promise<File[]> {
-  const files: [FileSystemFileHandle, string][] = [];
+  const files: File[] = [];
   const walk = async (d: DirHandle, pre: string): Promise<void> => {
     const subs: Promise<void>[] = [];
     for await (const h of d.values()) {
-      if (h.kind === "file") files.push([h as FileSystemFileHandle, `${pre}/${h.name}`]);
+      if (h.kind === "file") { const f = lazyFile(h as FileSystemFileHandle); setRelativePath(f, `${pre}/${h.name}`); files.push(f); }
       else subs.push(walk(h as DirHandle, `${pre}/${h.name}`));
     }
     await Promise.all(subs);
   };
   await walk(dir, prefix);
-  return mapLimit(files, async ([h, path]) => { const f = await h.getFile(); setRelativePath(f, path); return f; });
+  return files;
 }
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase(); // the share is case-insensitive
