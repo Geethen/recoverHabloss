@@ -42,11 +42,15 @@ function decoder(): Worker | null {
       waiting.delete(ev.data.id);
       if (ev.data.error !== undefined) cb.bad(new Error(ev.data.error)); else cb.ok(ev.data);
     };
-    w.onerror = () => {
+    // the worker died, or a reply could not be read (no id to answer it by): everything waiting is decoded here instead
+    const down = () => {
       worker = null;
+      w.terminate();
       for (const cb of waiting.values()) cb.bad(new WorkerDown());
       waiting.clear();
     };
+    w.onerror = down;
+    w.onmessageerror = down;
     worker = w;
   } catch { worker = null; }
   return worker;
@@ -58,7 +62,8 @@ async function offThread<T>(msg: Record<string, unknown>, here: () => Promise<T>
     return await new Promise<T>((ok, bad) => {
       const id = ++seq;
       waiting.set(id, { ok: ok as (v: unknown) => void, bad });
-      w.postMessage({ ...msg, id });
+      try { w.postMessage({ ...msg, id }); }
+      catch { waiting.delete(id); bad(new WorkerDown()); }       // could not be sent (cloning failed): decode it here
     });
   } catch (e) {
     if (e instanceof WorkerDown) return here();

@@ -75,26 +75,35 @@ async function diskGet(k: string): Promise<ArrayBuffer | null> {
   try { const r = await (await caches.open(DISK)).match(diskUrl(k)); return r ? await r.arrayBuffer() : null; }
   catch { return null; }
 }
-let puts = 0;
+let puts = 0, epoch = 0;
 function diskPut(k: string, b: ArrayBuffer): void {
   if (!hasDisk()) return;
+  const mine = epoch;
   void (async () => {
+    let c: Cache | null = null;
     try {
-      const c = await caches.open(DISK);
+      if (mine !== epoch) return;                                  // the cache was emptied since this read started
+      c = await caches.open(DISK);
       await c.put(diskUrl(k), new Response(b));                    // the body is a copy: the caller keeps `b`
       if (++puts % 16 === 0) await pruneDisk(c);
-    } catch { /* quota or a private window: the share is still there */ }
+    } catch (e) {
+      // the browser's quota for this site is below DISK_CAP: make room, so the cache keeps working once full
+      if (c && (e as DOMException)?.name === "QuotaExceededError") await pruneDisk(c, true).catch(() => undefined);
+      /* else a private window: the share is still there */
+    }
   })();
 }
-/** Over DISK_CAP (the whole origin's use, as the browser estimates it): drop the oldest quarter of the entries. */
-async function pruneDisk(c: Cache): Promise<void> {
-  const est = await navigator.storage?.estimate?.();
-  if (!est?.usage || est.usage <= DISK_CAP) return;
+/** Over DISK_CAP (the whole origin's use, as the browser estimates it), or `force`d: drop the oldest quarter. */
+async function pruneDisk(c: Cache, force = false): Promise<void> {
+  const est = force ? null : await navigator.storage?.estimate?.();
+  if (!force && (!est?.usage || est.usage <= DISK_CAP)) return;
   const keys = await c.keys();                                     // insertion order: oldest first
   await Promise.all(keys.slice(0, Math.ceil(keys.length / 4)).map((k) => c.delete(k)));
 }
 /** Empty the cache of map files on this computer (and in memory). */
 export async function clearFileCache(): Promise<void> {
+  stopPrefetch();                                                  // or the queue fills it again straight away
+  epoch++;
   mem.clear(); memBytes = 0;
   if (hasDisk()) await caches.delete(DISK).catch(() => false);
   await idb("readwrite", (s) => s.clear()).catch(() => undefined);

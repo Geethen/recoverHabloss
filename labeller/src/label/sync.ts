@@ -19,6 +19,7 @@ import { EXPORT_COLS, recordFromExport, slugExpert } from "./store.js";
  *  servers -- the sheet is off, so test and development labels never reach the campaign's sheet. Absent = every host. */
 type Cfg = { sheetUrl?: string; submitToken?: string; hosts?: string[] };
 let cfg: Cfg | null = null;
+let cfgLoading: Promise<Cfg> | null = null;
 const forHere = (c: Cfg | undefined): Cfg =>
   !c ? {} : c.hosts && !c.hosts.includes(location.hostname) ? { ...c, sheetUrl: "" } : c;
 /** labeller-config.js, once (a missing file is "no sheet"). */
@@ -26,13 +27,14 @@ export function loadSheetConfig(): Promise<Cfg> {
   if (cfg) return Promise.resolve(cfg);
   const have = (globalThis as { LABELLER_CONFIG?: Cfg }).LABELLER_CONFIG;
   if (have) return Promise.resolve((cfg = forHere(have)));
-  return new Promise((ok) => {
+  // one load at a time; a failed one (offline start) is not remembered, so the next call tries again
+  return (cfgLoading ??= new Promise<Cfg>((ok) => {
     const el = document.createElement("script");
     el.src = `${import.meta.env.BASE_URL}labeller-config.js`;
     el.onload = () => ok((cfg = forHere((globalThis as { LABELLER_CONFIG?: Cfg }).LABELLER_CONFIG)));
-    el.onerror = () => ok((cfg = {}));
+    el.onerror = () => { el.remove(); cfgLoading = null; ok({}); };
     document.head.appendChild(el);
-  });
+  }));
 }
 
 export type SyncStatus = { state: "off" | "sent" | "waiting" | "sending" | "error"; waiting: number; message: string };
@@ -42,11 +44,18 @@ export function onSyncStatus(f: (s: SyncStatus) => void): () => void { listeners
 function setStatus(s: SyncStatus): void { status = s; for (const f of listeners) f(s); }
 
 // ---- what was sent, per expert ----------------------------------------------------------------------------------
-type Sent = { labels: Record<string, { s: string; c: string; b: string }>; checked: Record<string, string> };
+/** `del`: when a label or mark was first seen deleted here (id / patch -> ISO time). The tombstone carries THAT time,
+ *  however late it is sent: an offline delete sent an hour later must not beat a re-label made in that hour. */
+type Sent = { labels: Record<string, { s: string; c: string; b: string }>; checked: Record<string, string>;
+  del: { labels: Record<string, string>; checked: Record<string, string> } };
 const lsSentKey = (expertId: string) => `labeller:sheet-sent:v1:${expertId}`;
 function loadSent(expertId: string): Sent {
-  try { return { labels: {}, checked: {}, ...JSON.parse(localStorage.getItem(lsSentKey(expertId)) ?? "{}") }; }
-  catch { return { labels: {}, checked: {} }; }
+  const empty = (): Sent => ({ labels: {}, checked: {}, del: { labels: {}, checked: {} } });
+  try {
+    const s = Object.assign(empty(), JSON.parse(localStorage.getItem(lsSentKey(expertId)) ?? "{}")) as Sent;
+    s.del = Object.assign({ labels: {}, checked: {} }, s.del);
+    return s;
+  } catch { return empty(); }
 }
 function saveSent(expertId: string, s: Sent): void {
   try { localStorage.setItem(lsSentKey(expertId), JSON.stringify(s)); } catch { /* resent next time: harmless */ }
@@ -60,58 +69,78 @@ function sig(o: object): string {
 }
 const TOMBSTONE = "deleted";
 
-function labelRow(r: LabelRecord): Record<string, unknown> {
+/** The row sent for `r` from `expertId`'s workspace. The key's expert is the workspace's, not the record's: a CSV
+ *  exported by someone else (or before a name was typed) and imported here is this expert's label now, and sent under
+ *  another id it would overwrite that expert's row and never come back to this one. */
+function labelRow(r: LabelRecord, expertId: string): Record<string, unknown> {
   const o: Record<string, unknown> = {};
   for (const c of EXPORT_COLS) {
     const v = (r as unknown as Record<string, unknown>)[c];
     o[c] = Array.isArray(v) ? v.join("|") : v ?? "";
   }
+  o.expert_id = expertId;
   return o;
 }
 
-// ---- the current expert's state ----------------------------------------------------------------------------------
+// ---- every expert's state seen this session ------------------------------------------------------------------------
+// One entry per expert this tab has shown, kept after switching: what one labeller saved just before the switch is
+// still sent (a flush goes through every expert with something waiting), and the status line is the shown expert's.
+type Local = { labels: Record<string, LabelRecord>; checked: Record<string, CheckedPatch> };
+const local = new Map<string, Local>();
 let expertName = "";
-let labelsNow: Record<string, LabelRecord> = {};
-let checkedNow: Record<string, CheckedPatch> = {};
 let timer: ReturnType<typeof setTimeout> | null = null;
 let inFlight = false, failures = 0;
 
 type Pending = { labels: { id: string; row: Record<string, unknown>; s: string; c: string; b: string }[]; checked: { patch: string; row: Record<string, unknown>; s: string }[] };
-function pending(): Pending {
-  const sent = loadSent(slugExpert(expertName));
+function pending(who: string): Pending {
   const out: Pending = { labels: [], checked: [] };
-  for (const [id, r] of Object.entries(labelsNow)) {
-    const s = sig(labelRow(r));
-    if (sent.labels[id]?.s !== s) out.labels.push({ id, row: labelRow(r), s, c: r.campaign, b: r.batch_id });
+  const now = local.get(who);
+  if (!now || !who.trim()) return out;
+  const id = slugExpert(who), sent = loadSent(id);
+  let dirty = false;
+  const firstSeen = (m: Record<string, string>, k: string) => (m[k] ??= ((dirty = true), new Date().toISOString()));
+  for (const [pid, r] of Object.entries(now.labels)) {
+    const row = labelRow(r, id), s = sig(row);
+    if (sent.del.labels[pid]) { delete sent.del.labels[pid]; dirty = true; }
+    if (sent.labels[pid]?.s !== s) out.labels.push({ id: pid, row, s, c: r.campaign, b: r.batch_id });
   }
-  for (const [id, was] of Object.entries(sent.labels)) {
-    if (labelsNow[id] || was.s === TOMBSTONE) continue;
-    out.labels.push({ id, s: TOMBSTONE, c: was.c, b: was.b, row: {
-      campaign: was.c, batch_id: was.b, point_id: id, expert_id: slugExpert(expertName), labeller: expertName.trim(),
-      deleted_at: new Date().toISOString() } });
+  for (const [pid, was] of Object.entries(sent.labels)) {
+    if (now.labels[pid] || was.s === TOMBSTONE) continue;
+    out.labels.push({ id: pid, s: TOMBSTONE, c: was.c, b: was.b, row: {
+      campaign: was.c, batch_id: was.b, point_id: pid, expert_id: id, labeller: who.trim(),
+      deleted_at: firstSeen(sent.del.labels, pid) } });
   }
-  for (const [patch, m] of Object.entries(checkedNow)) {
-    const row = { ...m, cleared_at: "" };
+  for (const [patch, m] of Object.entries(now.checked)) {
+    const row = { ...m, expert_id: id, cleared_at: "" };
     const s = sig(row);
+    if (sent.del.checked[patch]) { delete sent.del.checked[patch]; dirty = true; }
     if (sent.checked[patch] !== s) out.checked.push({ patch, row, s });
   }
   for (const [patch, was] of Object.entries(sent.checked)) {
-    if (checkedNow[patch] || was === TOMBSTONE) continue;
-    out.checked.push({ patch, s: TOMBSTONE, row: { patch, expert_id: slugExpert(expertName), labeller: expertName.trim(),
-      cleared_at: new Date().toISOString() } });
+    if (now.checked[patch] || was === TOMBSTONE) continue;
+    out.checked.push({ patch, s: TOMBSTONE, row: { patch, expert_id: id, labeller: who.trim(),
+      cleared_at: firstSeen(sent.del.checked, patch) } });
   }
+  if (dirty) saveSent(id, sent);
   return out;
 }
 function count(p: Pending): number { return p.labels.length + p.checked.length; }
+/** The experts with something waiting, the shown one last (its status is what the line reports). */
+function waitingExperts(): string[] {
+  return [...local.keys()].filter((w) => w !== expertName && count(pending(w)) > 0).concat(expertName.trim() ? [expertName] : []);
+}
+const othersWaiting = (): boolean => waitingExperts().some((w) => w !== expertName);
 
 /** The labels and checked marks as they are now (App calls this on every change): sends what changed, soon. */
 export function noteLocal(expert: string, labels: Record<string, LabelRecord>, checked: Record<string, CheckedPatch>): void {
-  expertName = expert; labelsNow = labels; checkedNow = checked;
+  expertName = expert;
+  if (expert.trim()) local.set(expert, { labels, checked });
   if (!cfg?.sheetUrl || !expert.trim()) { setStatus({ state: "off", waiting: 0, message: cfg?.sheetUrl ? "no labeller name" : "" }); return; }
-  const n = count(pending());
+  const n = count(pending(expert));
   if (!inFlight) setStatus(n ? { state: status.state === "error" ? "error" : "waiting", waiting: n, message: status.state === "error" ? status.message : "" }
     : { state: "sent", waiting: 0, message: "" });
-  schedule(n ? 1500 : null);
+  // another expert's unsent work (a switch within the delay) keeps the timer going too
+  schedule(n || othersWaiting() ? 1500 : null);
 }
 function schedule(ms: number | null): void {
   if (timer) { clearTimeout(timer); timer = null; }
@@ -120,53 +149,62 @@ function schedule(ms: number | null): void {
 
 const MAX_ROWS = 200, MAX_BYTES = 1_500_000;
 async function post(body: object): Promise<{ ok: boolean; accepted?: string[]; error?: string }> {
-  const r = await fetch(cfg!.sheetUrl!, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(body) });
+  const text = JSON.stringify(body);
+  // keepalive lets a post started as the tab closes finish (browsers allow it for bodies under 64 KB)
+  const r = await fetch(cfg!.sheetUrl!, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: text,
+    keepalive: text.length < 60_000 });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return r.json();
 }
-/** Send everything waiting, in posts of at most MAX_ROWS rows / MAX_BYTES. Retried with backoff while anything waits. */
+/** Send everything waiting, in posts of at most MAX_ROWS rows / MAX_BYTES, for every expert with something waiting.
+ *  Retried with backoff while anything waits. */
 export async function flush(): Promise<void> {
-  if (inFlight || !cfg?.sheetUrl || !expertName.trim()) return;
-  const who = expertName, id = slugExpert(who);
-  const p = pending();
-  if (!count(p)) { setStatus({ state: "sent", waiting: 0, message: "" }); return; }
+  if (inFlight || !cfg?.sheetUrl) return;
+  const experts = waitingExperts();
+  if (!experts.some((w) => count(pending(w)))) { if (expertName.trim()) setStatus({ state: "sent", waiting: 0, message: "" }); return; }
   inFlight = true;
-  setStatus({ state: "sending", waiting: count(p), message: "" });
   try {
-    const base = { token: cfg.submitToken ?? "", expert_id: id, labeller: who.trim() };
-    for (let i = 0; i < p.labels.length;) {
-      const part: typeof p.labels = [];
-      let bytes = 0;
-      while (i < p.labels.length && part.length < MAX_ROWS && (part.length === 0 || bytes < MAX_BYTES)) {
-        bytes += JSON.stringify(p.labels[i]!.row).length; part.push(p.labels[i++]!);
-      }
-      const res = await post({ ...base, action: "submit", rows: part.map((x) => x.row) });
-      if (!res.ok) throw new SheetError(res.error ?? "the sheet refused the labels");
-      const acc = new Set(res.accepted ?? []);
-      const sent = loadSent(id);
-      for (const x of part) if (acc.has(x.id)) sent.labels[x.id] = { s: x.s, c: x.c, b: x.b };
-      saveSent(id, sent);
-    }
-    if (p.checked.length) {
-      const res = await post({ ...base, action: "checked", rows: p.checked.map((x) => x.row) });
-      if (!res.ok) throw new SheetError(res.error ?? "the sheet refused the checked marks");
-      const acc = new Set(res.accepted ?? []);
-      const sent = loadSent(id);
-      for (const x of p.checked) if (acc.has(x.patch)) sent.checked[x.patch] = x.s;
-      saveSent(id, sent);
-    }
+    for (const who of experts) await flushOne(who);
     failures = 0;
     inFlight = false;
     // an edit made while this was in flight has a new signature, so it is still pending: go round again
-    const left = expertName === who ? count(pending()) : 0;
+    const left = count(pending(expertName)), others = othersWaiting();
     setStatus(left ? { state: "waiting", waiting: left, message: "" } : { state: "sent", waiting: 0, message: "" });
-    schedule(left ? 500 : null);
+    schedule(left || others ? 500 : null);
   } catch (e) {
     inFlight = false;
     failures++;
-    const left = expertName === who ? count(pending()) : 0;
-    setStatus({ state: "error", waiting: left, message: e instanceof SheetError ? e.message : "not reachable (offline?)" });
+    setStatus({ state: "error", waiting: count(pending(expertName)), message: e instanceof SheetError ? e.message : "not reachable (offline?)" });
     schedule(Math.min(60_000, 5_000 * 2 ** (failures - 1)));
+  }
+}
+async function flushOne(who: string): Promise<void> {
+  const id = slugExpert(who);
+  const p = pending(who);
+  if (!count(p)) return;
+  if (who === expertName) setStatus({ state: "sending", waiting: count(p), message: "" });
+  const base = { token: cfg!.submitToken ?? "", expert_id: id, labeller: who.trim() };
+  for (let i = 0; i < p.labels.length;) {
+    const part: typeof p.labels = [];
+    let bytes = 0;
+    while (i < p.labels.length && part.length < MAX_ROWS && (part.length === 0 || bytes < MAX_BYTES)) {
+      bytes += JSON.stringify(p.labels[i]!.row).length; part.push(p.labels[i++]!);
+    }
+    const res = await post({ ...base, action: "submit", rows: part.map((x) => x.row) });
+    if (!res.ok) throw new SheetError(res.error ?? "the sheet refused the labels");
+    const acc = new Set(res.accepted ?? []);
+    const sent = loadSent(id);
+    for (const x of part) if (acc.has(x.id)) { sent.labels[x.id] = { s: x.s, c: x.c, b: x.b }; if (x.s !== TOMBSTONE) delete sent.del.labels[x.id]; }
+    saveSent(id, sent);
+  }
+  for (let i = 0; i < p.checked.length; i += MAX_ROWS) {
+    const part = p.checked.slice(i, i + MAX_ROWS);
+    const res = await post({ ...base, action: "checked", rows: part.map((x) => x.row) });
+    if (!res.ok) throw new SheetError(res.error ?? "the sheet refused the checked marks");
+    const acc = new Set(res.accepted ?? []);
+    const sent = loadSent(id);
+    for (const x of part) if (acc.has(x.patch)) sent.checked[x.patch] = x.s;
+    saveSent(id, sent);
   }
 }
 class SheetError extends Error {}
@@ -193,17 +231,21 @@ export async function pull(expert: string, current: () => { labels: Record<strin
   let got = 0;
   for (const raw of res.rows ?? []) {
     const r = str(raw);
-    const have = nextL[r.point_id!];
+    const have = nextL[r.point_id!], was = sent.labels[r.point_id!];
     if (r.deleted_at) {
       if (have && time(r.deleted_at) > time(have.labelled_at)) { delete nextL[r.point_id!]; got++; }
       if (!nextL[r.point_id!]) sent.labels[r.point_id!] = { s: TOMBSTONE, c: r.campaign!, b: r.batch_id! };
       continue;
     }
     const rec = recordFromExport(r);
-    if (!rec) continue;
+    // a row edited by hand in the sheet into something unusable is not brought in (the import's rule, store.ts)
+    if (!rec || ![rec.lon, rec.lat, rec.epsg, rec.cell_x, rec.cell_y].every(Number.isFinite) || Number.isNaN(Date.parse(rec.labelled_at))) continue;
+    const s = sig(labelRow(rec, id));
+    // deleted here and the tombstone not sent yet: the sheet still holds exactly what was sent, so the deletion stands
+    if (!have && was && was.s === s) continue;
     if (!have || time(rec.labelled_at) > time(have.labelled_at)) { nextL[rec.point_id] = rec; got++; }
     // what the sheet holds is what was sent: the label is "sent" if the local copy is this one
-    if (sig(labelRow(nextL[rec.point_id]!)) === sig(labelRow(rec))) sent.labels[rec.point_id] = { s: sig(labelRow(rec)), c: rec.campaign, b: rec.batch_id };
+    if (sig(labelRow(nextL[rec.point_id]!, id)) === s) sent.labels[rec.point_id] = { s, c: rec.campaign, b: rec.batch_id };
   }
   for (const raw of res.checked ?? []) {
     const r = str(raw);
@@ -213,12 +255,20 @@ export async function pull(expert: string, current: () => { labels: Record<strin
       if (!nextC[r.patch!]) sent.checked[r.patch!] = TOMBSTONE;
       continue;
     }
-    const m: CheckedPatch = { patch: r.patch!, block: r.block ?? "", run: r.run ?? "", expert_id: r.expert_id ?? id,
+    const m: CheckedPatch = { patch: r.patch!, block: r.block ?? "", run: r.run ?? "", expert_id: id,
       labeller: r.labeller ?? "", checked_at: r.checked_at ?? "", labels_at_check: Number(r.labels_at_check || 0) };
+    const s = sig({ ...m, cleared_at: "" });
+    if (!have && sent.checked[m.patch] === s) continue;          // cleared here, not sent yet
     if (!have || time(m.checked_at) > time(have.checked_at)) { nextC[m.patch] = m; got++; }
-    if (sig({ ...nextC[m.patch]!, cleared_at: "" }) === sig({ ...m, cleared_at: "" })) sent.checked[m.patch] = sig({ ...m, cleared_at: "" });
+    if (sig({ ...nextC[m.patch]!, expert_id: id, cleared_at: "" }) === s) sent.checked[m.patch] = s;
   }
   saveSent(id, sent);
+  // it answered: a "not reachable" left by an earlier try is no longer true
+  if (status.state === "error" && expert === expertName) {
+    const n = count(pending(expert));
+    setStatus(n ? { state: "waiting", waiting: n, message: "" } : { state: "sent", waiting: 0, message: "" });
+    if (n) schedule(500);
+  }
   return { labels: nextL, checked: nextC, got };
 }
 

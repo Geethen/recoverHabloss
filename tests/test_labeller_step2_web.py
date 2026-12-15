@@ -100,7 +100,7 @@ def browser():
 
 
 class Session:
-    def __init__(self, browser, url, viewport=(1500, 900)):
+    def __init__(self, browser, url, viewport=(1500, 900), before=None):
         self.errors: list[str] = []
         self.dialogs: list[str] = []
         self.warnings: list[str] = []
@@ -112,6 +112,8 @@ class Session:
         self.page.on("pageerror", lambda e: self.errors.append(f"pageerror: {e}"))
         self.page.on("console", self._console)
         self.page.on("dialog", self._dialog)
+        if before:
+            before(self.ctx)                          # routes that must be in place before the page loads
         self.page.goto(url)
         self.ready()
 
@@ -1267,3 +1269,136 @@ def test_each_opened_set_replaces_the_strip_and_decodes_off_the_main_thread(brow
         assert not errors, errors
     finally:
         ctx.close()
+
+
+def test_every_labelling_tool_saves_to_the_sheet(browser, server):
+    """Each way of making a label -- a cell with flags and notes, "cannot interpret", a point sample, a polygon, a box,
+    a paint stroke, a paint stroke limited to a map class -- plus an edit, a delete and a checked mark, against the real
+    Code.gs (tests/gas_fake.mjs): every row in the sheet equals the label the browser stored, field by field."""
+    port = _free_port()
+    fake = subprocess.Popen([NODE, str(ROOT / "tests" / "gas_fake.mjs"), "serve", str(port), "tok"], stdout=subprocess.PIPE, text=True)
+    try:
+        assert fake.stdout.readline().startswith("ready")
+        sheet = f"http://127.0.0.1:{port}/exec"
+        cfg = f"window.LABELLER_CONFIG = {{ sheetUrl: '{sheet}', submitToken: 'tok' }};"
+        s = Session(browser, server, before=lambda ctx: ctx.route(
+            "**/labeller-config.js", lambda r: r.fulfill(content_type="text/javascript", body=cfg)))
+        # once the map is up, no more internet: basemap and imagery tiles are not what is tested, and how fast the
+        # network answered made this test take 40 s one run and 450 s the next (tiles decoded in software rendering)
+        s.ctx.route(re.compile(r"^https?://(?!127\.0\.0\.1|localhost)"), lambda r: r.abort())
+        p = s.page
+        t = lambda tid: p.locator(f"[data-testid={tid}]")                                       # noqa: E731
+        keys = lambda *ks: [p.keyboard.press(k) for k in ks]                                     # noqa: E731
+        n = [0]
+
+        def saved():
+            n[0] += 1
+            p.wait_for_function(f"document.querySelector('[data-testid=saved-count]').textContent.startsWith('{n[0]} ')", timeout=15000)
+
+        p.locator("#ov-embed").uncheck(force=True)
+        t("expert").fill("Ann"); t("expert").press("Enter")
+        tif = _mapspec("cov_p0070")
+        s.pick_patch("cov_p0070")
+        with rasterio.open(tif) as r:
+            arr, nd = r.read(1), r.nodata
+        h, w = arr.shape
+        p.evaluate("([lon, lat]) => window.__labellerMap.jumpTo({ center: [lon, lat], zoom: 15 })", list(_cell_lonlat(tif, h // 2, w // 2)))
+        s.wait_idle(800)
+        # 1. a cell: classes, confidence, a flag, a note (and later edited)
+        p.mouse.click(450, 120)                                # the panels cover x < 400 and x > 784
+        cell1 = t("cell-id").inner_text()
+        keys("a", "x", "2", "t")
+        t("notes").fill("first, with a comma and \"quotes\" -5")
+        keys("Control+Enter"); saved()
+        # 2. cannot interpret, with a reason
+        p.mouse.click(760, 120)
+        keys("k"); t("reason-cloud").click(); t("save").click(); saved()
+        # 3. a point sample
+        keys("o"); p.mouse.click(460, 830); keys("d", "c", "3", "Enter"); saved(); keys("Escape")
+        # 4. a polygon
+        keys("p")
+        for x, y in [(520, 300), (730, 310), (740, 560), (510, 580)]:
+            p.mouse.click(x, y)
+        keys("Enter", "a", "x", "2", "Enter"); saved()
+        poly_id = t("cell-id").inner_text()
+        keys("Escape")
+        # 5. a box (as it opens), committed
+        t("tool-box").click(); keys("Enter")
+        p.wait_for_function("document.querySelector('[data-testid=cell-id]')?.textContent === 'new polygon'")
+        keys("a", "z", "2", "Enter"); saved(); keys("Escape")
+        # 6. a paint stroke (zoomed in, as the paint test does: a cell is then several pixels)
+        p.evaluate("([lon, lat]) => window.__labellerMap.jumpTo({ center: [lon, lat], zoom: 17 })", list(_cell_lonlat(tif, h // 3, w // 3)))
+        s.wait_idle(800)
+        t("tool-paint").click()
+        for _ in range(12):
+            keys("Control+Minus")
+        for x, y in [(600, 800), (620, 800), (640, 810)]:
+            p.mouse.click(x, y)
+        p.wait_for_function("document.querySelector('[data-testid=paint-count]')?.textContent.startsWith('3 cells')", timeout=5000)
+        keys("Enter")
+        p.wait_for_function("document.querySelector('[data-testid=cell-id]')?.textContent === 'new polygon'")
+        keys("d", "c", "3", "Enter"); saved(); keys("Escape")
+        # 7. a paint stroke limited to the map's most common class (a cell mask)
+        # the class most common under the stroke itself (read from the map file at the stroke's own points)
+        with rasterio.open(tif) as r:
+            to_map = pyproj.Transformer.from_crs(4326, r.crs, always_xy=True)
+            under = []
+            for k in range(11):
+                lon, lat = s.lnglat(420 + 30 * k, 300 + 20 * k)
+                row, col = r.index(*to_map.transform(lon, lat))
+                if 0 <= row < h and 0 <= col < w and arr[row, col] != nd:
+                    under.append(int(arr[row, col]))
+        assert under, "the stroke is off the patch"
+        cls = {c: nm for c, (nm, _) in _qml(tif).items()}[max(set(under), key=under.count)]
+        t("class-mask").locator(f"button[data-class='{cls}']").click()
+        t("tool-paint").click()
+        for _ in range(4):
+            keys("Control+Equal")
+        p.mouse.move(420, 300); p.mouse.down(); p.mouse.move(720, 500, steps=10); p.mouse.up()   # clear of the paint toolbar (y < 180)
+        time.sleep(0.3)
+        keys("Enter")
+        p.wait_for_function("document.querySelector('[data-testid=cell-id]')?.textContent === 'new polygon'")
+        keys("a", "z", "3", "Enter"); saved(); keys("Escape")
+        t("class-mask").locator(f"button[data-class='{cls}']").click()
+        p.evaluate("([lon, lat]) => window.__labellerMap.jumpTo({ center: [lon, lat], zoom: 15 })", list(_cell_lonlat(tif, h // 2, w // 2)))
+        s.wait_idle(800)
+        # 8. an edit (cell 1, confidence 2 -> 3) and a delete (the polygon or box under the centre)
+        p.mouse.click(450, 120)
+        assert t("cell-id").inner_text() == cell1
+        keys("3", "Enter")
+        p.wait_for_function("document.querySelector('[data-testid=toast]')?.textContent.includes('Saved')")
+        p.mouse.click(620, 450)
+        poly_id = t("cell-id").inner_text()
+        assert poly_id.startswith("poly_")
+        keys("Delete")
+        n[0] -= 2; saved()                                       # n was one ahead after the edit (no new label)
+        # 9. the patch marked checked
+        keys("y")
+        # the sheet itself, polled: the status line is set just AFTER the render that changes the labels, so right after
+        # the last change it can still say "All labels are in the Sheet" about the state before it
+        local = s.labels()
+        for _ in range(150):
+            got = json.loads(urllib.request.urlopen(f"{sheet}?action=mine&expert=x-ann&token=tok").read())
+            live_ids = {r["point_id"] for r in got["rows"] if not r["deleted_at"]}
+            if live_ids == set(local) and [c["patch"] for c in got["checked"]] == ["cov_p0070"]:
+                break
+            p.wait_for_timeout(200)
+        p.wait_for_function("document.querySelector('[data-testid=sheet-status]')?.textContent.includes('All labels are in the Sheet')", timeout=30000)
+        rows = {r["point_id"]: r for r in got["rows"]}
+        assert rows[poly_id]["deleted_at"] and poly_id not in local
+        live = {k: v for k, v in rows.items() if not v["deleted_at"]}
+        assert set(live) == set(local) and len(local) == 6
+        channels = {r["channel"] for r in local.values()}
+        assert any(r["geometry"] for r in local.values()) and any(r.get("cell_mask") for r in local.values()), channels
+        assert local[cell1]["confidence"] == 3 and "uninterpretable" in "|".join(f for r in local.values() for f in r["flags"])
+        for pid, rec in local.items():
+            for col, want in rec.items():
+                have = live[pid].get(col, "")
+                want = "|".join(want) if isinstance(want, list) else want
+                if isinstance(want, (int, float)) and not isinstance(want, bool) and have != "":
+                    assert float(have) == float(want), (pid, col, have, want)
+                else:
+                    assert str(have) == str("" if want is None else want), (pid, col, have, want)
+        assert [c["patch"] for c in got["checked"]] == ["cov_p0070"]
+    finally:
+        fake.terminate()

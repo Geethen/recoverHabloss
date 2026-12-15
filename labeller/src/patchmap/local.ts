@@ -80,14 +80,16 @@ export async function indexFromFiles(files: Iterable<File>, onFilled?: (entries:
   if (!unread.length) return out;
   const fill = Promise.all(unread.map(async ({ run, stamp, todo }) => {
     const metas: Record<string, Meta> = {};
+    let failed = 0;
     await mapLimit(todo, async ([e, f]) => {
       try {
         const { bbox, epsg, shape } = JSON.parse(await (await realFile(f)).text()) as Meta;
         metas[`${e.patch}_nature4.json`] = { bbox, epsg, shape };
         setMeta(e, metas[`${e.patch}_nature4.json`]);
-      } catch { /* geometry is read from the tif */ }
+      } catch { failed++; /* geometry is read from the tif */ }
     });
-    storeIndex(run, stamp, metas);
+    // kept only when every sidecar was read: one dropped read (a share hiccup) must not be remembered as "no bbox"
+    if (!failed) storeIndex(run, stamp, metas);
   }));
   if (!onFilled) { await fill; return out; }
   void fill.then(() => onFilled(out));

@@ -30,7 +30,13 @@
  * 5. LONG VALUES ARE NOT TRUNCATED. A Sheets cell holds 50,000 characters, and a painted polygon's ring or cell mask
  *    can be longer: Sheets would refuse the WHOLE write, and the label would wait forever. A value over LONG_LIMIT is
  *    stored in the `long` sheet in parts, and its cell holds `@long:<received_at>:<parts>`; `mine` and `export` join
- *    it back. (Older parts of a rewritten value stay behind there, unread.)
+ *    it back. (Older parts of a rewritten value stay behind there, unread.) The parts are written BEFORE the row that
+ *    points at them, so a failed write never leaves a row pointing at nothing.
+ * 6. NEWEST WINS ON THE SHEET TOO. A row older than the one held for its key (by deleted_at, else labelled_at) is
+ *    skipped and still acknowledged: a post delayed on a computer that was offline must not overwrite a later edit
+ *    made elsewhere, nor bring a deleted label back. The sender's next pull brings the newer copy home.
+ * 7. FLUSHED UNDER THE LOCK. Sheets batches writes; SpreadsheetApp.flush() before the lock is let go, so the next
+ *    post reads this one's rows (and does not append over them).
  *
  * The client posts Content-Type: text/plain on purpose: Apps Script does not answer the CORS preflight that
  * application/json triggers. The body is still JSON, read from e.postData.contents.
@@ -88,29 +94,47 @@ function keyOf_(r) {
 function longKeyOf_(r) { return JSON.stringify([r.campaign || '', r.batch_id || '', r.point_id || '', r.expert_id || '']); }
 function checkedKeyOf_(r) { return [r.patch || '', r.expert_id || ''].join(KEY_SEP); }
 
-/** key -> sheet row, from the key columns (`cols`: 0-based column indices making the key). */
-function index_(sh, cols) {
+/** A row's time: when it was deleted, else when it was labelled (ms; -Infinity when neither parses). */
+function rowTime_(a, b) {
+  var t = Date.parse(a instanceof Date ? a.toISOString() : String(a || ''));
+  if (isNaN(t)) t = Date.parse(b instanceof Date ? b.toISOString() : String(b || ''));
+  return isNaN(t) ? -Infinity : t;
+}
+
+/** key -> {row, t}, from the key columns (`cols`: 0-based column indices making the key) and the two time columns
+ *  (`timeCols`: [deleted, labelled]). */
+function index_(sh, cols, timeCols) {
   var index = {}, last = sh.getLastRow();
   if (last < 2) return index;
   var parts = cols.map(function (c) { return sh.getRange(2, c + 1, last - 1, 1).getValues(); });
+  var times = timeCols.map(function (c) { return sh.getRange(2, c + 1, last - 1, 1).getValues(); });
   for (var i = 0; i < last - 1; i++)
-    index[parts.map(function (p) { return p[i][0]; }).join(KEY_SEP)] = i + 2;
+    index[parts.map(function (p) { return p[i][0]; }).join(KEY_SEP)] = { row: i + 2, t: rowTime_(times[0][i][0], times[1][i][0]) };
   return index;
 }
 
-/** Upsert `rows` into `sh` by `keyFn`; `toVals` turns a row into the sheet's values. Returns the rows written. */
-function upsert_(sh, cols, keyCols, rows, keyFn, toVals) {
-  var index = index_(sh, keyCols);
-  var next = sh.getLastRow() + 1, appended = [];
+/** Plan the upsert of `rows` into `sh` by `keyFn`: which rows to write where. A row OLDER than the one the sheet holds
+ *  for its key is skipped (and still accepted: the sheet has a newer copy, which the sender's next pull brings back) --
+ *  a delayed post from a computer that was offline must not overwrite a later edit, nor bring back a deleted label.
+ *  `timeOf(r)` is a row's time; `toVals` turns a row into the sheet's values and is called only for rows written.
+ *  Nothing is written here: `write_` does it, so the caller can write what the rows point at first. */
+function plan_(sh, keyCols, timeCols, rows, keyFn, timeOf, toVals) {
+  var index = index_(sh, keyCols, timeCols);
+  var next = sh.getLastRow() + 1, updates = [], appended = [], skipped = 0;
   for (var j = 0; j < rows.length; j++) {
-    var vals = toVals(rows[j]);
-    var key = keyFn(rows[j]);
-    var at = index[key];
-    if (at && at < next) sh.getRange(at, 1, 1, cols.length).setValues([vals]);
-    else if (at) appended[at - next] = vals;                       // the same key twice in one post: the later wins
-    else { index[key] = next + appended.length; appended.push(vals); }
+    var key = keyFn(rows[j]), have = index[key], t = timeOf(rows[j]);
+    if (have && have.t > t) { skipped++; continue; }
+    var vals = toVals(rows[j], j);
+    if (have && have.row < next) updates.push([have.row, vals]);
+    else if (have) appended[have.row - next] = vals;               // the same key twice in one post: the later wins
+    else { index[key] = { row: next + appended.length, t: t }; appended.push(vals); continue; }
+    have.t = t;
   }
-  if (appended.length) sh.getRange(next, 1, appended.length, cols.length).setValues(appended);
+  return { sh: sh, next: next, updates: updates, appended: appended, skipped: skipped };
+}
+function write_(plan, width) {
+  plan.updates.forEach(function (u) { plan.sh.getRange(u[0], 1, 1, width).setValues([u[1]]); });
+  if (plan.appended.length) plan.sh.getRange(plan.next, 1, plan.appended.length, width).setValues(plan.appended);
 }
 
 function doPost(e) {
@@ -126,10 +150,13 @@ function doPost(e) {
     if (action === 'checked') {
       if (!rows.length) return json_({ ok: true, accepted: [] });
       var csh = sheet_(CHECKED_NAME, CHECKED_COLS);
-      upsert_(csh, CHECKED_COLS, [CCOL.patch, CCOL.expert_id], rows, checkedKeyOf_, function (r) {
-        r.received_at = now;
-        return CHECKED_COLS.map(function (c) { var v = r[c]; return v === undefined || v === null ? '' : typeof v === 'string' && v !== '' ? "'" + v : v; });
-      });
+      write_(plan_(csh, [CCOL.patch, CCOL.expert_id], [CCOL.cleared_at, CCOL.checked_at], rows, checkedKeyOf_,
+        function (r) { return rowTime_(r.cleared_at, r.checked_at); },
+        function (r) {
+          r.received_at = now;
+          return CHECKED_COLS.map(function (c) { var v = r[c]; return v === undefined || v === null ? '' : typeof v === 'string' && v !== '' ? "'" + v : v; });
+        }), CHECKED_COLS.length);
+      SpreadsheetApp.flush();
       return json_({ ok: true, accepted: rows.map(function (r) { return r.patch; }) });
     }
     if (action !== 'submit') return json_({ ok: false, error: 'unknown action ' + action });
@@ -141,8 +168,11 @@ function doPost(e) {
 
     var sh = sheet_(SHEET_NAME, COLS);
     var longRows = [];
-    upsert_(sh, COLS, [COL.campaign, COL.batch_id, COL.point_id, COL.expert_id], rows, keyOf_, function (r) {
+    var plan = plan_(sh, [COL.campaign, COL.batch_id, COL.point_id, COL.expert_id], [COL.deleted_at, COL.labelled_at], rows, keyOf_,
+      function (r) { return rowTime_(r.deleted_at, r.labelled_at); },
+      function (r, j) {
       r.received_at = now;
+      var rev = now + '#' + j;                    // one revision per row: the same key twice in a post never shares parts
       if (Object.prototype.toString.call(r.flags) === '[object Array]') r.flags = r.flags.join('|');
       var key = longKeyOf_(r);
       return COLS.map(function (c) {
@@ -150,8 +180,8 @@ function doPost(e) {
         if (v === undefined || v === null) return '';
         if (typeof v === 'string' && v.length > LONG_LIMIT) {
           var n = Math.ceil(v.length / LONG_LIMIT);
-          for (var p = 0; p < n; p++) longRows.push(["'" + key, "'" + c, "'" + now, p, "'" + v.slice(p * LONG_LIMIT, (p + 1) * LONG_LIMIT)]);
-          return "'@long:" + now + ':' + n;
+          for (var p = 0; p < n; p++) longRows.push(["'" + key, "'" + c, "'" + rev, p, "'" + v.slice(p * LONG_LIMIT, (p + 1) * LONG_LIMIT)]);
+          return "'@long:" + rev + ':' + n;
         }
         // every string is stored as TEXT (the leading apostrophe): Sheets would otherwise read "2026-12-15T10:00:00Z" as a
         // date, "-5" as a number and "=..." as a formula, and hand back something other than what was sent
@@ -159,10 +189,15 @@ function doPost(e) {
         return v;
       });
     });
+    // the long values first, then the rows that point at them: a row is never left pointing at parts that are not there
     if (longRows.length) {
       var lsh = sheet_(LONG_NAME, LONG_COLS);
       lsh.getRange(lsh.getLastRow() + 1, 1, longRows.length, LONG_COLS.length).setValues(longRows);
+      SpreadsheetApp.flush();
     }
+    write_(plan, COLS.length);
+    // written before the lock is let go: Sheets batches writes, and the next post must read this one's rows
+    SpreadsheetApp.flush();
     logActivity_(body, rows.length);
     return json_({ ok: true, accepted: rows.map(function (r) { return r.point_id; }), stored: rows.length });
   } catch (err) {
