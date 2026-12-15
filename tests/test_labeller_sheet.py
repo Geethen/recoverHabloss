@@ -43,6 +43,14 @@ out.annAfter = g.get({ action: "mine", expert: "x-ann", token: "tok" });
 out.export = g.getText({ action: "export", token: "tok" }).split("\n").length - 1;
 out.checked = g.post({ token: "tok", action: "checked", rows: [{ patch: "p0100", expert_id: "x-ann", checked_at: "2026-12-15T10:00:00Z", labels_at_check: 0 }] });
 out.checkedMine = g.get({ action: "mine", expert: "x-ann", token: "tok" }).checked;
+// newest wins on the sheet: a delayed older post neither undoes the deletion nor overwrites a later edit
+out.stale = g.post({ token: "tok", rows: [{ ...r, notes: "stale", labelled_at: "2026-12-15T09:00:00.000Z" }] });
+out.annStale = g.get({ action: "mine", expert: "x-ann", token: "tok" });
+out.bobNew = g.post({ token: "tok", rows: [{ ...r, expert_id: "x-bob", labeller: "Bob", notes: "new", labelled_at: "2026-12-15T12:00:00.000Z" }] });
+out.bobOld = g.post({ token: "tok", rows: [{ ...r, expert_id: "x-bob", labeller: "Bob", notes: "old", labelled_at: "2026-12-15T11:30:00.000Z" }] });
+out.bob = g.get({ action: "mine", expert: "x-bob", token: "tok" });
+out.checkedOld = g.post({ token: "tok", action: "checked", rows: [{ patch: "p0100", expert_id: "x-ann", cleared_at: "2026-12-15T09:00:00Z" }] });
+out.checkedStill = g.get({ action: "mine", expert: "x-ann", token: "tok" }).checked;
 out.geomLen = r.geometry.length;
 console.log(JSON.stringify(out));
 """
@@ -64,9 +72,25 @@ def test_code_gs_upserts_per_expert_keeps_text_long_values_and_tombstones():
     (gone,) = o["annAfter"]["rows"]
     assert gone["deleted_at"] and o["export"] == 1                               # the tombstone, and only Bob exported
     assert o["checked"]["accepted"] == ["p0100"] and o["checkedMine"][0]["patch"] == "p0100"
+    # an older row is acknowledged (the sender stops resending) but does not replace the newer one
+    assert o["stale"]["accepted"] == ["32632_10_20"]
+    (still,) = o["annStale"]["rows"]
+    assert still["deleted_at"] and still["notes"] == ""
+    assert o["bobOld"]["ok"] and o["bob"]["rows"][0]["notes"] == "new"
+    assert o["checkedOld"]["ok"] and not o["checkedStill"][0]["cleared_at"]
 
 
 # ── end to end: the app against the real Code.gs (served by gas_fake.mjs) ─────────────────────────────────────────────
+
+def _until(check, timeout: float = 30.0):
+    """Poll the sheet until `check()` holds: the status line is set in an effect AFTER the render that changes the
+    labels, so for a moment after a delete it still says "All labels are in the Sheet" about the state before it."""
+    import time
+    end = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < end, "the sheet never got there"
+        time.sleep(0.2)
+
 
 def _free_port() -> int:
     with socket.socket() as s:
@@ -124,11 +148,48 @@ def test_labels_go_to_the_sheet_come_back_on_another_computer_and_deletes_follow
         assert b.cell_id() == cell
         b.keys("Delete")
         b.saved(0)
+        _until(lambda: mine()[0]["deleted_at"])
         b.status("All labels are in the Sheet")
-        assert mine()[0]["deleted_at"]
         # ... and gone here on the next start
         a.page.reload()
         a.saved(0)
+        # a deletion the sheet has not heard of yet is not undone by the next start's pull (the sheet still holds the
+        # label exactly as it was sent: the deletion is newer)
+        a.click_at(0, 80)
+        cell2 = a.cell_id()
+        a.keys("a", "z", "3", "Enter")
+        a.saved(1)
+        a.status("All labels are in the Sheet")
+        a.ctx.route(f"{sheet}*", lambda r: r.abort() if r.request.method == "POST" else r.continue_())
+        a.keys("Delete")
+        a.saved(0)
+        a.status("not yet in the Sheet")
+        # the pull on switching back to Ann (a reload would send the tombstone as the page unloads: keepalive)
+        for who in ("Bob", "Ann"):
+            name.fill(who); name.press("Enter")
+        a.status("not yet in the Sheet")
+        a.page.wait_for_timeout(1000)
+        a.saved(0)
+        a.ctx.unroute(f"{sheet}*")
+        _until(lambda: next(r for r in mine() if r["point_id"] == cell2)["deleted_at"])
+        a.status("All labels are in the Sheet")
+        # a second tab of the same browser: what it saves shows up in the first, which would otherwise write its older
+        # copy over it on its next save (and send the difference to the sheet as deletions)
+        first = a.page
+        a.page = a.ctx.new_page()
+        a.page.on("pageerror", lambda e: a.errors.append(f"pageerror: {e}"))
+        a.page.goto(server)
+        a.page.wait_for_function("window.__labellerMap != null", timeout=60000)
+        a.click_at(0, 160)
+        a.keys("a", "z", "3", "Enter")
+        a.saved(1)
+        a.page = first
+        a.saved(1)
+        a.click_at(0, -80)
+        a.keys("a", "z", "2", "Enter")
+        a.saved(2)
+        _until(lambda: sum(1 for r in mine() if not r["deleted_at"]) == 2)
+        a.status("All labels are in the Sheet")
         assert not a.errors and not b.errors, a.errors + b.errors
         a.ctx.close(); b.ctx.close()
     finally:

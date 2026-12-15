@@ -55,7 +55,7 @@ export function loadScript(token = "") {
   const ss = { getSheetByName: (n) => sheets.get(n) ?? null, insertSheet: (n) => { const s = new Sheet(n); sheets.set(n, s); return s; } };
   const out = (text) => ({ text, mime: null, setMimeType(m) { this.mime = m; return this; }, getContent() { return this.text; } });
   const ctx = {
-    SpreadsheetApp: { getActiveSpreadsheet: () => ss },
+    SpreadsheetApp: { getActiveSpreadsheet: () => ss, flush() {} },
     ContentService: { createTextOutput: out, MimeType: { JSON: "json", CSV: "csv" } },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
     JSON, Date, Math, Object, String, Number,

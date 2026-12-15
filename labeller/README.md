@@ -71,6 +71,15 @@ whole in the `long` sheet. Configure with `public/labeller-config.js` (`sheetUrl
 top of `Code.gs`); with no `sheetUrl`, labels stay in the browser as before. Tests: `tests/test_labeller_sheet.py` runs
 the real `Code.gs` in node (`tests/gas_fake.mjs`) and the app against it.
 
+Newest wins on both sides. The Sheet skips a row older than the one it holds for that key (and still acknowledges
+it), so a post delayed on a computer that was offline cannot overwrite a later edit or bring back a deleted label. A
+deletion is dated when it is first seen, not when it is finally sent. A pull does not bring back a label deleted here
+whose tombstone has not gone out yet. Each tab takes the labels another tab of the same browser saves, and a labeller
+switched away from still has their unsent labels sent. A row is sent under the workspace's expert id, so an imported
+CSV of someone else's labels does not land on their rows. **`Code.gs` changed after the first deployment
+(2026-12-15): paste it again into the Sheet's Apps Script editor (keep `SUBMIT_TOKEN`) and use Deploy ▸ Manage
+deployments ▸ edit ▸ New version, so the /exec URL stays the same.**
+
 **Each folder pick is a set.** The run folders opened by one pick (a labeller's 100 round-two patches, a comparison
 run) are a *set*: the strip, the Patch list, the counts and the prefetch show the current set only, so opening set 2
 after set 1 shows set 2's 100 patches, not 200. A *Set* list (when more than one is open) switches back without

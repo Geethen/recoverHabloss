@@ -159,7 +159,9 @@ def cid(c) -> str:
     return f"{int(c['epsg'])}_{int(c['x0'])}_{int(c['y0'])}"
 
 
-def test_labeller_end_to_end(server, browser, tmp_path):
+# The old test_labeller_end_to_end, split in two: the similarity pass on the CPU is most of its time (a software-
+# rendered browser), and nothing in steps 2-8 needs the overlay on.
+def test_similarity_runs_on_the_cpu(server, browser):
     s = Session(browser, server)
     p = s.page
     # 1. similarity runs (CPU backend asserted in Session; WebGPU really is off)
@@ -171,7 +173,12 @@ def test_labeller_end_to_end(server, browser, tmp_path):
     # Change mode has its task before the tiles, so each tile runs as it loads and the line says that, not 'Last pass')
     p.wait_for_function("/Last pass|as they loaded/.test(document.querySelector('[data-testid=engine-status]')?.textContent || '')", timeout=180000)
     p.screenshot(path=str(SHOTS / "01_similarity_cpu.png"))
+    s.done()
 
+
+def test_cell_labels_save_reload_navigate_export_and_import(server, browser, tmp_path):
+    s = Session(browser, server)
+    p = s.page
     # 2. a click selects the cell label_cell.py names for that lon/lat
     lon, lat = s.click_at(-60, 20)
     want = LC.cell(lon, lat)
