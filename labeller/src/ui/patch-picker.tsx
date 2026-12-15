@@ -451,8 +451,8 @@ function ClassMask(p: Pick<PatchPickerProps, "classOptions" | "classPick" | "onC
       </chakra.div>
       <Text fontSize="xs" color="var(--muted)">
         {p.classBusy ? "Reading the map classes under the shape…" : p.classPick.length
-          ? `A polygon or box now labels only its cells mapped as ${p.classPick.join(" or ")}. On a country map the classes are read from the drive, so zoom in: a shape may cover at most 500 km².`
-          : "Pick one or more (click a swatch, or shift-click the map class on the map), and a polygon or box then labels only the cells the loaded map shows as those classes: the label you give is stored for those cells only."}
+          ? `A polygon, box or paint now labels only its cells mapped as ${p.classPick.join(" or ")}. On a country map the classes are read from the drive, so zoom in: a shape may cover at most 500 km².`
+          : "Pick one or more (click a swatch, or shift-click the map class on the map), and a polygon, box or paint then labels only the cells the loaded map shows as those classes: the label you give is stored for those cells only."}
       </Text>
     </Stack>
   );

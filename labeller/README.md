@@ -386,8 +386,10 @@ here). `Backspace` stays "back to the previous cell" outside polygon drawing, as
   label grid of the first dab's UTM zone (`utmEpsg`, the cell rule `s2Cell` uses), so they are the patch map's
   own pixels. *Label these cells* / `Enter` makes **exactly** the painted cells the selection: a polygon label
   whose ring is their bounding rectangle and whose `cell_mask` is the painted cells, the same record a box drawn
-  in Clusters mode saves, so every exporter already reads it. No mode or class mask narrows paint. The tool stays
-  on, empty, for the next patch; `Esc` ends it and drops anything not yet labelled.
+  in Clusters mode saves, so every exporter already reads it. Picked map classes (*Label only these classes*)
+  narrow the paint as they narrow a box, and the bar says so; the cluster / classifier / change masks do not (the
+  brush is already that choice). The tool stays on, empty, for the next patch; `Esc` ends it and drops anything
+  not yet labelled.
 * **The label form waits while a shape is open.** A box, a polygon being drawn, or paint not yet labelled has no
   selection to take classes, so the class, flag, confidence, notes and Save controls are disabled (one
   `<fieldset disabled>`) with a note saying what unlocks them, and the class / flag / confidence keys flash the

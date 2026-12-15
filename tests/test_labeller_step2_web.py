@@ -673,6 +673,57 @@ def test_paint_tool_paints_erases_sizes_and_labels_exactly_the_painted_cells(s):
     assert p.evaluate("window.__labellerMap.dragPan.isEnabled()")
 
 
+def test_paint_follows_the_picked_map_classes(s):
+    p = s.page
+    t = lambda tid: p.locator(f"[data-testid={tid}]")
+    tif = _mapspec("cov_p0070")
+    names = {c: n for c, (n, _) in _qml(tif).items()}
+    s.pick_patch("cov_p0070")
+    with rasterio.open(tif) as r:
+        arr, tr, nd = r.read(1), r.transform, r.nodata
+    # a 24 x 24 window with two classes or more, and the most common class in it as the pick
+    h, w = arr.shape
+    best = None
+    for r0 in range(0, h - 24, 12):
+        for c0 in range(0, w - 24, 12):
+            win = arr[r0:r0 + 24, c0:c0 + 24]
+            vals, cnt = np.unique(win[win != nd] if nd is not None else win, return_counts=True)
+            if len(vals) >= 2 and win.size == cnt.sum() and cnt.max() < 0.8 * win.size and cnt.max() > 0.2 * win.size:
+                best = (r0, c0, int(vals[cnt.argmax()])); break
+        if best: break
+    assert best, "no mixed window in the fixture patch"
+    r0, c0, code = best
+    cls = names[code]
+    p.evaluate("([lon, lat]) => window.__labellerMap.jumpTo({ center: [lon, lat], zoom: 17 })", list(_cell_lonlat(tif, r0 + 12, c0 + 12)))
+    s.wait_idle(800)
+    p.locator(f"[data-testid=class-mask] button[data-class='{cls}']").click()
+    t("tool-paint").click()
+    for _ in range(4):
+        p.keyboard.press("Control+Equal")                       # 3 -> 9 cells across
+    assert t("paint-classes").inner_text().strip().endswith(cls)
+    a, b = s.screen(*_cell_lonlat(tif, r0 + 4, c0 + 4)), s.screen(*_cell_lonlat(tif, r0 + 20, c0 + 20))
+    p.mouse.move(*a); p.mouse.down(); p.mouse.move(*b, steps=8); p.mouse.up()
+    time.sleep(0.3)
+    painted = int(t("paint-count").inner_text().split()[0].replace(",", ""))
+    p.keyboard.press("Enter")
+    p.wait_for_function("document.querySelector('[data-testid=cell-id]')?.textContent === 'new polygon'")
+    for k in ("a", "z", "3", "Enter"):
+        p.keyboard.press(k)
+    p.wait_for_function("document.querySelector('[data-testid=saved-count]').textContent.startsWith('1 ')")
+    rec = next(iter(s.labels().values()))
+    inv = ~tr
+    kept = 0
+    for grp in rec["cell_mask"].split(";"):
+        row, cols = grp.split(":")
+        for part in cols.split(","):
+            lo, _, hi = part.partition("-")
+            for c in range(int(lo), int(hi or lo) + 1):
+                col_f, row_f = inv * (c * 10 + 5, int(row) * 10 + 5)
+                assert arr[int(row_f), int(col_f)] == code, "a stored cell is not of the picked class"
+                kept += 1
+    assert 0 < kept < painted                                    # the stroke crossed other classes, and they were left out
+
+
 def test_theme_toggle_is_remembered(s):
     p = s.page
     assert p.evaluate("document.documentElement.dataset.theme || 'light'") == "light"

@@ -1475,9 +1475,10 @@ export default function App() {
     return true;
   }, [flash, showPoly, mode, modelMask, probabilityThreshold, segSel, changeThreshold, classOn, classMask, showEmbedding]);
   /** The painted cells become the selection: a polygon whose ring is their bounding rectangle and whose cell mask is the
-   *  cells themselves (the record a masked box saves). Exactly the painted cells: no mode or class mask narrows them,
-   *  the brush is already the choice. The tool stays on, empty, for the next patch of paint. */
-  const commitPaint = useCallback((): boolean => {
+   *  cells themselves (the record a masked box saves). Picked map classes ("Label only these classes") narrow them as
+   *  they narrow a box; the cluster / classifier / change masks do not (the brush is already that choice). The tool
+   *  stays on, empty, for the next patch of paint. */
+  const commitPaint = useCallback(async (): Promise<boolean> => {
     const p = paintRef.current;
     if (!p || !p.count) { flash("Nothing is painted yet: hold the left button and drag over the map."); return false; }
     const runs = paintRuns(p);
@@ -1486,13 +1487,21 @@ export default function App() {
     const pc = polygonCells(ring, MAX_SCAN_CELLS);
     if (pc.tooBig) { flash(`The painted cells are spread over ${pc.count.toLocaleString("en")} cells' worth of ground; the most one label may span is ${MAX_SCAN_CELLS.toLocaleString("en")}. Label them in parts.`); return false; }
     if (pc.epsg !== p.epsg) { flash(`The paint crosses a UTM zone seam (painted on EPSG:${p.epsg}). Label each side on its own.`); return false; }
+    let keep = runs, classNote = "";
+    if (classOn.length) {
+      setMasking(true);
+      const m = await classMask(pc, runs).finally(() => setMasking(false));
+      if (typeof m === "string") { flash(m); return false; }          // the paint stays, to be changed or unpicked
+      keep = m.runs;
+      classNote = ` (${runCount(keep).toLocaleString("en")} of the ${p.count.toLocaleString("en")} painted are mapped as ${classOn.join(" or ")})`;
+    }
     clearPaint();
-    showPoly({ id: null, ring, pc, mask: { runs } });
-    flash(`${runCount(runs).toLocaleString("en")} painted cells are the selection: pick the two classes and the confidence, Enter saves.`);
+    showPoly({ id: null, ring, pc, mask: { runs: keep } });
+    flash(`${runCount(keep).toLocaleString("en")} cells are the selection${classNote}: pick the two classes and the confidence, Enter saves.`);
     return true;
-  }, [flash, showPoly]);
+  }, [flash, showPoly, classOn, classMask]);
   const finishDraw = useCallback(() => {
-    if (live.current.paintOn) { commitPaint(); return; }
+    if (live.current.paintOn) { void commitPaint(); return; }
     const bx = live.current.box;
     if (bx) { void commitRing(boxRing(bx), "box"); return; }
     const verts = live.current.draw;
@@ -2160,7 +2169,7 @@ export default function App() {
       )}
       {paintOn && mapRef.current && (
         <PaintBar map={mapRef.current} count={paintRef.current?.count ?? 0} brush={brush}
-          full={(paintRef.current?.count ?? 0) >= MAX_POLY_CELLS} canUndo={paintUndo.current.length > 0}
+          full={(paintRef.current?.count ?? 0) >= MAX_POLY_CELLS} classes={classOn} canUndo={paintUndo.current.length > 0}
           onBrush={stepBrush} onCommit={finishDraw} onClear={() => { if (paintRef.current) { paintUndo.current.push(clonePaint(paintRef.current)); paintRef.current = null; setPaintVer((v) => v + 1); } }}
           onUndo={undoPaint} onDone={() => setTool("hand")} />
       )}
