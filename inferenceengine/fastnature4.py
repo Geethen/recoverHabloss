@@ -20,6 +20,7 @@ import numpy as np
 log = logging.getLogger("inferenceengine.fastnature4")
 MIN_SUB_BATCH = 8192
 PAD = 8          # GEMM widths are padded to a multiple of this (the mixer's is 577)
+BUCKET = 16_384  # --compile: sub-batches are padded to a multiple of this
 
 
 def _fold(lin, bn, dev):
@@ -72,7 +73,7 @@ def with_backoff(fast, fn, *args):
 class FastNature4:
     """``run(q18, q24)`` int8 ``(64, n)`` -> dict of device tensors (n,) / (K, n)."""
 
-    def __init__(self, ens, sub_batch: int = 65_536):
+    def __init__(self, ens, sub_batch: int = 65_536, compile: bool = False):
         import torch
         self.ens, self.dev, self.sub_batch = ens, ens.device, sub_batch
         dev = self.dev
@@ -120,6 +121,131 @@ class FastNature4:
             bit = (1 << torch.arange(len(t), device=dev)).to(torch.int32)
             self.cp.append((e["tag"], e["level"], t, bit))
         self.fallbacks = self.oom_backoffs = 0
+        self.compiled = None
+        if compile:
+            self._build_folded(inv)
+            import torch._dynamo
+            cfg = torch._dynamo.config
+            for name in ("recompile_limit", "cache_size_limit"):   # one graph per bucket
+                if hasattr(cfg, name):
+                    setattr(cfg, name, max(getattr(cfg, name), 32))
+            self.compiled = torch.compile(self._posterior_folded, dynamic=False)
+
+    # ------------------------------------------------- folded + compiled path
+    def _build_folded(self, inv):
+        """``--compile``: the same networks with every affine step that sits in
+        front of a Linear folded into it, in float64, then cast to half once.
+
+        - standardisation ``(x - mu) / sd`` into each first layer (flat, encoder
+          per date, the mixer's diff block);
+        - the diff block ``b - a`` into the two dates (it is linear in them), so
+          the flat net takes the 128 date columns, not 192;
+        - the mixer's ``d = eb - ea`` into its ``ea``/``eb`` columns (``|d|``
+          stays, it is not linear).
+        Exact algebra: only fp16 rounding differs (Oslo, 2.95 M px against fp32:
+        66/75 four/nine-class flips, the plain path 53/91)."""
+        import torch
+        ens, dev = self.ens, self.dev
+        g, mu, sd = ens.std_keys[0]
+        mu_c, sd_c = mu[inv].double(), sd[inv].double()          # canonical order
+        if not bool((sd_c > 0).all()):
+            raise SystemExit("fast nature4 --compile: a zero standard deviation")
+        self.mu_z = mu[inv][:128].float().view(2, 1, 64)
+        self.sd_z = sd[inv][:128].float().view(2, 1, 64)
+
+        def f64(lin, bn):
+            W, b = lin.weight.detach().double(), lin.bias.detach().double()
+            if bn is not None:
+                s = bn.weight.detach().double() / (bn.running_var.double() + bn.eps).sqrt()
+                b = (b - bn.running_mean.double()) * s + bn.bias.detach().double()
+                W = W * s[:, None]
+            return W.to(dev), b.to(dev)
+
+        def half(W, b):
+            return W.half().contiguous(), b.half()
+
+        self.siam_f, self.flat_f = [], []
+        for k, mem in enumerate(ens.members):
+            nets = []
+            for m in mem["models"]:
+                t = m.trunk.aef_tower
+                head = half(*f64(m.fine_head, None))
+                if mem["siam"]:
+                    W1, b1 = f64(t.mixer[0], t.mixer[1])          # [ea eb d |d| cos zx]
+                    e = (W1.shape[1] - 1 - 64) // 4
+                    Wea, Web, Wd, Wad = (W1[:, i * e:(i + 1) * e] for i in range(4))
+                    Wc, Wzx = W1[:, 4 * e:4 * e + 1], W1[:, 4 * e + 1:] / sd_c[128:][None]
+                    b1 = b1 - Wzx @ mu_c[128:]
+                    Wm = torch.cat([Wea - Wd, Web + Wd, Wad, Wc, -Wzx, Wzx], 1)   # [ea eb |d| cos a b]
+                    pad = -Wm.shape[1] % PAD
+                    Wm = torch.cat([Wm, Wm.new_zeros(Wm.shape[0], pad)], 1)
+                    gw, gb = f64(t.fiim_gate, None)
+                    d = gw.shape[0]
+                    nets.append(dict(e0=half(*f64(t.enc[0], t.enc[1])), e1=half(*f64(t.enc[4], t.enc[5])),
+                                     e2=half(*f64(t.enc[8], None)),
+                                     g=half(torch.cat([gw[:, :d], gw[:, d:]]), torch.cat([gb, gb * 0])),
+                                     m1=half(Wm, b1), pad=pad, m2=half(*f64(t.mixer[4], None)), head=head))
+                else:
+                    W0, b0 = f64(t[0], t[1])
+                    W0 = W0[:, inv] / sd_c[None]
+                    b0 = b0 - W0 @ mu_c
+                    Wa, Wb, Wd = W0[:, :64], W0[:, 64:128], W0[:, 128:]
+                    nets.append(dict(l=[half(torch.cat([Wa - Wd, Wb + Wd], 1), b0),
+                                        half(*f64(t[4], t[5])), half(*f64(t[8], None))], head=head))
+            (self.siam_f if mem["siam"] else self.flat_f).append((k, nets, mem["G"]))
+
+    def _siam_f(self, net, A, B, x):
+        import torch
+        import torch.nn.functional as F
+        n = A.shape[0]
+        zz = ((torch.stack([A, B]) - self.mu_z) / self.sd_z).view(2 * n, 64).half()
+        h = F.gelu(F.linear(zz, *net["e0"]))
+        h = F.gelu(F.linear(h, *net["e1"]))
+        h = F.linear(h, *net["e2"])
+        s, o = F.linear(h, *net["g"]).chunk(2, 1)
+        ea = h[:n] * (1 + torch.tanh(s[:n] + o[n:]))
+        eb = h[n:] * (1 + torch.tanh(s[n:] + o[:n]))
+        cos = F.cosine_similarity(ea.float(), eb.float(), dim=1, eps=1e-8).unsqueeze(1)
+        parts = [ea, eb, (eb - ea).abs(), cos.half(), x]
+        if net["pad"]:
+            parts.append(x.new_zeros(n, net["pad"]))
+        r = F.gelu(F.linear(torch.cat(parts, 1), *net["m1"]))
+        r = F.gelu(F.linear(r, *net["m2"]))
+        return torch.softmax(F.linear(r, *net["head"]).float(), 1)
+
+    @staticmethod
+    def _flat_f(net, x):
+        import torch
+        import torch.nn.functional as F
+        for W, b in net["l"]:
+            x = F.gelu(F.linear(x, W, b))
+        return torch.softmax(F.linear(x, *net["head"]).float(), 1)
+
+    def _posterior_folded(self, q18, q24):
+        import torch
+        E = self.ens
+        A = E.lut[q18.int() + 128].T.float()                     # (n, 64) per date
+        B = E.lut[q24.int() + 128].T.float()
+        x = torch.cat([A, B], 1).half()
+        q, within = 0, 0
+        for k, nets, G in self.siam_f:
+            p4 = 0
+            for net in nets:
+                pf = self._siam_f(net, A, B, x)
+                xx = pf @ G
+                p4 = p4 + xx / xx.sum(1, keepdim=True).clamp_min(1e-12)
+                within = within + pf / len(nets)
+            q = q + p4 / len(nets) * E.W[k]
+        for k, nets, G in self.flat_f:
+            p4 = 0
+            for net in nets:
+                xx = self._flat_f(net, x) @ G
+                p4 = p4 + xx / xx.sum(1, keepdim=True).clamp_min(1e-12)
+            q = q + p4 / len(nets) * E.W[k]
+        q = q / q.sum(1, keepdim=True).clamp_min(1e-12)
+        within = within / len(self.siam_f)
+        tot = (within @ E.grp_onehot).clamp_min(1e-12)
+        return q, (within / (tot @ E.grp_onehot.T) * (q @ E.grp_onehot.T)) @ E.fold9
 
     # ------------------------------------------------------------- networks
     @staticmethod
@@ -156,6 +282,17 @@ class FastNature4:
     def posterior(self, q18, q24):
         """(q (n,4), p9 (n,9)) float32: ``Nature4Ensemble._run``'s composition."""
         import torch
+        if self.compiled is not None:
+            # pad to a multiple of BUCKET so the compiled graph sees a handful of
+            # shapes, not one per window (int8 zeros are a valid input); and make
+            # it contiguous -- a column slice keeps its parent's row stride, which
+            # differs per window and is a recompile each (34 on 15 tiles, then eager)
+            n = q18.shape[1]
+            m = -(-n // BUCKET) * BUCKET
+            q18 = torch.nn.functional.pad(q18, (0, m - n)).contiguous()
+            q24 = torch.nn.functional.pad(q24, (0, m - n)).contiguous()
+            q, p9 = self.compiled(q18, q24)
+            return q[:n], p9[:n]
         E = self.ens
         a, b = E.lut[q18.int() + 128], E.lut[q24.int() + 128]
         z = torch.nan_to_num((torch.cat([a, b, b - a]) - self.mu) / self.sd).half().T.contiguous()

@@ -631,7 +631,8 @@ async def infer(planned, uses, specs, reader, fast, region, zones, T, epsg, H, W
             "network_gb": round(getattr(reader, "bytes", 0) / 1e9, 1),
             "requests": getattr(reader, "requests", 0), "coalesced_rows": getattr(reader, "coalesced_rows", 0),
             "row_failures": blocks.row_failures, "dispatch_s": round(gpu.busy, 1),
-            "fp32_fallbacks": fast.fallbacks, "oom_backoffs": fast.oom_backoffs}
+            "fp32_fallbacks": fast.fallbacks, "oom_backoffs": fast.oom_backoffs,
+            "compile": getattr(fast, "compiled", None) is not None}
 
 
 def align_grid(T, H, W, zone: Zone, block=WIN, tile=STRIP):
@@ -688,7 +689,7 @@ async def run(args) -> dict:
         if args.conformal:
             ens.set_conformal(args.conformal)
         from .fastnature4 import FastNature4
-        return ens, FastNature4(ens, sub_batch=args.sub_batch)
+        return ens, FastNature4(ens, sub_batch=args.sub_batch, compile=args.compile)
     loading = asyncio.ensure_future(asyncio.to_thread(load))
     reader = make_reader("ranges", args.concurrency, args.layout_cache, None,
                          coalesce=not args.no_coalesce)
@@ -781,6 +782,10 @@ def main(argv=None):
     p.add_argument("--no-coalesce", action="store_true",
                    help="one request per block plane, also on sparse block rows. Changes no pixel")
     p.add_argument("--sub-batch", type=int, default=65_536)
+    p.add_argument("--compile", action="store_true",
+                   help="fold standardisation and the diff block into the first layers and "
+                        "torch.compile the forward: ~1.2x on the GPU, same fp16 rounding level "
+                        "(not bit-identical to the plain path); ~1 min of compiling at start")
     p.add_argument("--writers", type=int, default=5)
     p.add_argument("--jobs", type=int, default=4, help="products converted to COG at once")
     a = p.parse_args(argv)

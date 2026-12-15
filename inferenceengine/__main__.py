@@ -243,7 +243,7 @@ async def run_tile_worker(args):
                 prob_compress=args.probs, cog=not args.no_cog,
                 resume=not args.no_resume or attempt > 1,
                 pairs=pairs, staging_dir=staging, layout=args.layout, config=config,
-                provenance=prov, failure_log=flog, attempt=attempt, fast=not slow, clip=clip,
+                provenance=prov, failure_log=flog, attempt=attempt, fast=not slow, clip=clip, compile=args.compile,
                 max_consecutive_failures=args.max_consecutive_failures)
         except CircuitOpen as exc:
             log.error("circuit open: %s", exc)
@@ -270,7 +270,8 @@ async def run_tile_worker(args):
 
     rec = {"passes": summaries, "still_failed": todo if code else [],
            "exit_code": code, "t_model_load": ens.t_load,
-           "fp16": bool(args.fp16), "tf32": bool(args.tf32), "provenance": prov,
+           "fp16": bool(args.fp16), "tf32": bool(args.tf32), "compile": bool(args.compile),
+           "provenance": prov,
            "failure_log": str(flog.path)}
     if hasattr(reader, "decode_s"):
         rec["reader"] = {"decode_s": reader.decode_s, "requests": reader.requests,
@@ -506,6 +507,10 @@ def main():
                    help="half-precision forward. Default: on for --model nature4 (< 4 class "
                         "codes per million differ from fp32), off for the deployed model "
                         "(change-IoU 0.9996 on oslo_x6: approximate, not the deployed map)")
+    p.add_argument("--compile", action="store_true",
+                   help="--model nature4 --tiles fast path: fold standardisation and the diff "
+                        "block into the first layers and torch.compile the forward (~1.2x on the "
+                        "GPU, same fp16 rounding level, not bit-identical; ~1 min compiling)")
     p.add_argument("--no-cog", action="store_true",
                    help="write plain tiled GTiffs with appended overviews (the v10 "
                         "layout) instead of Cloud-Optimised GeoTIFFs. Not a resume "

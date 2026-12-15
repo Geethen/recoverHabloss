@@ -332,6 +332,40 @@ index + header -> window plan -> fetch (obstore ranges, shared limiter)
 
 ## 5. Results
 
+### v14 (2026-12-15): `--compile`, a folded and compiled nature4 forward (opt-in)
+
+`--compile` (both `country` and `--tiles`) gives `FastNature4` a second forward:
+every affine step in front of a Linear is folded into it in float64 -- the
+standardisation into each first layer, the diff block `b - a` into the two
+dates (the flat net takes 128 columns, not 192), the mixer's `d = eb - ea` into
+its `ea`/`eb` columns -- and the whole posterior goes through `torch.compile`.
+Exact algebra; only fp16 rounding differs. It still passes the start-up
+`check()` against the fp32 ensemble (0.00035 on Oslo, limit 0.02).
+
+| 15 tiles near Oslo (XPc2rNo_c2 + LAC, network on) | plain | `--compile` |
+|---|---|---|
+| GPU per full tile (median) | 26.5 s | 22.7 s (1.17x) |
+| full tile end to end | 38.7 s | 33.5 s (1.16x) |
+| wall, 15 tiles (incl. ~25 s compiling) | 290 s | 263 s |
+
+Against the plain run, per million pixels: four-class 7.5, nine-class 7.1,
+change 1.4, LAC sets 19/86/89 (bin/four/nine). That is inside fp16's own
+distance from fp32: on Oslo's 2.95 M px plain-vs-fp32 is 52/90 class and
+281/828/661 set pixels, compiled-vs-fp32 70/73 and 302/838/669.
+
+- Sub-batches are padded to a multiple of 16,384 **and made contiguous**: a
+  column slice keeps its parent's row stride, which differs per window, and
+  `dynamic=False` recompiled on every one (34 recompiles on 15 tiles, then the
+  limit and eager). Four graphs now, three recompiles.
+- Not bit-identical to the plain path, so do not mix the two in one run.
+- Measured and not taken (Oslo, against fp32): fp8 `_scaled_mm` on `enc[1]`
+  +11% for 8x the flips (and with fp16 output it returns garbage on sm_120 --
+  use bf16 out); cuBLASLt GELU epilogue +17% but tanh-approximate GELU, 2x the
+  flips; three CUDA streams, slower; sub-batch 32k/131k, slower; a cascade
+  (3 of 15 nets screen, 15% routed: class maps identical, 3.1x) cannot keep
+  LAC sets, whose thresholds (0.015-0.26) sit near some probability in almost
+  every pixel. Folding without compile is slower than the plain path.
+
 ### v13 (2026-12-11): one decode task per block, merged requests in `country`, smaller patches
 
 Came out of a second look at rumi (v7): rumi itself still cannot read the source

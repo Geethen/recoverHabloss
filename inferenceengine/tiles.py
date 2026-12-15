@@ -571,13 +571,14 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
                     provenance: dict | None = None, failure_log: FailureLog | None = None,
                     max_consecutive_failures: int = 0, attempt: int = 1,
                     stall_warn_s: float = 300.0, cog: bool = True,
-                    fast: bool = False, clip=None) -> dict:
+                    fast: bool = False, clip=None, compile: bool = False) -> dict:
     """Stream every tile in ``keys`` through one pipeline. Returns a summary
     with ``failed`` (keys that failed this pass) -- failures do not raise,
     except ``CircuitOpen`` after ``max_consecutive_failures`` in a row.
 
     ``fast``: the ``fasttiles`` path (the caller asked ``fasttiles.why_not``).
-    ``clip``: a ``fasttiles.Clip``, fast path only."""
+    ``clip``: a ``fasttiles.Clip``, fast path only.
+    ``compile``: ``FastNature4(compile=True)`` (``--compile``), fast path only."""
     if clip is not None and not fast:
         raise ValueError("clip needs the fast path")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -837,7 +838,7 @@ async def run_tiles(keys: list[str], reader, ensemble, out_dir: Path, index,
         from .fasttiles import FastSink, TileWriter, tile_specs
         lean = getattr(ens, "_lean", None)
         if lean is None:                         # kept for the retry passes
-            lean = ens._lean = FastNature4(ens)
+            lean = ens._lean = FastNature4(ens, compile=True) if compile else FastNature4(ens)
         held["fast"] = lean
         specs = tile_specs(lean, ens, bool(prob_compress))
         closing = threading.Lock()
