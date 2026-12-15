@@ -3,31 +3,34 @@
 // the classes (names, colours) comes from the map's .qml, never from a hard-coded legend.
 import { Button, Checkbox, chakra, HStack, NativeSelect, SegmentGroup, Stack, Text } from "@chakra-ui/react";
 import { useEffect, useRef, useState } from "react";
-import { canViewFolders, connectDrive, connectedRoot, folderPath, INFERENCE_PATH, listMapFolders, openFolder, QUICK_FOLDERS,
-  refuseOutsideInference, viewFolder } from "../patchmap/folders.js";
+import { canViewFolders, connectDrive, connectedRoot, driveName, folderPath, inferenceName, inferencePath, listMapFolders, mapLimit,
+  openFolder, QUICK_FOLDERS, refuseOutsideInference, rememberedButAsleep, viewFolder } from "../patchmap/folders.js";
 import { relativePath, setRelativePath } from "../layers/local-mosaic.js";
 import type { MosaicMeta } from "../layers/imagery.js";
 
-/** The files under folders dropped from the file manager, with their paths kept (as webkitRelativePath is for a pick). */
+/** The files under folders dropped from the file manager, with their paths kept (as webkitRelativePath is for a pick).
+ *  Folders are listed first; the files (a round trip to the share each) are then fetched MAX_PARALLEL at a time. */
 async function droppedFiles(dt: DataTransfer): Promise<File[]> {
-  const out: File[] = [];
+  const entries: FileSystemFileEntry[] = [];
   const walk = async (entry: FileSystemEntry): Promise<void> => {
-    if (entry.isFile) {
-      const f = await new Promise<File>((ok, bad) => (entry as FileSystemFileEntry).file(ok, bad));
-      setRelativePath(f, entry.fullPath.replace(/^\//, ""));
-      out.push(f);
-      return;
-    }
+    if (entry.isFile) { entries.push(entry as FileSystemFileEntry); return; }
     const reader = (entry as FileSystemDirectoryEntry).createReader();
+    const subs: Promise<void>[] = [];
     for (;;) {                                                   // readEntries returns at most ~100 per call
       const batch = await new Promise<FileSystemEntry[]>((ok, bad) => reader.readEntries(ok, bad));
       if (!batch.length) break;
-      for (const e of batch) await walk(e);
+      for (const e of batch) subs.push(walk(e));
     }
+    await Promise.all(subs);
   };
+  // the entries must be taken while the drop event is current: after the first await, DataTransfer is emptied
   const roots = [...dt.items].map((it) => it.webkitGetAsEntry()).filter((e): e is FileSystemEntry => !!e);
-  for (const r of roots) await walk(r);
-  return out;
+  await Promise.all(roots.map(walk));
+  return mapLimit(entries, async (entry) => {
+    const f = await new Promise<File>((ok, bad) => entry.file(ok, bad));
+    setRelativePath(f, entry.fullPath.replace(/^\//, ""));
+    return f;
+  });
 }
 import { Field } from "../shared/index.js";
 import type { IndexEntry, PatchMap } from "../patchmap/load.js";
@@ -312,10 +315,15 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
   /** The map folders of the connected data/inference (Chromium); null until the drive is connected. */
   const [folders, setFolders] = useState<string[] | null>(null);
   const [other, setOther] = useState("");
+  /** the browser remembers data/inference but needs one click to view it again (after a restart) */
+  const [asleep, setAsleep] = useState(false);
   const viewApi = canViewFolders();
   const refresh = async (root: Awaited<ReturnType<typeof connectedRoot>>) => setFolders(root ? await listMapFolders(root) : null);
   // a drive connected on an earlier visit, still readable without asking (Chrome may keep the grant across visits)
-  useEffect(() => { if (viewApi) void connectedRoot().then(refresh).catch(() => undefined); }, [viewApi]);
+  useEffect(() => {
+    if (!viewApi) return;
+    void connectedRoot().then(async (root) => { await refresh(root); if (!root) setAsleep(await rememberedButAsleep()); }).catch(() => undefined);
+  }, [viewApi]);
   const deliver = (fs: File[] | null) => { if (fs && fs.length) onPickFolder(fs); };
   /** a Firefox pick or a drop: the browser does not say where the folder is, so its name has to be an inference one */
   const deliverNamed = (fs: File[]) => {
@@ -329,8 +337,18 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
     try { deliver(await f()); } catch (e) { setNote({ text: (e as Error).message, err: true }); } finally { setBusy(null); }
   };
   const connect = () => run("connect", async () => {
+    // remembered from an earlier visit: allowing it again is one click, no dialog
+    if (!folders && asleep) {
+      const root = await connectedRoot(true);
+      if (root) { setAsleep(false); await refresh(root); return null; }
+    }
+    // the Linux (GTK) dialog opens in the home folder and has no shortcut to the share: hand it the path
+    if (!folders && !/^win/i.test(navigator.platform)) {
+      try { await navigator.clipboard.writeText(inferencePath()); setNote({ text: `Path copied: in the dialog press Ctrl+L, paste it (Ctrl+V) and press Enter, then Select. ${inferencePath()}` }); }
+      catch { setNote({ text: `In the dialog, go to ${inferencePath()} (Ctrl+L types a path).` }); }
+    }
     const c = await connectDrive();
-    if (c) await refresh(c.root);
+    if (c) { await refresh(c.root); if (c.root) { setAsleep(false); setNote(null); } }
     return c?.files ?? null;
   });
   const openNamed = (folder: string) => run(folder, async () => {
@@ -374,7 +392,7 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
           <HStack gap="1" data-testid="other-folders">
             <NativeSelect.Root size="xs" flex="1">
               <NativeSelect.Field value={other} onChange={(e) => setOther(e.target.value)} data-testid="other-folder">
-                <option value="">Another map folder in data\inference…</option>
+                <option value="">Another map folder in {inferenceName()}…</option>
                 {rest.map((f) => <option key={f} value={f}>{f}</option>)}
               </NativeSelect.Field>
               <NativeSelect.Indicator />
@@ -385,15 +403,15 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
           </HStack>
         )}
         <Button size="xs" variant="ghost" disabled={busy !== null} onClick={() => void open()}>
-          {busy === "open" ? "Opening…" : any ? "Open another folder in data\\inference…" : "Open a folder in data\\inference…"}
+          {busy === "open" ? "Opening…" : any ? `Open another folder in ${inferenceName()}…` : `Open a folder in ${inferenceName()}…`}
         </Button>
         <details data-testid="folder-help">
           <chakra.summary fontSize="xs" color="var(--muted)" cursor="pointer">How folder access works</chakra.summary>
           <Text fontSize="xs" color="var(--muted)" mt="1">
             {viewApi
-              ? <>Connect once: in the dialog choose the data\inference folder ({INFERENCE_PATH}; on Linux the same folders under the P drive mount). The browser remembers it, and after that every map folder opens in one click. A folder higher up (even the whole P drive) also works, but the site is then allowed to read everything under it, so choose inference.</>
-              : <>Maps live in {INFERENCE_PATH} (on Linux, the same folders under the P drive mount). This browser cannot remember a folder, so each quick select copies its path for the dialog; Chrome or Edge open them in one click.</>}
-            {" "}Only map folders in data\inference open. Each one opened adds to what is shown; they can also be dropped here from the file manager. The maps are
+              ? <>Connect once: in the dialog choose the {inferenceName()} folder ({inferencePath()}). The browser remembers it, and after that every map folder opens in one click; after a browser restart it may ask once more ("Allow again"). A folder higher up (even {driveName()}) also works, but the site is then allowed to read everything under it, so choose inference.</>
+              : <>Maps live in {inferencePath()}. This browser cannot remember a folder, so each quick select copies its path for the dialog; Chrome or Edge open them in one click (on Linux: google-chrome).</>}
+            {" "}Only map folders in {inferenceName()} open. Each one opened adds to what is shown; they can also be dropped here from the file manager. The maps are
             read from the drive by your browser and stay there: nothing is sent to the website.
           </Text>
         </details>
@@ -410,10 +428,10 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
       {viewApi && (
         <HStack justifyContent="space-between" data-testid="drive-status">
           <Text fontSize="xs" color={folders ? "var(--ok, #15803d)" : "var(--muted)"}>
-            {folders ? `✓ Project drive connected (${folders.length} map folder${folders.length === 1 ? "" : "s"})` : "1. Connect the project drive, 2. open a map"}
+            {folders ? `✓ Project drive connected (${folders.length} map folder${folders.length === 1 ? "" : "s"})` : asleep ? "Project drive remembered: allow viewing it again" : "1. Connect the project drive, 2. open a map"}
           </Text>
           <Button size={folders ? "2xs" : "xs"} variant={folders ? "ghost" : "solid"} colorPalette={folders ? undefined : "blue"} disabled={busy !== null} onClick={() => void connect()} data-testid="drive-connect">
-            {busy === "connect" ? "Connecting…" : folders ? "change" : "Connect the P drive…"}
+            {busy === "connect" ? "Connecting…" : folders ? "change" : asleep ? "Allow again" : /^win/i.test(navigator.platform) ? "Connect the P drive…" : "Connect the project drive…"}
           </Button>
         </HStack>
       )}

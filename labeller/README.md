@@ -47,6 +47,19 @@ one on Windows) for the dialog, and since that input (like a drop from the file 
 folder is, only folders *named* like map folders (`engine_…`, `nature4_…`) are taken. Several folders can be
 opened, and every one adds to what is shown.
 
+**On Linux, use Chrome** (`google-chrome https://geethen.github.io/recoverHabloss/`): it takes the same route as
+Chrome on Windows. The share is mounted at `/data/P-Prosjekter2` (`LINUX_MOUNT`), and every path, button and message
+says so instead of `P:\`. The GTK dialog opens in the home folder, so *Connect the project drive…* first copies
+`/data/P-Prosjekter2/155069_habloss/Geethen/recoverHabloss/data/inference` to the clipboard (Ctrl+L, Ctrl+V, Enter,
+Select). Picking `/data` or the mount itself also works. After a browser restart Chrome may forget the grant but
+not the folder: the button then reads *Allow again*, and one click (no dialog) reconnects.
+
+**Opening a folder reads its files side by side** (`mapLimit`, `MAX_PARALLEL` = 32 in flight): the `getFile()` walk
+of the Chromium route, a drop from the file manager, and the patch sidecars (`*_nature4.json`). Read one after
+another, each was a round trip to the file server: with 30 ms per read (a laptop on VPN), indexing the 100-patch
+folder took 3.3 s, and 0.2 s side by side (measured); the Chromium walk of its 658 files is 658 such round trips, ~20 s one at a time (estimated).
+Country-map tiles were already read this way (coalesced, `MAX_IO` in flight, LRU).
+
 Everything about the loaded maps is in *Model maps*: a **Country maps** block (on/off, product, one checkbox per open
 country map when there are several, opacity, the class and max p at the selected cell), the patch controls, and
 **Display** (layer: class / max-class probability / class × confidence with suppress or shade; change only; stable
