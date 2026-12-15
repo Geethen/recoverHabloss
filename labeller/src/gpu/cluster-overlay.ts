@@ -33,6 +33,9 @@ export type ClusterOverlayProps = {
   opacity: number;
   /** Brightness of the color already there, or 0 to draw over nothing. */
   backdrop: number;
+  /** Bit j set: cluster j is picked (what a polygon or box will label) and is drawn in the selection's yellow,
+   *  the others faded. 0: every cluster in its own colour. */
+  highlightMask: number;
 };
 
 const MODULE_NAME = "clusterOverlay";
@@ -53,6 +56,7 @@ export const ClusterOverlay = {
 uniform ${MODULE_NAME}Uniforms {
   float opacity;
   float backdrop;
+  int highlightMask;
 } ${MODULE_NAME};
 `,
   inject: {
@@ -72,26 +76,39 @@ const vec3 CLUSTER_PALETTE[${MAX_CLUSTERS}] = vec3[${MAX_CLUSTERS}](
         0,
         ${MAX_CLUSTERS - 1}
       );
+      vec3 clusterOverlay_rgb = CLUSTER_PALETTE[clusterOverlay_index];
+      float clusterOverlay_op = ${MODULE_NAME}.opacity;
+      // picked clusters: the selection's yellow (what a shape will label); the rest faded so the yellow reads
+      if (${MODULE_NAME}.highlightMask != 0) {
+        if (((${MODULE_NAME}.highlightMask >> clusterOverlay_index) & 1) != 0) {
+          clusterOverlay_rgb = vec3(1.0, 0.92, 0.0);
+          clusterOverlay_op = max(clusterOverlay_op, 0.85);
+        } else {
+          clusterOverlay_op *= 0.3;
+        }
+      }
       color = ${MODULE_NAME}.backdrop > 0.0
         ? vec4(
             mix(
               color.rgb * ${MODULE_NAME}.backdrop,
-              CLUSTER_PALETTE[clusterOverlay_index],
-              ${MODULE_NAME}.opacity
+              clusterOverlay_rgb,
+              clusterOverlay_op
             ),
             1.0
           )
-        : vec4(CLUSTER_PALETTE[clusterOverlay_index], ${MODULE_NAME}.opacity);
+        : vec4(clusterOverlay_rgb, clusterOverlay_op);
     `,
   },
   uniformTypes: {
     opacity: "f32",
     backdrop: "f32",
+    highlightMask: "i32",
   },
   getUniforms: (props: Partial<ClusterOverlayProps>) => {
     return {
       opacity: props.opacity ?? 0.8,
       backdrop: props.backdrop ?? 0,
+      highlightMask: props.highlightMask ?? 0,
       clusterTex: props.clusterTex,
     };
   },

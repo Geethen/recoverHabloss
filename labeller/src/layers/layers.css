@@ -244,6 +244,15 @@
 /* Wayback: only the master switch until the archive is on; its dates, swipe and opacity then appear */
 #b-wayback:not(.wb-is-on) > :not(.master) { display: none; }
 
+/* The loading pill (ui/loading-pill.tsx): the foot of the map, centred, above the attribution, under the panels.
+   Visible in both themes and over any imagery: the same dark pill as the swipe's date labels. */
+#loading-pill { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: 6;
+  display: flex; align-items: center; gap: 8px; max-width: calc(100% - var(--lpanel-w) - var(--rpanel-w) - 80px);
+  padding: 6px 14px 6px 12px; border-radius: 999px; background: rgba(17,17,17,.82); color: #fff;
+  font: 500 12.5px "Google Sans", Roboto, Arial, sans-serif; pointer-events: none; box-shadow: var(--shadow); }
+#loading-pill > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#loading-pill .spin { width: 14px; height: 14px; opacity: .9; }
+
 /* COMPACT: a laptop screen (the same breakpoint in control-panel.css, label.css and imagery.ts `COMPACT_MQ`).
    Smaller titles and tighter padding, so the narrower card does not grow taller; the card also starts with its
    sections folded there (imagery.ts initChrome), because open it covers the middle of a small map. */

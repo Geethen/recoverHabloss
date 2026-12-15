@@ -36,7 +36,7 @@ import proj4 from "proj4";
 import { ZSTDDecoder } from "zstddec";
 import { crs, gridBounds, RES } from "../patchmap/geo.js";
 import type { BlendStyle, PatchFilter, PatchLayerKind } from "../patchmap/render.js";
-import { blendColor, PROB_STOPS } from "../patchmap/render.js";
+import { blendColor, HI_FADE, HI_RGB, PROB_STOPS } from "../patchmap/render.js";
 
 // geotiff.js 2.1 has no ZSTD (compression 50000), which is how the engine writes its COGs. Its decoder
 // contract is one method, `decode(fileDirectory, buffer)`. The class maps carry no predictor; the probability
@@ -82,8 +82,9 @@ const NODATA = 255;
 const TILE = 256;
 const WEB_R = 6378137;
 
-export interface MosaicOpts { layer: PatchLayerKind; blend: BlendStyle; filter: PatchFilter; maxBelow: number | null }
-export const DEFAULT_OPTS: MosaicOpts = { layer: "class", blend: "suppress", filter: "all", maxBelow: null };
+/** `hi`: class labels picked for the class mask, drawn in the selection's yellow (what a shape will label), the rest faded */
+export interface MosaicOpts { layer: PatchLayerKind; blend: BlendStyle; filter: PatchFilter; maxBelow: number | null; hi?: readonly string[] }
+export const DEFAULT_OPTS: MosaicOpts = { layer: "class", blend: "suppress", filter: "all", maxBelow: null, hi: [] };
 export interface LegendEntry { code: number; color: string; label: string; alpha: number }
 interface Level {
   img: GeoTIFFImage; res: number; w: number; h: number;
@@ -496,6 +497,9 @@ export async function renderTile(id: string, z: number, x: number, y: number, o:
     : null;
   const maxBelowV = o.maxBelow === null ? null : o.maxBelow / L.probScale;
   const rgba = new Uint8ClampedArray(N * 4);
+  const hiOn = !!o.hi?.length;
+  const hiCode = new Uint8Array(256);
+  if (hiOn) for (const e of L.legend) if (o.hi!.includes(e.label)) hiCode[e.code] = 1;
   let any = false;
   for (let i = 0; i < N; i++) {
     const code = codes[i]!;
@@ -513,7 +517,9 @@ export async function renderTile(id: string, z: number, x: number, y: number, o:
       if (probTab) col = probTab[v]!;
       else if (blendTab) col = blendTab[code]![v]!;
     }
-    rgba[i * 4] = col[0]!; rgba[i * 4 + 1] = col[1]!; rgba[i * 4 + 2] = col[2]!; rgba[i * 4 + 3] = o.layer === "class" ? a : 255;
+    let alpha = o.layer === "class" ? a : 255;
+    if (hiOn) { if (hiCode[code]) { col = HI_RGB; alpha = 255; } else alpha = Math.round(alpha * HI_FADE); }
+    rgba[i * 4] = col[0]!; rgba[i * 4 + 1] = col[1]!; rgba[i * 4 + 2] = col[2]!; rgba[i * 4 + 3] = alpha;
     any = true;
   }
   return bitmap(any ? rgba : null);
@@ -551,7 +557,8 @@ export async function valueAt(id: string, lon: number, lat: number, withProbs = 
 
 /** The options as a URL query (part of the tile URL, so a changed option is a new tile). */
 export const optsQuery = (o: MosaicOpts): string =>
-  `l=${o.layer}&b=${o.blend}&f=${o.filter}&t=${o.maxBelow === null ? "" : o.maxBelow.toFixed(2)}`;
+  `l=${o.layer}&b=${o.blend}&f=${o.filter}&t=${o.maxBelow === null ? "" : o.maxBelow.toFixed(2)}` +
+  (o.hi?.length ? `&h=${encodeURIComponent(o.hi.join("|"))}` : "");
 
 /** A tile that fails to draw is otherwise silent: MapLibre keeps the previous picture, so a broken probability layer
  *  looked exactly like the class layer. The first failure of each kind is handed to whoever listens (the Display panel). */
@@ -573,6 +580,7 @@ export async function mosaicProtocol(params: { url: string }, abort: AbortContro
   const o: MosaicOpts = {
     layer: (q.get("l") as PatchLayerKind) || "class", blend: (q.get("b") as BlendStyle) || "suppress",
     filter: (q.get("f") as PatchFilter) || "all", maxBelow: q.get("t") ? Number(q.get("t")) : null,
+    hi: q.get("h") ? q.get("h")!.split("|") : [],
   };
   try {
     const data = await renderTile(m[1]!, Number(m[2]), Number(m[3]), Number(m[4]), o, abort.signal);

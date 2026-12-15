@@ -47,12 +47,16 @@ export type TileView =
       threshold: number;
       /** Opacity of the drawn pixels, 0 to 1. */
       opacity: number;
+      /** Draw the pixels at or above the threshold in the selection's yellow (what a shape will label). */
+      highlight?: boolean;
     }
   | {
       /** Draw cluster indices with categorical colors. */
       kind: "clusters";
       /** Opacity of the cluster colors, 0 to 1. */
       opacity: number;
+      /** Bit j: cluster j is picked and drawn in the selection's yellow (what a shape will label). */
+      highlightMask?: number;
     };
 
 /** Brightness of the RGB composite when it is drawn under model output. */
@@ -122,6 +126,7 @@ export function makeRenderTile(
               clusterTex: data.valueTexture,
               opacity: view.opacity,
               backdrop,
+              highlightMask: view.highlightMask ?? 0,
             },
           },
         ],
@@ -141,6 +146,7 @@ export function makeRenderTile(
             threshold: view.threshold,
             opacity: view.opacity,
             backdrop,
+            highlight: view.highlight ? 1 : 0,
           },
         },
       ],
