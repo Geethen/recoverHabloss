@@ -60,6 +60,24 @@ another, each was a round trip to the file server: with 30 ms per read (a laptop
 folder took 3.3 s, and 0.2 s side by side (measured); the Chromium walk of its 658 files is 658 such round trips, ~20 s one at a time (estimated).
 Country-map tiles were already read this way (coalesced, `MAX_IO` in flight, LRU).
 
+**A map folder is read once, then kept** (`src/patchmap/filecache.ts`), because a folder in data/inference never
+changes after its run writes it:
+
+- *lazy files*: in the Chromium route a folder opens as its listing; each file is fetched (`getFile`) when its
+  contents are first read, not all 1,201 of a 300-patch run up front.
+- *nothing waits on the sidecars*: the patch list and the first patch appear straight after the listing. The
+  sidecars' bbox/EPSG/shape (only the strip's label counts use them) come from the **index cache** (IndexedDB, keyed by
+  folder name, its file names and one sidecar's size and time), or are read in the background and cached.
+- *prefetch*: once a patch is drawn, the other patches' class maps are read in the background (4 at a time, nearest
+  in the strip first), and with a probability view on, the posterior of the two either side too.
+- *bytes*: an LRU in memory (384 MB) over **Cache Storage** across sessions (1.5 GB, oldest dropped), keyed by path,
+  size and modification time, so a rewritten file is read again. *How folder access works ▸ Remove the cached maps*
+  empties it.
+
+Measured in Chrome (real GPU) on a 300-patch folder with 30 / 100 ms added to every read of the share: first open
+1.83 → 0.43 s / 4.33 → 0.88 s; reopening after a reload 1.90 → 0.48 s / 4.42 → 0.53 s, which is the 0 ms time
+(0.45 s): the share is out of the open path. A patch step is ~0.16 s either way, which is drawing, not reading.
+
 Everything about the loaded maps is in *Model maps*: a **Country maps** block (on/off, product, one checkbox per open
 country map when there are several, opacity, the class and max p at the selected cell), the patch controls, and
 **Display** (layer: class / max-class probability / class × confidence with suppress or shade; change only; stable

@@ -34,6 +34,7 @@ import type { GeoTIFFImage } from "geotiff";
 import { addDecoder, fromBlob, getDecoder } from "geotiff";
 import proj4 from "proj4";
 import { ZSTDDecoder } from "zstddec";
+import { isLazy, realFile } from "../patchmap/filecache.js";
 import { crs, gridBounds, RES } from "../patchmap/geo.js";
 import type { BlendStyle, PatchFilter, PatchLayerKind } from "../patchmap/render.js";
 import { blendColor, HI_FADE, HI_RGB, PROB_STOPS } from "../patchmap/render.js";
@@ -182,6 +183,9 @@ export async function openLocalMosaics(files: File[]): Promise<LocalMosaicLayer[
     const found = [...dir.keys()].map((n) => PRODUCT_RE.exec(n)).filter((m): m is RegExpExecArray => !!m && dir.has(m[0].replace(/\.tif$/, ".qml")));
     if (!found.length) continue;
     const name = found.map((m) => m[1]!).sort()[0]!;              // one mosaic per folder; the first name if several
+    // folder-API files are lazy stand-ins (patchmap/filecache.ts): a mosaic folder is a few dozen files, read by slices, so
+    // fetch them all now, side by side
+    await Promise.all([...dir].map(async ([n, f]) => { if (isLazy(f)) dir.set(n, await realFile(f)); }));
     for (const id of [...opened.keys()]) if (opened.get(id)!.name === name) opened.delete(id);   // a re-pick replaces
     // the products' headers in parallel; each one's posterior waits for first use
     const got = await Promise.all(PRODUCTS.map(async (product) => {

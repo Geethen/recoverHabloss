@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { canViewFolders, connectDrive, connectedRoot, driveName, folderPath, inferenceName, inferencePath, listMapFolders, mapLimit,
   openFolder, QUICK_FOLDERS, refuseOutsideInference, rememberedButAsleep, viewFolder } from "../patchmap/folders.js";
 import { relativePath, setRelativePath } from "../layers/local-mosaic.js";
+import { clearFileCache } from "../patchmap/filecache.js";
 import type { MosaicMeta } from "../layers/imagery.js";
 
 /** The files under folders dropped from the file manager, with their paths kept (as webkitRelativePath is for a pick).
@@ -413,6 +414,10 @@ function FolderChooser({ onPickFolder, any }: { onPickFolder: (files: File[]) =>
               : <>Maps live in {inferencePath()}. This browser cannot remember a folder, so each quick select copies its path for the dialog; Chrome or Edge open them in one click (on Linux: google-chrome).</>}
             {" "}Only map folders in {inferenceName()} open. Each one opened adds to what is shown; they can also be dropped here from the file manager. The maps are
             read from the drive by your browser and stay there: nothing is sent to the website.
+            {" "}A map folder never changes once written, so what has been read from one is kept in this browser (up to 1.5 GB, oldest dropped first)
+            and opens without the drive the next time; a folder that was rewritten is read again.{" "}
+            <chakra.button textDecoration="underline" data-testid="clear-file-cache"
+              onClick={() => void clearFileCache().then(() => setNote({ text: "Cached maps removed from this browser." }))}>Remove the cached maps</chakra.button>
           </Text>
         </details>
     </>

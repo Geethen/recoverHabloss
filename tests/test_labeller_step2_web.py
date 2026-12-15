@@ -1068,10 +1068,10 @@ def test_V_B_and_Space_survive_a_mouse_focused_select_and_button(s):
 # little, so files read one after another and files read side by side can be told apart.
 FOLDER_INIT = """(() => {
   Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'Linux x86_64' });
-  let live = 0; window.__getFile = { n: 0, max: 0 }; window.__pickerCalls = 0;
+  let live = 0; window.__getFile = { n: 0, max: 0, names: [] }; window.__pickerCalls = 0;
   const g = FileSystemFileHandle.prototype.getFile;
   FileSystemFileHandle.prototype.getFile = async function () {
-    live++; window.__getFile.n++; window.__getFile.max = Math.max(window.__getFile.max, live);
+    live++; window.__getFile.n++; window.__getFile.names.push(this.name); window.__getFile.max = Math.max(window.__getFile.max, live);
     await new Promise((r) => setTimeout(r, 15));
     try { return await g.call(this); } finally { live--; }
   };
@@ -1079,6 +1079,12 @@ FOLDER_INIT = """(() => {
   let granted = !sessionStorage.getItem('asleep');
   FileSystemHandle.prototype.queryPermission = async function () { return granted ? 'granted' : 'prompt'; };
   FileSystemHandle.prototype.requestPermission = async function () { window.__asked = true; granted = true; return 'granted'; };
+  // which files' CONTENTS are read from the "share" (a cache hit is a Response, not a File)
+  window.__reads = [];
+  for (const m of ['arrayBuffer', 'text']) {
+    const o = Blob.prototype[m];
+    Blob.prototype[m] = function () { if (this instanceof File) window.__reads.push(this.name); return o.call(this); };
+  }
   window.showDirectoryPicker = async () => {
     window.__pickerCalls++;
     return (await navigator.storage.getDirectory()).getDirectoryHandle(window.__pickName || 'data');
@@ -1086,7 +1092,7 @@ FOLDER_INIT = """(() => {
 })()"""
 
 
-def test_chrome_on_linux_connects_the_mount_reads_in_parallel_and_allows_again(browser, server):
+def test_chrome_on_linux_connects_the_mount_reads_lazily_prefetches_caches_and_allows_again(browser, server):
     runs = sorted(d.name for d in FX.inference_dir().iterdir() if d.is_dir())
     files = {r: sorted(f.name for f in (FX.inference_dir() / r).iterdir()) for r in runs}
     ctx = browser.new_context(viewport={"width": 1500, "height": 900})
@@ -1133,12 +1139,30 @@ def test_chrome_on_linux_connects_the_mount_reads_in_parallel_and_allows_again(b
         p.wait_for_selector("text=Project drive connected (2 map folders)", timeout=30000)
         assert p.evaluate("navigator.clipboard.readText()") == linux
         assert p.evaluate("window.__pickerCalls") == 2
-        # a quick select opens its folder with the getFile() calls side by side, not one after another
-        p.evaluate("window.__getFile = { n: 0, max: 0 }")
+        # a quick select opens its folder as a listing: only the sidecars are fetched (side by side), and the first patch
+        p.evaluate("window.__getFile = { n: 0, max: 0, names: [] }; window.__reads = []")
         p.locator(f"[data-testid=quick-folders] button[data-folder='{runs[1]}']").click()
         p.wait_for_function("document.querySelectorAll('[data-testid=patch-select] option').length > 1", timeout=30000)
+        p.wait_for_selector("[data-testid=patch-status]:has-text('EPSG')", timeout=30000)
+        sidecars = [n for n in files[runs[1]] if n.endswith("_nature4.json")]
+        class_maps = [n for n in files[runs[1]] if n.endswith("_nine.tif")]
+        assert len(sidecars) >= 3 and len(class_maps) >= 3
+        # the sidecars are read in the background: the list and the first patch did not wait for them
+        p.wait_for_function(f"{json.dumps(sidecars)}.every((n) => window.__reads.includes(n))", timeout=30000)
         gf = p.evaluate("window.__getFile")
-        assert gf["n"] == len(files[runs[1]]) and gf["max"] > 4, gf
+        assert sorted(n for n in gf["names"] if n.endswith(".json")) == sorted(sidecars), gf
+        assert gf["max"] >= 3, gf
+        # ...and with no probability view on, no posterior is fetched at all
+        assert not [n for n in gf["names"] if n.endswith("_probs.tif")], gf
+        # the other patches' class maps are read in the background, none of them picked
+        p.wait_for_function(f"{json.dumps(class_maps)}.every((n) => window.__reads.includes(n))", timeout=30000)
+        assert p.evaluate("window.__reads.filter((n) => n.endsWith('_nine.tif')).length") == len(class_maps)
+        # stepping to the next patch reads nothing more from the share
+        before = p.evaluate("window.__reads.length")
+        p.locator("[data-testid=patch-select]").select_option(index=2)
+        p.wait_for_function("document.querySelector('[data-testid=patch-status]').textContent.includes('EPSG') && "
+                            "document.querySelector('[data-testid=patch-select]').selectedIndex === 2", timeout=30000)
+        assert p.evaluate("window.__reads.length") == before
         # the next visit after a browser restart: the folder is remembered, one click allows it again, no dialog
         p.evaluate("sessionStorage.setItem('asleep', '1')")
         p.reload()
@@ -1148,6 +1172,25 @@ def test_chrome_on_linux_connects_the_mount_reads_in_parallel_and_allows_again(b
         t("drive-connect").click()
         p.wait_for_selector("text=Project drive connected (2 map folders)", timeout=30000)
         assert p.evaluate("window.__asked") is True and p.evaluate("window.__pickerCalls") == 0
+        # the same folder again: its index comes from the cache (no sidecar read) and its maps from this browser, not the share
+        p.evaluate("window.__getFile = { n: 0, max: 0, names: [] }; window.__reads = []")
+        p.locator(f"[data-testid=quick-folders] button[data-folder='{runs[1]}']").click()
+        p.wait_for_selector("[data-testid=patch-status]:has-text('EPSG')", timeout=30000)
+        p.wait_for_timeout(500)
+        reads = p.evaluate("window.__reads")
+        assert not [n for n in reads if n.endswith(".json") or n.endswith(".tif") or n.endswith(".qml")], reads
+        # "Remove the cached maps" empties it: the next open reads the sidecars from the share again
+        p.locator("[data-testid=open-more] > summary").click()
+        t("folder-help").locator("summary").click()
+        t("clear-file-cache").click()
+        p.wait_for_selector("[data-testid=folder-note]:has-text('Cached maps removed')", timeout=10000)
+        p.reload()
+        p.wait_for_selector("[data-testid=drive-connect]", timeout=60000)
+        p.evaluate("window.__reads = []")
+        p.locator(f"[data-testid=quick-folders] button[data-folder='{runs[1]}']").click()
+        p.wait_for_selector("[data-testid=patch-status]:has-text('EPSG')", timeout=30000)
+        p.wait_for_function(f"{json.dumps(sidecars)}.every((n) => window.__reads.includes(n))", timeout=30000)
+        assert sorted(n for n in p.evaluate("window.__reads") if n.endswith(".json")) == sorted(sidecars)
         assert not errors, errors
     finally:
         ctx.close()
