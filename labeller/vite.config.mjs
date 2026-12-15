@@ -45,7 +45,8 @@ export default {
   // from the first start rather than discovering them on the first page load (which throws once).
   optimizeDeps: { include: ["geotiff", "proj4"] },
   plugins: [externalNodeModules, data, react()],
-  worker: { format: "es" },
+  // the decode worker (src/patchmap/decode.worker.ts) imports geotiff: its bundle needs the same resolver
+  worker: { format: "es", plugins: () => [externalNodeModules] },
   server: { host: "127.0.0.1", port: Number(process.env.LABELLER_PORT || 5180), strictPort: true, proxy, fs: { allow: [NM, HERE, path.join(REPO, "errapp")] } },
   preview: { host: "127.0.0.1", port: Number(process.env.LABELLER_PORT || 5180), strictPort: true, proxy },
   build: { chunkSizeWarningLimit: 6000 },

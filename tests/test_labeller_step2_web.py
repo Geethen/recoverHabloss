@@ -1194,3 +1194,76 @@ def test_chrome_on_linux_connects_the_mount_reads_lazily_prefetches_caches_and_a
         assert not errors, errors
     finally:
         ctx.close()
+
+
+def test_each_opened_set_replaces_the_strip_and_decodes_off_the_main_thread(browser, server):
+    """Two run folders opened one after the other are two sets: the strip, the Patch list and the counts show the set
+    opened last, a Set list switches back (no reopening), and the maps are decoded in the decode worker."""
+    run = FX.runs()[0]
+    src = sorted(f.name for f in (FX.inference_dir() / run).iterdir())
+    pats = sorted({n.split("_nature4")[0] for n in src})
+    assert len(pats) >= 4
+    sets = {"nature4_test_setA": pats[:2], "nature4_test_setB": pats[2:4]}
+    files = {s: [n for n in src if n.split("_nature4")[0] in ps] for s, ps in sets.items()}
+    ctx = browser.new_context(viewport={"width": 1500, "height": 900})
+    errors: list[str] = []
+    try:
+        ctx.route("**/maps/index.json", lambda r: r.fulfill(status=404, body="not here"))
+        ctx.route("**/__fx/**", lambda r: r.fulfill(path=str(FX.inference_dir() / run / urlparse(r.request.url).path.split("/")[-1])))
+        ctx.add_init_script(FOLDER_INIT)
+        ctx.add_init_script("""(() => { const W = window.Worker; window.__workers = [];
+          window.__workerReplies = 0;
+          window.Worker = function (url, o) { window.__workers.push(String(url)); const w = new W(url, o);
+            w.addEventListener('message', () => window.__workerReplies++); return w; }; })()""")
+        p = ctx.new_page()
+        p.on("pageerror", lambda e: errors.append(str(e)))
+        p.goto(server)
+        p.wait_for_selector("[data-testid=drive-connect]", timeout=60000)
+        t = lambda tid: p.locator(f"[data-testid={tid}]")
+        p.evaluate("""async (files) => {
+          let d = await navigator.storage.getDirectory();
+          for (const n of ['data', 'P-Prosjekter2', '155069_habloss', 'Geethen', 'recoverHabloss', 'data', 'inference']) d = await d.getDirectoryHandle(n, { create: true });
+          for (const [run, names] of Object.entries(files)) {
+            const dir = await d.getDirectoryHandle(run, { create: true });
+            for (const n of names) {
+              const w = await (await dir.getFileHandle(n, { create: true })).createWritable();
+              await w.write(await (await fetch('/__fx/' + n)).blob()); await w.close();
+            }
+          }
+        }""", files)
+        p.evaluate("window.__pickName = 'data'")
+        t("drive-connect").click()
+        p.wait_for_selector("text=Project drive connected (2 map folders)", timeout=30000)
+
+        def open_set(name: str) -> None:
+            more = p.locator("[data-testid=open-more] > summary")
+            if more.count() and not p.evaluate("document.querySelector('[data-testid=open-more]').open"):
+                more.click()
+            t("other-folder").select_option(name)
+            t("other-open").click()
+
+        def shows(patches: list[str]) -> None:
+            p.wait_for_function(f"document.querySelector('[data-testid=patch-status]')?.textContent.startsWith({json.dumps(patches[0] + ' ')})",
+                                timeout=30000)
+            assert t("counts").inner_text().startswith(f"{len(patches)} patches"), t("counts").inner_text()
+            opts = [o for o in t("patch-select").locator("option").all_inner_texts() if o != "none"]
+            assert opts == patches, opts
+
+        open_set("nature4_test_setA")
+        shows(sets["nature4_test_setA"])
+        assert t("set-select").count() == 0                    # one set: no Set list
+        # the second set replaces the strip (not 4 patches), and its first patch is opened
+        open_set("nature4_test_setB")
+        shows(sets["nature4_test_setB"])
+        assert t("set-select").locator("option").count() == 2
+        # back to the first set from the list, without reopening its folder
+        p.evaluate("window.__getFile.names = []")
+        t("set-select").select_option(index=0)
+        shows(sets["nature4_test_setA"])
+        assert p.evaluate("window.__getFile.names.filter((n) => n.endsWith('.json'))") == []
+        # the GeoTIFFs were decoded in the worker
+        assert any("decode.worker" in u for u in p.evaluate("window.__workers")), p.evaluate("window.__workers")
+        assert p.evaluate("window.__workerReplies") >= 3        # it answered (no silent fall-back to the main thread)
+        assert not errors, errors
+    finally:
+        ctx.close()

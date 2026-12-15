@@ -38,8 +38,17 @@ import type { IndexEntry, PatchMap } from "../patchmap/load.js";
 import type { BlendStyle, PatchLayerKind } from "../patchmap/render.js";
 import { blendGradient, PROB_MIN, probGradient } from "../patchmap/render.js";
 
+/** The run folders opened by one pick, shown together in the strip (App.tsx). */
+export type PatchSet = { key: string; label: string; runs: string[] };
+
 export type PatchPickerProps = {
   index: IndexEntry[] | null;
+  /** the patches of the current set, in the Patch list (null: every patch in `index`) */
+  patchNames?: string[] | null;
+  /** the opened sets and the current one: a Set list when there are several */
+  sets?: PatchSet[];
+  set?: string | null;
+  onSet?: (key: string) => void;
   /** index load error, if any */
   indexError: string | null;
   /** no /maps/ server (the published site): offer the folder picker instead of the server's list */
@@ -95,7 +104,7 @@ export type PatchPickerProps = {
 };
 
 export function PatchPicker(p: PatchPickerProps) {
-  const patches = [...new Set((p.index ?? []).map((m) => m.patch))];
+  const patches = p.patchNames ?? [...new Set((p.index ?? []).map((m) => m.patch))];
   const blocks = (patch: string) => (p.index ?? []).filter((m) => m.patch === patch).map((m) => m.block);
   const cur = p.entry?.patch ?? "";
   const pick = (patch: string, block?: string) => {
@@ -114,6 +123,17 @@ export function PatchPicker(p: PatchPickerProps) {
       {p.mosaic && <CountryMaps {...p} m={p.mosaic} />}
       {hasPatches && (
         <Stack gap="1.5" data-testid="patch-maps" borderWidth="1px" borderColor="var(--line-strong)" borderRadius="6px" p="2">
+          {(p.sets?.length ?? 0) > 1 && (
+            <Field label="Set">
+              <NativeSelect.Root size="sm">
+                <NativeSelect.Field data-testid="set-select" value={p.set ?? ""}
+                  onChange={(e) => { p.onSet?.(e.target.value); e.target.blur(); }}>
+                  {p.sets!.map((x) => <option key={x.key} value={x.key}>{x.label}</option>)}
+                </NativeSelect.Field>
+                <NativeSelect.Indicator />
+              </NativeSelect.Root>
+            </Field>
+          )}
           {(!p.noServer || patches.length > 0) && <HStack gap="2" alignItems="flex-end">
             <Field label="Patch">
               <NativeSelect.Root size="sm">
@@ -137,7 +157,7 @@ export function PatchPicker(p: PatchPickerProps) {
           </HStack>}
           {p.index && p.index.length > 0 && !p.entry && (
             <Text fontSize="xs" color="var(--muted)" data-testid="patch-hint">
-              {p.index.length > 0 ? `${new Set(p.index.map((m) => m.patch)).size} patch maps are open: choose one in the Patch list above to draw it.` : ""}
+              {p.index.length > 0 ? `${patches.length} patch maps are open: choose one in the Patch list above to draw it.` : ""}
             </Text>
           )}
           {p.patch && (

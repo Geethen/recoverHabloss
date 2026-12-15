@@ -1,11 +1,10 @@
 // Fetching and decoding a patch map: the index, the nine-class GeoTIFF and its qml. The geometry comes
 // from the GeoTIFF itself (origin, resolution, size, EPSG key), not from the index, so what is drawn is
 // what is in the file; the index values are only the picker's labels and the fly-to bounds.
-import { fromArrayBuffer } from "geotiff";
 import type { GridGeo, LonLat } from "./geo.js";
-import { cellAt, fromUTM, gridBounds, RES, toUTM } from "./geo.js";
+import { cellAt, fromUTM, RES, toUTM } from "./geo.js";
 import type { Legend } from "./qml.js";
-import { decodeEntities, parseAttrs, parseQml } from "./qml.js";
+import { decodePatch, decodeProbs, NODATA } from "./decode.js";
 import { fileBytes, urlBytes } from "./filecache.js";
 import { pickedFile } from "./local.js";
 
@@ -21,6 +20,50 @@ function runFileBytes(run: string, file: string, base: string): Promise<ArrayBuf
 export function prefetchPatch(entry: IndexEntry, probs: boolean, base = ""): Promise<unknown> {
   return Promise.all([runFileBytes(entry.run, entry.file, base), runFileBytes(entry.run, entry.qml, base),
     ...(probs && entry.probs ? [runFileBytes(entry.run, entry.probs, base)] : [])]);
+}
+
+export { decodePatch, decodeProbs, NODATA };
+
+// ---- decoding off the main thread (decode.worker.ts) -------------------------------------------------------------
+// One worker, started on first use. The bytes are posted as a copy (they stay in filecache's LRU); the decoded arrays
+// come back transferred. A worker that cannot start (or dies) is not an error: that decode, and every later one, runs
+// here instead.
+class WorkerDown extends Error {}
+let worker: Worker | null | undefined;
+let seq = 0;
+const waiting = new Map<number, { ok: (v: unknown) => void; bad: (e: Error) => void }>();
+function decoder(): Worker | null {
+  if (worker !== undefined) return worker;
+  try {
+    const w = new Worker(new URL("./decode.worker.ts", import.meta.url), { type: "module" });
+    w.onmessage = (ev: MessageEvent<{ id: number; error?: string }>) => {
+      const cb = waiting.get(ev.data.id);
+      if (!cb) return;
+      waiting.delete(ev.data.id);
+      if (ev.data.error !== undefined) cb.bad(new Error(ev.data.error)); else cb.ok(ev.data);
+    };
+    w.onerror = () => {
+      worker = null;
+      for (const cb of waiting.values()) cb.bad(new WorkerDown());
+      waiting.clear();
+    };
+    worker = w;
+  } catch { worker = null; }
+  return worker;
+}
+async function offThread<T>(msg: Record<string, unknown>, here: () => Promise<T>): Promise<T> {
+  const w = typeof Worker === "undefined" ? null : decoder();
+  if (!w) return here();
+  try {
+    return await new Promise<T>((ok, bad) => {
+      const id = ++seq;
+      waiting.set(id, { ok: ok as (v: unknown) => void, bad });
+      w.postMessage({ ...msg, id });
+    });
+  } catch (e) {
+    if (e instanceof WorkerDown) return here();
+    throw e;
+  }
 }
 
 export interface IndexEntry {
@@ -45,7 +88,6 @@ export interface PatchMap {
  *  (the same order as the qml: checked against the band descriptions in `loadProbs`). `maxp` / `arg` are the max and its class. */
 export interface PatchProbs { bands: Uint8Array[]; maxp: Uint8Array; arg: Uint8Array }
 export const PROB_SCALE = 250;
-export const NODATA = 255;
 
 export async function fetchIndex(base = ""): Promise<IndexEntry[]> {
   const r = await fetch(`${base}/maps/index.json`);
@@ -55,23 +97,9 @@ export async function fetchIndex(base = ""): Promise<IndexEntry[]> {
 
 export async function loadPatch(entry: IndexEntry, base = ""): Promise<PatchMap> {
   const [tif, qml] = await Promise.all([runFileBytes(entry.run, entry.file, base), runFileBytes(entry.run, entry.qml, base)]);
-  return decodePatch(entry, tif, new TextDecoder().decode(qml));
-}
-
-/** The decoding half of `loadPatch`, on bytes already in hand (the node tests call it on files on disk). */
-export async function decodePatch(entry: IndexEntry, tif: ArrayBuffer, qml: string): Promise<PatchMap> {
-  const legend = parseQml(qml);
-  const tiff = await fromArrayBuffer(tif);
-  const img = await tiff.getImage();
-  const [ox = NaN, oy = NaN] = img.getOrigin(), [rx = NaN, ry = NaN] = img.getResolution();
-  if (Math.abs(rx) !== RES || Math.abs(ry) !== RES) throw new Error(`${entry.file}: resolution ${rx} x ${ry}, expected ${RES} m`);
-  const keys = img.getGeoKeys() as { ProjectedCSTypeGeoKey?: number };
-  const epsg = keys.ProjectedCSTypeGeoKey ?? entry.epsg;
-  if (!epsg) throw new Error(`${entry.file}: no EPSG code`);
-  const w = img.getWidth(), h = img.getHeight();
-  const rs = (await img.readRasters({ interleave: false })) as unknown as Uint8Array[];
-  const grid: GridGeo = { epsg, xmin: ox, ymax: oy, w, h };
-  return { entry, grid, codes: rs[0]!, legend, bounds: gridBounds(grid) };
+  const text = new TextDecoder().decode(qml);
+  const r = await offThread<Omit<PatchMap, "entry">>({ kind: "patch", entry, tif, qml: text }, () => decodePatch(entry, tif, text));
+  return { ...r, entry };                                       // the caller's entry object, not the worker's copy
 }
 
 /** The model's nine-class read at a lon/lat, or null outside the raster. */
@@ -101,43 +129,8 @@ export { toUTM };
  *  in the qml's code order. */
 export async function loadProbs(p: PatchMap, base = ""): Promise<PatchProbs> {
   if (!p.entry.probs) throw new Error(`${p.entry.patch}: no probability map beside the class map`);
-  return decodeProbs(p, await runFileBytes(p.entry.run, p.entry.probs, base));
-}
-
-export async function decodeProbs(p: PatchMap, tif: ArrayBuffer): Promise<PatchProbs> {
-  const tiff = await fromArrayBuffer(tif);
-  const img = await tiff.getImage();
-  if (img.getWidth() !== p.grid.w || img.getHeight() !== p.grid.h || img.getSamplesPerPixel() !== 9)
-    throw new Error(`${p.entry.probs}: ${img.getWidth()} x ${img.getHeight()} x ${img.getSamplesPerPixel()}, expected ${p.grid.w} x ${p.grid.h} x 9`);
-  // band k must be "P(<name of code k>) x 250": the order is VERIFIED from the file, never assumed, keyed by each item's
-  // `sample` index (GDAL lists them in any order), and a missing or misordered description refuses the layer.
-  const meta = (img.getFileDirectory() as { GDAL_METADATA?: string }).GDAL_METADATA ?? "";
-  const descs = new Map<number, string>();
-  for (const m of meta.matchAll(/<Item\b([^>]*)>([^<]*)<\/Item>/g)) {
-    const attrs = parseAttrs("<Item " + m[1]);
-    if (attrs.role === "description" && attrs.sample !== undefined) descs.set(Number(attrs.sample), decodeEntities(decodeEntities(m[2]!)));
-  }
-  for (let k = 0; k < 9; k++) {
-    const want = `P(${p.legend.names[k]}) x 250`;
-    const got = descs.get(k);
-    // GDAL writes the description XML-escaped inside an XML metadata string: "&amp;gt;" -> "&gt;" -> ">"
-    if (got === undefined) throw new Error(`${p.entry.probs}: band ${k} has no description; cannot verify that it is "${want}"`);
-    if (got !== want) throw new Error(`${p.entry.probs}: band ${k} is "${got}", the qml says code ${k} is "${p.legend.names[k]}"`);
-  }
-  const bands = (await img.readRasters({ interleave: false })) as unknown as Uint8Array[];
-  const n = p.grid.w * p.grid.h, maxp = new Uint8Array(n), arg = new Uint8Array(n).fill(NODATA);
-  for (let i = 0; i < n; i++) {
-    // no data in ANY band is no data (the bands are written together, but one stray 255 must not become a probability of 1.02)
-    let nodata = false;
-    for (let k = 0; k < 9; k++) if (bands[k]![i] === NODATA) { nodata = true; break; }
-    if (nodata) { maxp[i] = NODATA; continue; }
-    let best = -1, bk = 0;
-    for (let k = 0; k < 9; k++) { const v = bands[k]![i]!; if (v > best) { best = v; bk = k; } }       // first of equal maxima, as np.argmax
-    // Equal uint8 maxima are real (0.06-0.4% of pixels): the class map picked one of them and np.argmax picks the first, so the
-    // class map's own pick wins the tie, and the argmax here equals the class map wherever p(its class) is the maximum.
-    const c = p.codes[i]!;
-    if (c !== NODATA && c < 9 && bands[c]![i] === best) bk = c;
-    maxp[i] = best; arg[i] = bk;
-  }
-  return { bands, maxp, arg };
+  const tif = await runFileBytes(p.entry.run, p.entry.probs, base);
+  const r = await offThread<{ probs: PatchProbs }>({ kind: "probs", p: { entry: p.entry, grid: p.grid, legend: p.legend, codes: p.codes }, tif },
+    async () => ({ probs: await decodeProbs(p, tif) }));
+  return r.probs;
 }

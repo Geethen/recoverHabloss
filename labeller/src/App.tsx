@@ -76,10 +76,12 @@ import type { LonLat, PolyCells, Run } from "./label/polygon.js";
 import { cellCentreUtm, cellsOfRuns, MAX_MASK_RUNS, MAX_POLY_CELLS, MAX_SCAN_CELLS, pointInRing, polygonCells, ringFromWkt, runCount, runsFromText, runsOfCells } from "./label/polygon.js";
 import { PatchPicker } from "./ui/patch-picker.js";
 import type { StripPatch } from "./ui/patch-strip.js";
+import type { PatchSet } from "./ui/patch-picker.js";
 import { PatchStrip } from "./ui/patch-strip.js";
 import type { IndexEntry, PatchMap } from "./patchmap/load.js";
 import { classAt, classAtUtmCell, fetchIndex, loadPatch, loadProbs, NODATA, prefetchPatch, PROB_SCALE } from "./patchmap/load.js";
 import { prefetch } from "./patchmap/filecache.js";
+import { loadSheetConfig, noteLocal, onSyncStatus, pull, type SyncStatus } from "./label/sync.js";
 import { indexFromFiles } from "./patchmap/local.js";
 import type { LocalMosaicLayer } from "./layers/local-mosaic.js";
 import { allLayers as allMosaicLayers, classesAtCells, looksLikeMosaic, onMosaicError, openLocalMosaics, valueAt as mosaicValueAt } from "./layers/local-mosaic.js";
@@ -741,6 +743,12 @@ export default function App() {
   // ── the patch picker's state ──
   const [patchIndex, setPatchIndex] = useState<IndexEntry[] | null>(null);
   const [patchIndexErr, setPatchIndexErr] = useState<string | null>(null);
+  /** Patch sets: the run folders opened by one pick (a labeller's set of 100, a comparison run, ...). The strip, the Patch
+   *  list and the prefetch show the CURRENT set only, so opening another set replaces the strip rather than appending to
+   *  it; every opened run stays in the index (a patch's other seed blocks, and switching back, need no reopening). No
+   *  sets (the dev server's index): everything is one list, as before. */
+  const [patchSets, setPatchSets] = useState<PatchSet[]>([]);
+  const [patchSetKey, setPatchSetKey] = useState<string | null>(null);
   /** No /maps/ server (the published site): the maps come from a folder the user picks (patchmap/local.ts). */
   const [patchNoServer, setPatchNoServer] = useState(false);
   const [patchEntry, setPatchEntry] = useState<IndexEntry | null>(null);
@@ -996,6 +1004,33 @@ export default function App() {
       + (failure ? ` Not stored: ${failure}.` : ""));
   }, []);
 
+  // ── the labels in the Google Sheet (label/sync.ts, labeller/apps_script/Code.gs) ──
+  // The browser stays the first copy; every change is sent, and this expert's labels on the sheet are pulled in on start
+  // and on switching labeller (another computer's labels, deletions included), merged newest-wins.
+  const checkedRef = useRef(checked);
+  checkedRef.current = checked;
+  const [sheet, setSheet] = useState<SyncStatus | null>(null);
+  const [sheetReady, setSheetReady] = useState(false);
+  useEffect(() => onSyncStatus(setSheet), []);
+  const pullSheet = useCallback(async (who: string) => {
+    const m = await pull(who, () => ({ labels: live.current.labels, checked: checkedRef.current }));
+    if (!m || live.current.expert !== who || !m.got) return;
+    setLabels(m.labels); setChecked(m.checked);
+    const failure = persistLabels(who, m.labels) ?? persistChecked(who, m.checked);
+    flash(`${m.got} label${m.got === 1 ? "" : "s"} or marks updated from the Sheet.` + (failure ? ` Not stored: ${failure}.` : ""));
+  }, [flash]);
+  useEffect(() => { void loadSheetConfig().then(() => { setSheetReady(true); void pullSheet(live.current.expert); }); }, [pullSheet]);
+  useEffect(() => { if (sheetReady) noteLocal(expert, labels, checked); }, [sheetReady, expert, labels, checked]);
+
+  /** The sheet line in the label panel: what is in the Sheet, and what is not yet (null = no sheet configured). */
+  const sheetText = (st: SyncStatus | null): { text: string; bad: boolean } | null => {
+    if (!st || (st.state === "off" && !st.message)) return null;
+    if (st.state === "off") return { text: "Type your name above to send your labels to the Sheet.", bad: true };
+    if (st.state === "sent") return { text: "✓ All labels are in the Sheet.", bad: false };
+    if (st.state === "error") return { text: `${st.waiting} not yet in the Sheet: ${st.message}. They are kept in this browser and sent when it answers.`, bad: true };
+    return { text: `Sending ${st.waiting} to the Sheet…`, bad: false };
+  };
+
   /** Switching labeller opens that expert's own workspace (LS.key in app/js/app.js). */
   const switchExpert = useCallback((name: string) => {
     setExpert(name);
@@ -1003,10 +1038,12 @@ export default function App() {
     const mine = loadLabels(name);
     setLabels(mine);
     setChecked(loadChecked(name));
+    live.current.expert = name;                  // the pull below must see the new expert as current
+    void pullSheet(name);
     const sel = live.current.selected;
     setPoly(null);                                // another expert's polygon (and mask) must not be saved into this workspace
     setDraft(sel && mine[cellId(sel)] ? draftFromRecord(mine[cellId(sel)]!) : emptyDraft());
-  }, []);
+  }, [pullSheet]);
 
   /** The label panel waits while a shape is open: the classes, flags, confidence and Save belong to the cells a box, a
    *  polygon or the paint WILL select, and until "Label these cells" (Enter) there is no such selection -- a click there
@@ -1579,10 +1616,15 @@ export default function App() {
           const runs = new Set(found.map((m) => m.run));
           return [...(prev ?? []).filter((m) => !runs.has(m.run)), ...found];
         });
-        const runs = new Set(found.map((m) => m.run)).size;
+        const runList = [...new Set(found.map((m) => m.run))].sort(), runs = runList.length;
+        const set: PatchSet = { key: runList.join("|"), runs: runList,
+          label: runs === 1 ? found[0]!.block.replace(/·[^·]*$/, "") : `${runs} run folders (${new Set(found.map((m) => m.patch)).size} patches)` };
+        setPatchSets((prev) => [...prev.filter((x) => x.key !== set.key), set]);
+        setPatchSetKey(set.key);
         notes.push(`${new Set(found.map((m) => m.patch)).size} patch maps from ${runs} run folder${runs > 1 ? "s" : ""}`);
-        // nothing shown yet and no country map in this pick: open the first patch rather than asking for a pick
-        if (!shownPatchName.current && !looksLikeMosaic(files)) {
+        // the strip now shows this set: open its first patch unless the one shown is in it (nor when the pick also held a
+        // country map, which is what the user is then looking at)
+        if ((!shownPatchName.current || !found.some((m) => m.patch === shownPatchName.current)) && !looksLikeMosaic(files)) {
           const first = [...found].sort((a, b) => a.patch.localeCompare(b.patch) || a.block.localeCompare(b.block))[0];
           if (first) void pickPatchRef.current?.(first);
         }
@@ -1624,16 +1666,31 @@ export default function App() {
   pickPatchRef.current = pickPatch;
   // ── step 3: the patch strip (ui/patch-strip.tsx) ──
   // one dot per patch (the seed block stays the picker's choice); `done` = a saved label inside its bbox
+  const currentSet = patchSets.find((x) => x.key === patchSetKey) ?? null;
+  /** the entries of the current set (all of them when there are no sets) */
+  const setIndex = useMemo(() => (currentSet ? (patchIndex ?? []).filter((m) => currentSet.runs.includes(m.run)) : patchIndex),
+    [patchIndex, currentSet]);
+  const setPatchNames = useMemo(() => (currentSet ? [...new Set((setIndex ?? []).map((m) => m.patch))] : null), [currentSet, setIndex]);
+  /** Show another opened set: its patches in the strip, and its first patch unless the one shown is in it. */
+  const chooseSet = useCallback((key: string) => {
+    const set = patchSets.find((x) => x.key === key);
+    if (!set) return;
+    setPatchSetKey(key);
+    const mine = (patchIndex ?? []).filter((m) => set.runs.includes(m.run));
+    if (shownPatchName.current && mine.some((m) => m.patch === shownPatchName.current)) return;
+    const first = [...mine].sort((a, b) => a.patch.localeCompare(b.patch) || a.block.localeCompare(b.block))[0];
+    if (first) void pickPatchRef.current?.(first);
+  }, [patchSets, patchIndex]);
   const stripPatches = useMemo<(StripPatch & { entry: IndexEntry })[]>(() => {
     const seen = new Map<string, IndexEntry>();
-    for (const m of patchIndex ?? []) if (!seen.has(m.patch)) seen.set(m.patch, m);
+    for (const m of setIndex ?? []) if (!seen.has(m.patch)) seen.set(m.patch, m);
     const recs = Object.values(labels);
     return [...seen.values()].map((m) => {
       const b = m.bounds;
       const n = b ? recs.filter((r) => r.lon >= b[0] && r.lon <= b[2] && r.lat >= b[1] && r.lat <= b[3]).length : 0;
       return { name: m.patch, labels: n, checked: !!checked[m.patch], entry: m };
     });
-  }, [patchIndex, labels, checked]);
+  }, [setIndex, labels, checked]);
   const stripCurrent = stripPatches.findIndex((p) => p.name === patchEntry?.patch);
   /** Load patch `i` of the strip exactly as the picker does, keeping the picker's seed block where the patch has it. */
   const goPatch = useCallback((i: number) => {
@@ -2221,6 +2278,7 @@ export default function App() {
           onExportGeo={exportGeo}
           onExportPoints={exportPoints}
           onExportCells={exportCells}
+          sheetStatus={sheetText(sheet)}
           cell={selected}
           cellId={selectedId}
           centre={selected ? cellCentre(selected) : null}
@@ -2263,7 +2321,7 @@ export default function App() {
         topSlot={
           <PatchPicker
             classOptions={classOptions} classPick={classOn} onClassPick={setClassPick} classBusy={masking}
-            index={patchIndex} indexError={patchIndexErr} noServer={patchNoServer} onPickFolder={(f) => void pickMapFolder(f)} entry={patchEntry} patch={patch} status={patchStatus + (probsStatus && probsStatus.entry === patch?.entry ? " · " + probsStatus.text : "")}
+            index={patchIndex} patchNames={setPatchNames} sets={patchSets} set={patchSetKey} onSet={chooseSet} indexError={patchIndexErr} noServer={patchNoServer} onPickFolder={(f) => void pickMapFolder(f)} entry={patchEntry} patch={patch} status={patchStatus + (probsStatus && probsStatus.entry === patch?.entry ? " · " + probsStatus.text : "")}
             noProbs={noProbs} mosaicCount={mosaicOn.length}
             mosaic={mosaicMeta} onMosaicView={(v) => imagery.current?.setMosaicView(v)}
             probClasses={[...(patch && !patchNoProbs ? [9] : []), ...mosaicOn.filter((L) => L.hasProbs).map((L) => L.legend.length)]}
