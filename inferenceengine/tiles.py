@@ -75,7 +75,7 @@ TERMINAL = ("ok", "empty_all_nodata", "empty_no_overlap", "empty_no_2024")
 # Settings that change pixels. A record made under different values is not
 # "done" for this run. (sub_batch, prefetch, concurrency change no pixel.)
 CONFIG_KEYS = ("recipe", "seeds", "years", "fp16", "tf32", "probs", "sharpen", "model_sha256",
-               "conformal", "clip", "own_zone")
+               "conformal", "clip", "own_zone", "compile")
 
 
 class NoPartner(RuntimeError):
@@ -263,7 +263,8 @@ def read_record(path: Path) -> dict | None:
 def config_diff(rec: dict, config: dict) -> dict:
     have = rec.get("config") or {}
     # a tile cut to a clip is not a whole tile, though this run does not say "clip"
-    ask = {**dict.fromkeys(("clip", "own_zone")), **config} if config else {}
+    # nor is a compiled forward a plain one (absent = plain, so older records match)
+    ask = {**dict.fromkeys(("clip", "own_zone", "compile")), **config} if config else {}
     return {k: (have.get(k), ask[k]) for k in CONFIG_KEYS
             if k in ask and _norm(have.get(k)) != _norm(ask[k])}
 

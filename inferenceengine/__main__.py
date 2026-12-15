@@ -161,6 +161,9 @@ async def run_tile_worker(args):
     clip = _clip(args)
     if clip is not None:
         config.update(clip.identity())
+    if args.compile and _fast_by_options(args):
+        # not bit-identical to the plain forward: a resume must not mix the two
+        config["compile"] = True
     if MODEL["kind"] == "nature4":
         # the persisted ensemble IS the model: its own seeds and payload hash,
         # and the sharpen alpha (changes the *_sharp pixels), decide "done"
@@ -243,7 +246,7 @@ async def run_tile_worker(args):
                 prob_compress=args.probs, cog=not args.no_cog,
                 resume=not args.no_resume or attempt > 1,
                 pairs=pairs, staging_dir=staging, layout=args.layout, config=config,
-                provenance=prov, failure_log=flog, attempt=attempt, fast=not slow, clip=clip, compile=args.compile,
+                provenance=prov, failure_log=flog, attempt=attempt, fast=not slow, clip=clip, compile=bool(config.get("compile")),
                 max_consecutive_failures=args.max_consecutive_failures)
         except CircuitOpen as exc:
             log.error("circuit open: %s", exc)
@@ -270,7 +273,7 @@ async def run_tile_worker(args):
 
     rec = {"passes": summaries, "still_failed": todo if code else [],
            "exit_code": code, "t_model_load": ens.t_load,
-           "fp16": bool(args.fp16), "tf32": bool(args.tf32), "compile": bool(args.compile),
+           "fp16": bool(args.fp16), "tf32": bool(args.tf32), "compile": bool(config.get("compile")) and not slow,
            "provenance": prov,
            "failure_log": str(flog.path)}
     if hasattr(reader, "decode_s"):
@@ -304,13 +307,18 @@ async def run_tile_worker(args):
     return code
 
 
+def _fast_by_options(args) -> bool:
+    """The fast engine will run (``fasttiles.why_not`` from the options alone)."""
+    return MODEL["kind"] == "nature4" and bool(args.fp16) and not MODEL["sharpen"] \
+        and args.probs in (None, "zstd") and not args.no_cog
+
+
 def _clip(args):
     """The ``fasttiles.Clip`` these options ask for, or None. ``--clip auto``: the
     --tiles boundary file, when the options allow the fast engine (decided from the
     options alone, so --status and --mosaic-only compare the same config)."""
     from .tiles import is_region_file
-    plain = MODEL["kind"] == "nature4" and args.fp16 and not MODEL["sharpen"] \
-        and args.probs in (None, "zstd") and not args.no_cog
+    plain = _fast_by_options(args)
     path = args.clip
     if path == "auto":
         path = args.tiles if plain and args.tiles and is_region_file(args.tiles) else None
@@ -507,10 +515,12 @@ def main():
                    help="half-precision forward. Default: on for --model nature4 (< 4 class "
                         "codes per million differ from fp32), off for the deployed model "
                         "(change-IoU 0.9996 on oslo_x6: approximate, not the deployed map)")
-    p.add_argument("--compile", action="store_true",
-                   help="--model nature4 --tiles fast path: fold standardisation and the diff "
-                        "block into the first layers and torch.compile the forward (~1.2x on the "
-                        "GPU, same fp16 rounding level, not bit-identical; ~1 min compiling)")
+    p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True,
+                   help="--model nature4 --tiles fast path (default ON): fold standardisation and "
+                        "the diff block into the first layers and torch.compile the forward "
+                        "(~1.16x a tile, same fp16 rounding level, not bit-identical; ~25 s "
+                        "compiling). A resume refuses to mix the two: give --no-compile to "
+                        "continue an output made without it")
     p.add_argument("--no-cog", action="store_true",
                    help="write plain tiled GTiffs with appended overviews (the v10 "
                         "layout) instead of Cloud-Optimised GeoTIFFs. Not a resume "

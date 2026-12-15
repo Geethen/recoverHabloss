@@ -689,7 +689,9 @@ async def run(args) -> dict:
         if args.conformal:
             ens.set_conformal(args.conformal)
         from .fastnature4 import FastNature4
-        return ens, FastNature4(ens, sub_batch=args.sub_batch, compile=args.compile)
+        if args.compile:
+            return ens, FastNature4(ens, sub_batch=args.sub_batch, compile=True)
+        return ens, FastNature4(ens, sub_batch=args.sub_batch)
     loading = asyncio.ensure_future(asyncio.to_thread(load))
     reader = make_reader("ranges", args.concurrency, args.layout_cache, None,
                          coalesce=not args.no_coalesce)
@@ -716,6 +718,8 @@ async def run(args) -> dict:
     cfg = {"model": ens.manifest["sha256"], "recipe": ens.recipe, "probs": bool(args.probs), "epsg": epsg,
            "grid": [T.c, T.f, H, W], "region": hashlib.sha256(region.wkb).hexdigest(),
            "sources": sorted((t.path, reader._etag.get(t.path)) for s in src.values() for y in YEARS for t in s[y])}
+    if getattr(fast, "compiled", None) is not None:
+        cfg["compile"] = True        # not bit-identical: never resume the other path's strips
     run_id = f"{args.name}.{hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:10]}"
     tmp = args.work_dir / run_id
     tmp.mkdir(parents=True, exist_ok=True)
@@ -782,10 +786,11 @@ def main(argv=None):
     p.add_argument("--no-coalesce", action="store_true",
                    help="one request per block plane, also on sparse block rows. Changes no pixel")
     p.add_argument("--sub-batch", type=int, default=65_536)
-    p.add_argument("--compile", action="store_true",
-                   help="fold standardisation and the diff block into the first layers and "
-                        "torch.compile the forward: ~1.2x on the GPU, same fp16 rounding level "
-                        "(not bit-identical to the plain path); ~1 min of compiling at start")
+    p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True,
+                   help="default ON: fold standardisation and the diff block into the first "
+                        "layers and torch.compile the forward: ~1.16x a tile, same fp16 rounding "
+                        "level (not bit-identical; a compiled run never resumes plain strips); "
+                        "~25 s of compiling at start")
     p.add_argument("--writers", type=int, default=5)
     p.add_argument("--jobs", type=int, default=4, help="products converted to COG at once")
     a = p.parse_args(argv)

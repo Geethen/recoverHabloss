@@ -13,9 +13,12 @@
 #
 # The nature4 map of all land, every layer (README 2e):
 #   NATURE4_DEF=crib inferenceengine/global_run.sh OUT LAND.shp.zip 1 200 -- \
-#     --model nature4 --ensemble-dir ENS --conformal CP.pkl --probs \
-#     --clip LAND.shp.zip --clip-buffer 500 --own-zone
-# (keep --clip: a chunk is a key list, so the worker cannot see the land file itself.)
+#     --model nature4 --ensemble-dir ENS --conformal CP.pkl --probs
+# With TILES=all and --model nature4, sea is skipped by default: the script adds
+#   --clip $LAND --clip-buffer 2000 --own-zone
+# (LAND = the pinned OSM land polygons; 2 km because 500 m cut real South African
+# coast). Give your own --clip to override, or --clip none for whole tiles.
+# (The worker needs --clip: a chunk is a key list, it cannot see the land file itself.)
 #
 # Why chunks of whole tiles: a tile is exactly 64 blocks per year, each used
 # whole (1.0x fetch). Cutting INSIDE a tile refetched straddling blocks
@@ -42,6 +45,10 @@ CHUNK=${4:-25}
 shift $(( $# < 4 ? $# : 4 ))
 [[ "${1:-}" == "--" ]] && shift
 EXTRA=("$@")
+LAND=${LAND:-data/external/osm_land/land-polygons-split-4326_20261211.zip}
+if [[ "$TILES" == "all" && " ${EXTRA[*]:-} " == *" nature4 "* && " ${EXTRA[*]:-} " != *" --clip "* ]]; then
+  EXTRA+=(--clip "$LAND" --clip-buffer 2000 --own-zone)     # skip sea (paths relative to the repo root)
+fi
 TIMEOUT=${TIMEOUT:-$(( CHUNK * 120 > 5400 ? CHUNK * 120 : 5400 ))}   # s per job: a full tile takes ~30 s
 HALT=${HALT:-soon,fail=5%}        # stop launching once 5 % of jobs failed for good
 

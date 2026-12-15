@@ -5,7 +5,7 @@
     python -m inferenceengine.globe index PLAN.parquet --output-dir OUT       # one .gti.gpkg per layer
 
 **Blocks.** A block is 8 tile rows of one UTM zone, full zone width. Its region is
-land + 500 m, cut to the block's rows and to the zone's own 6 degree band, between 60 S
+land + 2 km, cut to the block's rows and to the zone's own 6 degree band, between 60 S
 and 84 N. Rows are cut on the tile lattice, so two blocks of a zone share no pixel. The
 band is padded 30 m, so zones overlap by a few pixels and never leave a gap. Only the
 zone's own tiles are read: they cover all land in its band (checked on the 2018 index),
@@ -32,7 +32,7 @@ import numpy as np
 
 log = logging.getLogger("inferenceengine.globe")
 TILE_M, ROWS = 81920.0, 8
-BUFFER, PAD = 500.0, 30.0
+BUFFER, PAD = 2000.0, 30.0      # 500 m cut real South African coast (2026-12-15)
 SOUTH, NORTH = -60.0, 84.0
 _LAND = None                         # shared with the forked planners
 
@@ -150,7 +150,10 @@ def run_config(args) -> dict:
     import hashlib
     man = json.loads((args.ensemble_dir / "manifest.json").read_text())
     cp = hashlib.sha256(args.conformal.read_bytes()).hexdigest() if args.conformal else None
-    return {"model": man["sha256"], "conformal": cp, "probs": bool(args.probs)}
+    cfg = {"model": man["sha256"], "conformal": cp, "probs": bool(args.probs)}
+    if args.compile:
+        cfg["compile"] = True        # not bit-identical: never mix with plain blocks
+    return cfg
 
 
 def is_done(out: Path, b, cfg: dict) -> bool:
@@ -192,6 +195,7 @@ def run_block(args, b, cfg, work: Path) -> dict:
            "--work-dir", work]
     cmd += ["--conformal", args.conformal] if args.conformal else []
     cmd += ["--probs"] if args.probs else []
+    cmd += ["--compile" if args.compile else "--no-compile"]
     logf = args.output_dir / "_logs" / f"{b.block}.log"
     logf.parent.mkdir(parents=True, exist_ok=True)
     with open(logf, "a") as f:
@@ -313,6 +317,9 @@ def main(argv=None):
     r.add_argument("--ensemble-dir", type=Path, required=True)
     r.add_argument("--conformal", type=Path, default=None)
     r.add_argument("--probs", action="store_true")
+    r.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True,
+                   help="country --compile (default ON, ~1.16x); --no-compile to continue "
+                        "an output made before 2026-12-15")
     r.add_argument("--output-dir", type=Path, required=True)
     r.add_argument("--work-dir", type=Path, default=Path.home() / ".cache" / "inferenceengine" / "globe")
     r.add_argument("--part", default=None, help="i/n: every n-th block, one process per GPU")

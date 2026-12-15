@@ -238,9 +238,10 @@ other than zstd, conformal sets that are not LAC, the deployed model.
 NATURE4_DEF=crib $PY -m inferenceengine --model nature4 --ensemble-dir ENS --conformal CP.pkl --probs \
     --tiles norway.gpkg --own-zone --output-dir OUT --mosaic norway --mosaic-crs EPSG:32633
 
-# all land, in chunks of 200 tiles, resumable (run it again to continue)
-NATURE4_DEF=crib inferenceengine/global_run.sh OUT LAND.zip 1 200 -- --model nature4 \
-    --ensemble-dir ENS --conformal CP.pkl --probs --clip LAND.zip --clip-buffer 500 --own-zone
+# all land, in chunks of 200 tiles, resumable (run it again to continue); with TILES=all
+# the script adds --clip <pinned OSM land> --clip-buffer 2000 --own-zone itself (v14)
+NATURE4_DEF=crib inferenceengine/global_run.sh OUT all 1 200 -- --model nature4 \
+    --ensemble-dir ENS --conformal CP.pkl --probs
 ```
 
 - **`--clip auto|none|FILE`**, `--clip-buffer M`: the model runs only inside these
@@ -332,7 +333,7 @@ index + header -> window plan -> fetch (obstore ranges, shared limiter)
 
 ## 5. Results
 
-### v14 (2026-12-15): `--compile`, a folded and compiled nature4 forward (opt-in)
+### v14 (2026-12-15): `--compile`, a folded and compiled nature4 forward (default on); land + 2 km
 
 `--compile` (both `country` and `--tiles`) gives `FastNature4` a second forward:
 every affine step in front of a Linear is folded into it in float64 -- the
@@ -353,6 +354,15 @@ change 1.4, LAC sets 19/86/89 (bin/four/nine). That is inside fp16's own
 distance from fp32: on Oslo's 2.95 M px plain-vs-fp32 is 52/90 class and
 281/828/661 set pixels, compiled-vs-fp32 70/73 and 302/838/669.
 
+- **On by default** in `--tiles`, `country` and `globe.py run` (which passes it to
+  `country`); `--no-compile` turns it off. A compiled output records `compile: true`
+  (tile records, `country`'s run id, `globe`'s block marker) and a resume refuses to
+  mix it with a plain one -- continue an output made before v14 with `--no-compile`.
+- **Sea**: `globe.py`'s land buffer is 2 km (was 500 m, which cut real South African
+  coast), and `global_run.sh` with TILES=all and nature4 clips to the pinned OSM land
+  + 2 km, own zone only, unless `--clip` is given. `--clip-buffer` itself stays 30 m:
+  it is also the pad around country boundary files, where 2 km spills over borders.
+  A plan made before v14 has 500 m regions: re-plan (a new plan is a new output dir).
 - Sub-batches are padded to a multiple of 16,384 **and made contiguous**: a
   column slice keeps its parent's row stride, which differs per window, and
   `dynamic=False` recompiled on every one (34 recompiles on 15 tiles, then the
