@@ -75,9 +75,13 @@ function undoHorizontal(buf: ArrayBuffer, w: number, h: number, spp: number, bit
 }
 addDecoder(50000, async () => ZstdDecoder);
 
-/** The products offered, in picker order (norway_tiles.py LAYERS). */
-const PRODUCTS = ["9class", "4class", "9class_unsharpened", "4class_unsharpened", "change_gate"];
-const PRODUCT_RE = new RegExp(`^(.+)_(${PRODUCTS.join("|")})\\.tif$`);
+/** Every product file a mosaic may hold (norway_tiles.py LAYERS), for recognising a mosaic folder. */
+const PRODUCT_FILES = ["9class", "4class", "9class_unsharpened", "4class_unsharpened", "change_gate"];
+const PRODUCT_RE = new RegExp(`^(.+)_(${PRODUCT_FILES.join("|")})\\.tif$`);
+/** The products offered, in picker order. Never a sharpened map (the user, 2026-12-15): in a sharpened mosaic
+ *  (inferenceengine/mosaic.py) `<name>_9class.tif` IS the sharpened one and the plain arg-max is
+ *  `<name>_9class_unsharpened.tif`, so that file is opened under the product's name whenever it exists. */
+const PRODUCTS = ["9class", "4class", "change_gate"];
 const NODATA = 255;
 const TILE = 256;
 const WEB_R = 6378137;
@@ -181,7 +185,8 @@ export async function openLocalMosaics(files: File[]): Promise<LocalMosaicLayer[
     for (const id of [...opened.keys()]) if (opened.get(id)!.name === name) opened.delete(id);   // a re-pick replaces
     // the products' headers in parallel; each one's posterior waits for first use
     const got = await Promise.all(PRODUCTS.map(async (product) => {
-      const tif = dir.get(`${name}_${product}.tif`), qml = dir.get(`${name}_${product}.qml`);
+      const plain = dir.has(`${name}_${product}_unsharpened.tif`) ? `${name}_${product}_unsharpened` : `${name}_${product}`;
+      const tif = dir.get(`${plain}.tif`), qml = dir.get(`${plain}.qml`) ?? dir.get(`${name}_${product}.qml`);
       if (!tif || !qml) return null;
       try { return await openProduct(name, product, tif, qml, dir); }
       catch (e) { throw new Error(`${folder}/${tif.name}: ${(e as Error).message}`); }
