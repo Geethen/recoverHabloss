@@ -2973,6 +2973,7 @@ function norOpts() {
   return {
     layer: $('nor-kind').value, blend: $('nor-blend').value, filter: $('nor-filter').value,
     maxBelow: $('nor-lowconf').checked ? Number($('nor-t').value) : null,
+    hi: NOR.hi || [],
   };
 }
 /** The layers drawn now: the server's one, or every shown picked mosaic in the chosen product. */
@@ -3016,7 +3017,10 @@ function norRebuild() {
 /** The Display panel's options (Model maps), applied to the picked country maps. A no-op if nothing changed. */
 function setMosaicDisplay(o) {
   const cur = norOpts();
-  if (cur.layer === o.layer && cur.blend === o.blend && cur.filter === o.filter && cur.maxBelow === o.maxBelow) return;
+  const hi = o.hi || [];
+  if (cur.layer === o.layer && cur.blend === o.blend && cur.filter === o.filter && cur.maxBelow === o.maxBelow
+      && cur.hi.join('|') === hi.join('|')) return;
+  NOR.hi = hi;
   const probsBefore = cur.layer !== 'class' || cur.maxBelow !== null;
   $('nor-kind').value = o.layer; $('nor-blend').value = o.blend; $('nor-filter').value = o.filter;
   $('nor-lowconf').checked = o.maxBelow !== null;

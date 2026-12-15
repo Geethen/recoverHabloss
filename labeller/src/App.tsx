@@ -1,6 +1,5 @@
 import { BitmapLayer, PathLayer, PolygonLayer, ScatterplotLayer } from "@deck.gl/layers";
 import { MapLibreOverlay } from "@deck.gl/maplibre";
-import { LoadingWidget } from "@deck.gl/widgets";
 import {
   COLORMAP_INDEX,
   createColormapTexture,
@@ -10,7 +9,8 @@ import colormapsPngUrl from "@developmentseed/deck.gl-raster/gpu-modules/colorma
 import type { GetTileDataOptions } from "@developmentseed/deck.gl-zarr";
 import { ZarrLayer, ZarrSource } from "@developmentseed/deck.gl-zarr";
 import type { Device, Texture } from "@luma.gl/core";
-import { DeckGlOverlay, loadingWidgetProps } from "./shared/index.js";
+import { DeckGlOverlay } from "./shared/index.js";
+import { deckLayerName, LoadingPill, LoadWatch } from "./ui/loading-pill.js";
 import "@deck.gl/widgets/stylesheet.css";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -180,6 +180,9 @@ export default function App() {
     useState<keyof typeof COLORMAP_INDEX>("magma");
   const [opacity, setOpacity] = useState(0.85);
   const [showBackdrop, setShowBackdrop] = useState(true);
+  /** Draw what a polygon or box will label (picked clusters; classifier / change at >= the threshold; picked map classes)
+   *  in the selection's yellow. */
+  const [highlightLabel, setHighlightLabel] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [query, setQuery] = useState<LabeledPoint | null>(null);
@@ -555,7 +558,8 @@ export default function App() {
       return { kind: "none" };
     }
     if (mode === "clusters") {
-      return { kind: "clusters", opacity };
+      // the picked clusters in yellow: what a polygon or box will label
+      return { kind: "clusters", opacity, highlightMask: highlightLabel ? segSel.reduce((m, j) => (j >= 0 && j < 31 ? m | (1 << j) : m), 0) : 0 };
     }
     if (!colormapTexture) {
       return { kind: "none" };
@@ -572,8 +576,12 @@ export default function App() {
       threshold:
         mode === "similarity" ? similarityThreshold : mode === "change" ? changeThreshold : probabilityThreshold,
       opacity,
+      // classifier and change label what they show at >= the threshold: that, in yellow (similarity labels nothing)
+      highlight: highlightLabel && mode !== "similarity",
     };
   }, [
+    highlightLabel,
+    segSel,
     mode,
     task,
     opacity,
@@ -1480,15 +1488,15 @@ export default function App() {
   // the same Display options draw the country maps (debounced: the threshold slider fires on every step, and each
   // change re-requests the country map's tiles)
   useEffect(() => {
-    const t = setTimeout(() => imagery.current?.setMosaicDisplay({ layer: patchLayer, blend: patchBlend, filter: patchFilter, maxBelow: lowConf }), 200);
+    const t = setTimeout(() => imagery.current?.setMosaicDisplay({ layer: patchLayer, blend: patchBlend, filter: patchFilter, maxBelow: lowConf, hi: highlightLabel ? classOn : [] }), 200);
     return () => clearTimeout(t);
-  }, [patchLayer, patchBlend, patchFilter, lowConf]);
+  }, [patchLayer, patchBlend, patchFilter, lowConf, highlightLabel, classOn]);
   const shownQuads = useRef<QuadImage[]>([]);
   useEffect(() => {
     const retire = (old: QuadImage[]) => { if (old.length) requestAnimationFrame(() => requestAnimationFrame(() => closeQuadImages(old))); };
     if (!patch) { const old = shownQuads.current; shownQuads.current = []; setQuads([]); retire(old); return; }
     let cancelled = false;
-    void buildQuadImages(patch, { filter: patchFilter, layer: patchNoProbs ? "class" : patchLayer, maxBelow: patchNoProbs ? null : lowConf, blend: patchBlend, differsFrom }).then((q) => {
+    void buildQuadImages(patch, { filter: patchFilter, layer: patchNoProbs ? "class" : patchLayer, maxBelow: patchNoProbs ? null : lowConf, blend: patchBlend, differsFrom, hi: highlightLabel ? classOn : [] }).then((q) => {
       if (cancelled) { closeQuadImages(q); return; }
       const old = shownQuads.current;
       shownQuads.current = q;
@@ -1496,7 +1504,7 @@ export default function App() {
       retire(old);
     });
     return () => { cancelled = true; };
-  }, [patch, patchFilter, patchLayer, lowConf, patchBlend, differsFrom]);
+  }, [patch, patchFilter, patchLayer, lowConf, patchBlend, differsFrom, highlightLabel, classOn]);
   useEffect(() => () => closeQuadImages(shownQuads.current), []);
 
   /** What the model says at the selection, from the loaded map and from nothing else. */
@@ -1764,8 +1772,20 @@ export default function App() {
   ];
   makeLayersRef.current = makeLayers;
   const layers = makeLayers(true);
-  // one widget for the life of the map: a new array every render made deck.gl remount it on every Space press
-  const loadingWidgets = useMemo(() => [new LoadingWidget(loadingWidgetProps)], []);
+  // one widget for the life of the map: a new array every render made deck.gl remount it on every Space press. It has no UI:
+  // it reports which deck layers are still loading to the loading pill (ui/loading-pill.tsx)
+  const [deckLoading, setDeckLoading] = useState<string[]>([]);
+  const loadingWidgets = useMemo(() => [new LoadWatch(
+    (ids) => setDeckLoading([...new Set(ids.map(deckLayerName).filter((n): n is string => !!n))]),
+  )], []);
+  const getMainMap = useCallback(() => mapRef.current?.getMap(), []);
+  /** the app's own work in progress, for the loading pill */
+  const busyNow = [
+    ...(status?.busy ? [mode === "clusters" ? "clusters" : mode === "classifier" ? "classifier" : mode === "change" ? "change" : mode === "similarity" ? "similarity" : "embeddings"] : []),
+    ...(patchStatus.startsWith("Loading") ? ["patch map"] : []),
+    ...(probsStatus && probsStatus.entry === patch?.entry && /loading/i.test(probsStatus.text) ? ["probabilities"] : []),
+    ...(masking ? ["class mask"] : []),
+  ];
   // Space: the map-style and DOM layers (Wayback, Earth Engine, labels) follow `layersHidden` through the imagery
   // module, which restores exactly what it hid; the deck layers get `visible` props in makeLayers.
   useEffect(() => { imagery.current?.setHidden(layersHidden); }, [layersHidden, layersReady]);
@@ -1834,6 +1854,7 @@ export default function App() {
         />
       </MaplibreMap>
       {belowMinZoom && showEmbedding && !layersHidden && <ZoomNotice />}
+      <LoadingPill getMap={getMainMap} deckLoading={deckLoading} busy={busyNow} />
       <DrawToolbar tool={draw ? "polygon" : box ? "box" : pointTool ? "point" : "hand"} onTool={setTool}
         labelsHidden={labelsHidden} onToggleLabels={() => setLabelsHidden((h) => !h)} />
       {box && boxCells && mapRef.current && (
@@ -1929,6 +1950,8 @@ export default function App() {
         colormapName={colormapName}
         opacity={opacity}
         showBackdrop={showBackdrop}
+        highlightLabel={highlightLabel}
+        onHighlightLabelChange={setHighlightLabel}
         notice={notice}
         query={query}
         similarityRange={similarityRange}

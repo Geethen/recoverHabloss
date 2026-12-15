@@ -19,7 +19,12 @@ import { NODATA, PROB_SCALE } from "./load.js";
 export type PatchFilter = "all" | "change" | "stable";
 export type PatchLayerKind = "class" | "prob" | "blend";
 export type BlendStyle = "suppress" | "shade";
-export interface RenderOpts { filter: PatchFilter; layer: PatchLayerKind; maxBelow: number | null; blend?: BlendStyle; differsFrom?: Uint8Array | null }
+export interface RenderOpts { filter: PatchFilter; layer: PatchLayerKind; maxBelow: number | null; blend?: BlendStyle; differsFrom?: Uint8Array | null;
+  /** class names picked for the class mask: drawn in the selection's yellow (what a shape will label), the rest faded */
+  hi?: readonly string[] }
+/** The selection's yellow, and how faded the classes that are not picked are drawn beside it. */
+export const HI_RGB: readonly [number, number, number] = [255, 235, 0];
+export const HI_FADE = 0.3;
 
 /** The neutral every class converges to under "suppress". */
 export const SUPPRESS_GREY: [number, number, number] = [190, 190, 190];
@@ -77,6 +82,8 @@ export function buildImage(p: PatchMap, o: RenderOpts): ImageData {
     if (!c || !lg.has[k]) continue;
     for (let v = 0; v < 256; v++) blendLut.set(blendColor(c, confidenceOf(Math.min(v, PROB_SCALE) / PROB_SCALE), style), (k * 256 + v) * 3);
   }
+  const hiOn = !!o.hi?.length, hi = new Set(o.hi ?? []);
+  const hiFlag = lg.names.map((n) => !!n && hi.has(n));
   for (let i = 0; i < p.codes.length; i++) {
     const v = p.codes[i]!;
     if (v === NODATA || !lg.has[v] || lg.alpha[v] === 0) continue;     // alpha="0" in the qml = transparent
@@ -91,6 +98,10 @@ export function buildImage(p: PatchMap, o: RenderOpts): ImageData {
     }
     if (o.filter === "change" && lg.stable[cls]) continue;
     if (o.filter === "stable" && !lg.stable[cls]) continue;
+    if (hiOn && hiFlag[v]) {                                          // picked for the class mask (by the class map's class)
+      out[i * 4] = HI_RGB[0]; out[i * 4 + 1] = HI_RGB[1]; out[i * 4 + 2] = HI_RGB[2]; out[i * 4 + 3] = 255;
+      continue;
+    }
     if (o.layer === "prob") {
       const m = pr!.maxp[i]!;
       out[i * 4] = lut[m * 3]!; out[i * 4 + 1] = lut[m * 3 + 1]!; out[i * 4 + 2] = lut[m * 3 + 2]!; out[i * 4 + 3] = 255;
@@ -102,6 +113,7 @@ export function buildImage(p: PatchMap, o: RenderOpts): ImageData {
       const c = lg.colors[v]!;
       out[i * 4] = c[0]; out[i * 4 + 1] = c[1]; out[i * 4 + 2] = c[2]; out[i * 4 + 3] = lg.alpha[v]!;
     }
+    if (hiOn) out[i * 4 + 3] = Math.round(out[i * 4 + 3]! * HI_FADE);
   }
   return new ImageData(out, w, h);
 }

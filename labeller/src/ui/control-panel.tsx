@@ -132,6 +132,9 @@ export type ControlPanelProps = {
   colormapName: ColormapName;
   opacity: number;
   showBackdrop: boolean;
+  /** what a polygon or box will label is drawn in yellow */
+  highlightLabel: boolean;
+  onHighlightLabelChange: (on: boolean) => void;
   notice: string | null;
   query: LabeledPoint | null;
   similarityRange: [number, number];
@@ -661,9 +664,25 @@ function DisplayControls({
   onColormapNameChange,
   onOpacityChange,
   onShowBackdropChange,
+  highlightLabel,
+  onHighlightLabelChange,
 }: ControlPanelProps) {
   return (
     <>
+      {mode !== "similarity" && mode !== "rgb" && (
+        <Checkbox.Root size="sm" className="cp-check" checked={highlightLabel}
+          onCheckedChange={(d) => onHighlightLabelChange(d.checked === true)}>
+          <Checkbox.HiddenInput data-testid="highlight-label" />
+          <Checkbox.Control />
+          <Checkbox.Label>
+            <LabelWithHelp label="What a shape labels, in yellow">
+              {mode === "clusters"
+                ? "The picked clusters (click their swatches, or shift-click the map) are drawn yellow and the others faded: a polygon or box labels exactly the yellow cells inside it."
+                : "Every pixel shown at or above the threshold is drawn yellow: a polygon or box labels exactly the yellow cells inside it. Untick to see the values in the colormap."}
+            </LabelWithHelp>
+          </Checkbox.Label>
+        </Checkbox.Root>
+      )}
       {mode !== "clusters" && (
         <Row label="Colormap">
           <NativeSelect.Root size="sm">

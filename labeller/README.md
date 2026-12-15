@@ -401,6 +401,19 @@ here). `Backspace` stays "back to the previous cell" outside polygon drawing, as
   source. (It was briefly an *AlphaEarth embeddings* group closed until the overlay was on, which hid the
   tools.) Each slider/select/checkbox is a row with its own label and its current
   value; open/closed is remembered per section.
+* **Loading pill.** One indicator at the foot of the map (`ui/loading-pill.tsx`): a spinner and what is loading,
+  e.g. *Loading AlphaEarth embeddings, Wayback imagery…*, shown after 300 ms of continuous loading so a quick pan
+  does not flicker it. It reads the MapLibre sources with a visible layer that still have tiles in flight (basemap,
+  Wayback, Earth Engine, country maps), the deck layers that are not loaded (embeddings, patch map; reported by the
+  UI-less `LoadWatch` widget, which replaced deck.gl's LoadingWidget that sat under the label panel), and the app's
+  own work (a model pass, a patch or its probabilities, a class-mask read). No pill while something is still
+  wrong means it is stuck, not loading.
+* **What a shape will label is yellow** (the selection's yellow, `What a shape labels, in yellow` in Result
+  display, on by default): in Clusters the picked clusters (others faded, `gpu/cluster-overlay.ts`
+  `highlightMask`), in Classifier and Change every pixel at or above the threshold (`gpu/value-overlay.ts`
+  `highlight`; untick to see the colormap), and with *Label only these classes* the picked map classes on the patch
+  map and the country maps (others faded; `RenderOpts.hi` / `MosaicOpts.hi`). Similarity labels nothing, so it
+  keeps its colormap. The drawn shape's own mask is yellow as before.
 * **Panel sizes follow the screen.** The three panels' widths are one set of tokens in `layers/layers.css`
   (`--lpanel-w`, `--rpanel-w`, `--ctrl-w`), each a share of the window: 360 / 380 / 300 px at 1600 px and wider,
   shrinking below that (307 / 324 / 256 on a 1366 px laptop) to floors that keep the three class buttons in a row.
