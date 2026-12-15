@@ -89,8 +89,10 @@ export function paintRing(epsg: number, runs: Run[]): LonLat[] {
   return ring;
 }
 
-export function PaintBar({ map, count, brush, full, onBrush, onCommit, onClear, onUndo, canUndo, onDone }: {
+export function PaintBar({ map, count, brush, full, classes, onBrush, onCommit, onClear, onUndo, canUndo, onDone }: {
   map: MapRef; count: number; brush: number; full: boolean; canUndo: boolean;
+  /** the picked map classes ("Label only these classes"): only painted cells mapped as one of them are labelled */
+  classes: string[];
   onBrush: (dir: 1 | -1) => void; onCommit: () => void; onClear: () => void; onUndo: () => void; onDone: () => void;
 }) {
   const [x0, x1] = freeBand(map);
@@ -102,6 +104,7 @@ export function PaintBar({ map, count, brush, full, onBrush, onCommit, onClear, 
         <span className={"n" + (full ? " err" : "")} data-testid="paint-count">
           {count ? `${count.toLocaleString("en")} cells · ${(count / 100).toFixed(count < 10_000 ? 2 : 0)} ha` : "left paints · right erases"}
           {full ? " · at the limit" : ""}
+          {classes.length ? <span data-testid="paint-classes" title={classes.join(", ")}>{` · labels only ${classes.length === 1 ? classes[0] : `${classes.length} picked classes`}`}</span> : null}
         </span>
         <span className="n" title="Brush diameter: Ctrl+= larger, Ctrl+- smaller">brush</span>
         <button type="button" data-testid="brush-down" disabled={brush <= BRUSH_MIN} onClick={(e) => { onBrush(-1); e.currentTarget.blur(); }}
