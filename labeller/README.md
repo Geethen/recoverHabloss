@@ -60,6 +60,22 @@ another, each was a round trip to the file server: with 30 ms per read (a laptop
 folder took 3.3 s, and 0.2 s side by side (measured); the Chromium walk of its 658 files is 658 such round trips, ~20 s one at a time (estimated).
 Country-map tiles were already read this way (coalesced, `MAX_IO` in flight, LRU).
 
+**Labels go to a Google Sheet** (`src/label/sync.ts`, `apps_script/Code.gs`), as the old app's do, but to a sheet
+and script of their own: the old app's deployment must not change, its columns have no polygon geometry or cell mask,
+and its /exec still mints the Earth Engine tokens. The browser stays the first copy (saving never waits); every saved,
+edited or deleted label and every checked mark is sent, and the panel says what is in the Sheet and what is still
+waiting. On start and on switching labeller, that person's rows are pulled back and merged newest-wins, so a label
+made on one computer appears on the next, and a deletion follows. Rows are keyed (campaign, batch_id, point_id,
+expert_id); a deletion is a row with `deleted_at`; a value over a cell's 50,000 characters (a painted ring) is kept
+whole in the `long` sheet. Configure with `public/labeller-config.js` (`sheetUrl`, `submitToken`; deploy steps at the
+top of `Code.gs`); with no `sheetUrl`, labels stay in the browser as before. Tests: `tests/test_labeller_sheet.py` runs
+the real `Code.gs` in node (`tests/gas_fake.mjs`) and the app against it.
+
+**Each folder pick is a set.** The run folders opened by one pick (a labeller's 100 round-two patches, a comparison
+run) are a *set*: the strip, the Patch list, the counts and the prefetch show the current set only, so opening set 2
+after set 1 shows set 2's 100 patches, not 200. A *Set* list (when more than one is open) switches back without
+reopening the folder. Every opened run stays loaded, so a patch's seed blocks from other runs still compare.
+
 **A map folder is read once, then kept** (`src/patchmap/filecache.ts`), because a folder in data/inference never
 changes after its run writes it:
 
@@ -70,6 +86,10 @@ changes after its run writes it:
   folder name, its file names and one sidecar's size and time), or are read in the background and cached.
 - *prefetch*: once a patch is drawn, the other patches' class maps are read in the background (4 at a time, nearest
   in the strip first), and with a probability view on, the posterior of the two either side too.
+- *decoding off the main thread*: the GeoTIFFs are inflated, and the posterior's max / arg-max computed, in a worker
+  (`src/patchmap/decode.worker.ts`; `decode.ts` is the code it runs, shared with the node tests). The longest freeze
+  while a patch's probabilities load went from 85-613 ms to 0-55 ms (four fixture patches, Chrome, real GPU); a class
+  map's 56-181 ms is drawing its picture, which is still on the main thread.
 - *bytes*: an LRU in memory (384 MB) over **Cache Storage** across sessions (1.5 GB, oldest dropped), keyed by path,
   size and modification time, so a rewritten file is read again. *How folder access works ▸ Remove the cached maps*
   empties it.

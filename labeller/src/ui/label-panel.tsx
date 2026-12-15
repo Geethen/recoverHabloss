@@ -38,6 +38,8 @@ export type LabelPanelProps = {
   onExportGeo: () => void;
   onExportPoints: () => void;
   onExportCells: () => void;
+  /** where the saved labels stand against the Google Sheet (label/sync.ts); null = no sheet */
+  sheetStatus?: { text: string; bad: boolean } | null;
   cell: S2Cell | null;
   cellId: string | null;
   centre: [number, number] | null;
@@ -263,6 +265,11 @@ export function LabelPanel(p: LabelPanelProps) {
           <div id="toast" role="status" aria-live="polite" data-testid="toast"
             style={/^(Not stored|Needs|Nothing|Click)/.test(p.toast) ? { background: "var(--errbg)", color: "var(--err)" } : undefined}>
             <span>{p.toast}</span>
+          </div>
+        )}
+        {p.sheetStatus && (
+          <div data-testid="sheet-status" style={{ fontSize: 12, margin: "4px 0", color: p.sheetStatus.bad ? "var(--err)" : "var(--muted)" }}>
+            {p.sheetStatus.text}
           </div>
         )}
         <details className="lp-files" data-testid="files">
