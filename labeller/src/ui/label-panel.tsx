@@ -22,6 +22,11 @@ export type LabelPanelProps = {
   drawing: number | null;
   /** the box tool is active (its rectangle is on the map; Enter labels its cells) */
   boxing: boolean;
+  /** the paint tool is on (ui/paint-tool.tsx) */
+  painting: boolean;
+  /** A shape is open and not yet a selection: the form waits for it (the classes would otherwise go to whatever was
+   *  selected before), and says what unlocks it. */
+  lockedBy: "polygon" | "box" | "paint" | null;
   onBox: () => void;
   /** step 2: Google Earth and Wayback links for the selection (app.js 2167-2171) */
   links: PanelLinks | null;
@@ -84,7 +89,8 @@ export function LabelPanel(p: LabelPanelProps) {
   const d = p.draft;
   const un = d.flags.has("uninterpretable");
   const hasSel = !!p.cell || !!p.poly;
-  const ok = hasSel && saveable(d);
+  const locked = p.lockedBy !== null;
+  const ok = hasSel && saveable(d) && !locked;
   const press = (on: boolean) => ({ className: on ? "on" : "", "aria-pressed": on });
   const timed = !un && (isChange(d.c2018, d.c2024) || d.flags.has("transient_change"));
 
@@ -99,7 +105,8 @@ export function LabelPanel(p: LabelPanelProps) {
   } else {
     out = d.c2018 ? "Now classify 2024" : d.c2024 ? "Now classify 2018" : "Select both dates";
   }
-  const saveLabel = !hasSel ? "Click the map to select a cell"
+  const saveLabel = locked ? (p.lockedBy === "polygon" ? "Close the polygon first" : "Label these cells first")
+    : !hasSel ? "Click the map to select a cell"
     : ok ? "Save ⏎"
     : un ? "Select a reason to save"
     : d.c2018 && d.c2024 ? "Set confidence (1/2/3) to save"
@@ -131,6 +138,8 @@ export function LabelPanel(p: LabelPanelProps) {
             <span data-testid="draw-status" style={{ wordBreak: "normal" }}>Drawing a polygon: {p.drawing} vertice{p.drawing === 1 ? "" : "s"}. Click to add one; Enter or double-click closes; Backspace drops the last; Esc cancels.</span>
           ) : p.boxing ? (
             <span data-testid="box-status" style={{ wordBreak: "normal" }}>Box tool: drag its edges or corners to size it, its inside to move it. Every 10 m cell in it is one label. Enter labels them, Esc cancels.</span>
+          ) : p.painting && !p.poly ? (
+            <span data-testid="paint-status" style={{ wordBreak: "normal" }}>Paint tool: hold the left button to paint 10 m cells, the right to erase, the middle to pan; Ctrl+= / Ctrl+- size the brush. Enter makes the painted cells one label, Esc ends the tool.</span>
           ) : p.poly ? (
             <>
               <b data-testid="cell-id">{p.poly.id ?? "new polygon"}</b><br />
@@ -155,6 +164,15 @@ export function LabelPanel(p: LabelPanelProps) {
           )}
         </div>
 
+        {locked && (
+          <div className="lock-note" role="status" data-testid="panel-locked">
+            {p.lockedBy === "polygon"
+              ? <>Close the polygon first: <kbd>⏎</kbd> or double-click. Its classes are picked after that.</>
+              : <>Click <b>Label these cells</b> (<kbd>⏎</kbd>) first: the classes are picked for the cells it selects. <kbd>Esc</kbd> cancels.</>}
+          </div>
+        )}
+        {/* one switch for the whole form: a disabled fieldset disables every control in it */}
+        <fieldset disabled={locked} className={"lp-form" + (locked ? " locked" : "")} data-testid="label-form">
         {([["2018", "Land cover in 2018", "ASD", "c2018"], ["2024", "Land cover in 2024", "ZXC", "c2024"]] as const).map(([year, title, keys, field]) => (
           <div className="sec" key={year}>
             <div className="lab" role="heading" aria-level={2} title={`keys ${[...keys].join(" ")}`}>{title}
@@ -229,10 +247,11 @@ export function LabelPanel(p: LabelPanelProps) {
             placeholder="Optional notes: what you observed, what was uncertain, or what would resolve the interpretation"
             value={d.notes} onChange={(e) => p.onNotes(e.target.value)} />
         </div>
+        </fieldset>
       </div>
 
       <div className="lp-foot">
-        <div id="transition-out" className={outClass} role="status" aria-live="polite" aria-atomic="true" data-testid="transition">{out}</div>
+        <div id="transition-out" className={locked ? "" : outClass} role="status" aria-live="polite" aria-atomic="true" data-testid="transition">{out}</div>
         <div className="actions">
           <button id="btn-save" data-testid="save" disabled={!ok} onClick={(e) => { p.onSave(); e.currentTarget.blur(); }}>{saveLabel}</button>
         </div>
