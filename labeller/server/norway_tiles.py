@@ -37,8 +37,10 @@ from rasterio.windows import from_bounds
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_DIR = REPO / "data/inference/engine_southnorway_XPc2_cp/mosaic"
-# Which mosaic products are offered, in picker order; the prefix is read from *_mosaic.json.
-LAYERS = ["9class", "4class", "9class_unsharpened", "4class_unsharpened", "change_gate"]
+# Which mosaic products are offered, in picker order; the prefix is read from *_mosaic.json. Never a sharpened map
+# (the user, 2026-12-15): in a sharpened mosaic `<name>_9class.tif` IS the sharpened one, so the plain
+# `<name>_9class_unsharpened.tif` is served under the product's id whenever it exists.
+LAYERS = ["9class", "4class", "change_gate"]
 WEB_R = 6378137.0
 TILE = 256
 
@@ -59,7 +61,8 @@ def discover(mosaic_dir: Path) -> dict[str, dict]:
     name = json.loads(metas[0].read_text())["name"]
     found = {}
     for lid in LAYERS:
-        tif, qml = mosaic_dir / f"{name}_{lid}.tif", mosaic_dir / f"{name}_{lid}.qml"
+        stem = f"{name}_{lid}_unsharpened" if (mosaic_dir / f"{name}_{lid}_unsharpened.tif").exists() else f"{name}_{lid}"
+        tif, qml = mosaic_dir / f"{stem}.tif", mosaic_dir / f"{stem}.qml"
         if not (tif.exists() and qml.exists()):
             continue
         legend = parse_qml(qml)

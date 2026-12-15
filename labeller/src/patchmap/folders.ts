@@ -26,9 +26,11 @@ export function folderPath(folder: string): string {
 }
 
 export interface QuickFolder { folder: string; label: string; note: string; missing?: boolean }
-/** The quick selections: the two country maps and the 100 patch maps of the model that made them, and the
+/** The quick selections: the round-two random patches (first: they are the labelling priority), the two country
+ *  maps and the 100 patch maps of the model that made them, and the
  *  first model's patch maps for comparison. */
 export const QUICK_FOLDERS: QuickFolder[] = [
+  { folder: "nature4_20261215_patches_r2_XPc2rNo_c2_s0", label: "Round-two patches", note: "p0100-p0399, current model (XPc2rNo_c2)" },
   { folder: "engine_norway_XPc2rNo_c2", label: "Norway country map", note: "current model" },
   { folder: "engine_za_XPc2rNo_c2", label: "South Africa country map", note: "current model" },
   { folder: "nature4_20261211_014612_20261118b_XPc2rNo_c2_s0", label: "100 patches", note: "current model (XPc2rNo_c2)" },

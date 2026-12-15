@@ -55,7 +55,7 @@ export async function indexFromFiles(files: Iterable<File>): Promise<IndexEntry[
       const [h, w] = meta?.shape ?? [null, null];
       for (const name of [file, qml, ...(dir.has(probsName) ? [probsName] : [])]) picked.set(key(run, name), dir.get(name)!);
       out.push({
-        run, block: label + (n[2] ? " sharp" : ""), patch, file, qml, probs: dir.has(probsName) ? probsName : null,
+        run, block: label, patch, file, qml, probs: dir.has(probsName) ? probsName : null,
         bounds: meta?.bbox ?? null, epsg: meta?.epsg ?? null,
         size: w != null && h != null ? [w, h] : null, bytes: dir.get(file)!.size,
       });

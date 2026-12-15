@@ -52,11 +52,11 @@ EXTRA_RUNS = FX._extra_runs() if NODE else {}
 
 
 def expected_maps(root: Path = INFER) -> list[tuple[str, str]]:
-    """(run, file) of every *_nature4_nine.tif and *_nature4_nine_sharp.tif (with its qml) in a served run: the
-    independent glob."""
+    """(run, file) of every *_nature4_nine.tif (with its qml) in a served run: the independent glob. A sharpened
+    map (*_nature4_nine_sharp.tif) is never listed (the user, 2026-12-15: the app must not use sharpened maps)."""
     out = []
     for d in sorted(p for p in root.iterdir() if RUN_RE.match(p.name) or p.name in EXTRA_RUNS):
-        for pat in ("*_nature4_nine.tif", "*_nature4_nine_sharp.tif"):
+        for pat in ("*_nature4_nine.tif",):
             for f in d.glob(pat):
                 if f.with_suffix(".qml").exists():
                     out.append((d.name, f.name))
@@ -195,9 +195,7 @@ def test_index_lists_exactly_the_w1ac25_nine_class_maps(mapserver):
     for m in got:
         rm = RUN_RE.match(m["run"])
         base = f"s{rm.group(1)}" if rm else EXTRA_RUNS[m["run"]]
-        sharp = m["file"].endswith("_nine_sharp.tif")
-        assert m["block"] == base + (" sharp" if sharp else "")
-        # the sharpened map shares the plain map's posterior (sharpening moves the arg-max only)
+        assert "sharp" not in m["file"] and m["block"] == base
         assert m["probs"] in (None, m["patch"] + "_nature4_nine_probs.tif")
     for m in got:  # bounds / epsg / size agree with the file itself
         with rasterio.open(root / m["run"] / m["file"]) as r:
@@ -216,6 +214,8 @@ def test_a_new_run_appears_without_a_restart_and_decoys_do_not(tmp_path):
         (tmp_path / d / "a_nature4_nine.tif").write_bytes(b"II*\x00")
         (tmp_path / d / "a_nature4_nine.qml").write_text("<q/>")
         (tmp_path / d / "a_nature4.tif").write_bytes(b"x")
+        (tmp_path / d / "a_nature4_nine_sharp.tif").write_bytes(b"II*\x00")     # sharpened: never listed
+        (tmp_path / d / "a_nature4_nine_sharp.qml").write_text("<q/>")
     run = subprocess.run([NODE, "-e", script, str(tmp_path)], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
     got = json.loads(run.stdout)

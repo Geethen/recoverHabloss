@@ -36,14 +36,13 @@ export function discoverMaps(inferenceDir) {
       const patch = n[1];
       const qml = file.replace(/\.tif$/, ".qml");
       // step 3: the 9-band posterior x 250 beside the class map, served by the same whitelist (loaded lazily by the client)
-      // (shared by the sharpened map: sharpening moves the arg-max only, the posterior is the same)
       const probs = `${patch}_nature4_nine_probs.tif`;
       if (!files.includes(qml)) continue;                      // no legend, no map: codes come from the qml
       let meta = null;
       try { meta = JSON.parse(fs.readFileSync(path.join(dir, `${patch}_nature4.json`), "utf8")); } catch { /* geometry is read from the tif by the client */ }
       const [h, w] = meta?.shape ?? [null, null];
       out.push({
-        run, block: (extra ?? `s${m[1]}`) + (n[2] ? " sharp" : ""), patch, file, qml, probs: files.includes(probs) ? probs : null,
+        run, block: extra ?? `s${m[1]}`, patch, file, qml, probs: files.includes(probs) ? probs : null,
         bounds: meta?.bbox ?? null,                            // [west, south, east, north], lon/lat
         epsg: meta?.epsg ?? null,
         size: w != null ? [w, h] : null,                       // [width, height] in 10 m cells
