@@ -49,6 +49,8 @@ export type TileView =
       opacity: number;
       /** Draw the pixels at or above the threshold in the selection's yellow (what a shape will label). */
       highlight?: boolean;
+      /** Fade the drawn pixels (the yellow is on the label grid: analysis/label-preview.ts). */
+      fadeAll?: boolean;
     }
   | {
       /** Draw cluster indices with categorical colors. */
@@ -57,6 +59,8 @@ export type TileView =
       opacity: number;
       /** Bit j: cluster j is picked and drawn in the selection's yellow (what a shape will label). */
       highlightMask?: number;
+      /** Fade every cluster (the yellow is on the label grid: analysis/label-preview.ts). */
+      fadeAll?: boolean;
     };
 
 /** Brightness of the RGB composite when it is drawn under model output. */
@@ -127,6 +131,7 @@ export function makeRenderTile(
               opacity: view.opacity,
               backdrop,
               highlightMask: view.highlightMask ?? 0,
+              fadeAll: view.fadeAll ? 1 : 0,
             },
           },
         ],
@@ -147,6 +152,7 @@ export function makeRenderTile(
             opacity: view.opacity,
             backdrop,
             highlight: view.highlight ? 1 : 0,
+            fadeAll: view.fadeAll ? 1 : 0,
           },
         },
       ],
