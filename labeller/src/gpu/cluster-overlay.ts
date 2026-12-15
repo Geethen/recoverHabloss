@@ -36,6 +36,8 @@ export type ClusterOverlayProps = {
   /** Bit j set: cluster j is picked (what a polygon or box will label) and is drawn in the selection's yellow,
    *  the others faded. 0: every cluster in its own colour. */
   highlightMask: number;
+  /** 1: every cluster faded and none yellow (the yellow is drawn on the label grid instead: analysis/label-preview.ts) */
+  fadeAll: number;
 };
 
 const MODULE_NAME = "clusterOverlay";
@@ -57,6 +59,7 @@ uniform ${MODULE_NAME}Uniforms {
   float opacity;
   float backdrop;
   int highlightMask;
+  float fadeAll;
 } ${MODULE_NAME};
 `,
   inject: {
@@ -87,6 +90,9 @@ const vec3 CLUSTER_PALETTE[${MAX_CLUSTERS}] = vec3[${MAX_CLUSTERS}](
           clusterOverlay_op *= 0.3;
         }
       }
+      if (${MODULE_NAME}.fadeAll > 0.5) {
+        clusterOverlay_op *= 0.3;
+      }
       color = ${MODULE_NAME}.backdrop > 0.0
         ? vec4(
             mix(
@@ -103,12 +109,14 @@ const vec3 CLUSTER_PALETTE[${MAX_CLUSTERS}] = vec3[${MAX_CLUSTERS}](
     opacity: "f32",
     backdrop: "f32",
     highlightMask: "i32",
+    fadeAll: "f32",
   },
   getUniforms: (props: Partial<ClusterOverlayProps>) => {
     return {
       opacity: props.opacity ?? 0.8,
       backdrop: props.backdrop ?? 0,
       highlightMask: props.highlightMask ?? 0,
+      fadeAll: props.fadeAll ?? 0,
       clusterTex: props.clusterTex,
     };
   },

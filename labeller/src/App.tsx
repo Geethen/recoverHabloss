@@ -89,6 +89,8 @@ const refBlockFor = (block: string): string | null =>
 import type { QuadImage } from "./patchmap/render.js";
 import type { BlendStyle, PatchFilter, PatchLayerKind } from "./patchmap/render.js";
 import { buildQuadImages, closeQuadImages, probColor } from "./patchmap/render.js";
+import { meshQuads } from "./patchmap/geo.js";
+import { buildPreview, previewGrid } from "./analysis/label-preview.js";
 
 const DEFAULT_LOCATION = LOCATIONS[0]!;
 const DEFAULT_YEAR_IDX = 8; // 2025
@@ -183,6 +185,11 @@ export default function App() {
   /** Draw what a polygon or box will label (picked clusters; classifier / change at >= the threshold; picked map classes)
    *  in the selection's yellow. */
   const [highlightLabel, setHighlightLabel] = useState(true);
+  /** The yellow on the LABEL grid (analysis/label-preview.ts): its mesh images, and whether it is on (else, zoomed out, the
+   *  overlay's own approximate yellow is drawn). `viewTick` moves on every moveend, so the preview follows the view. */
+  const [previewQuads, setPreviewQuads] = useState<QuadImage[]>([]);
+  const [previewActive, setPreviewActive] = useState(false);
+  const [viewTick, setViewTick] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [query, setQuery] = useState<LabeledPoint | null>(null);
@@ -559,6 +566,9 @@ export default function App() {
     }
     if (mode === "clusters") {
       // the picked clusters in yellow: what a polygon or box will label
+      // the picked clusters in yellow: what a polygon or box will label. On the label grid when the preview is on (the
+      // overlay is then only faded), else on the mosaic's own pixels
+      if (previewActive) return { kind: "clusters", opacity, fadeAll: true };
       return { kind: "clusters", opacity, highlightMask: highlightLabel ? segSel.reduce((m, j) => (j >= 0 && j < 31 ? m | (1 << j) : m), 0) : 0 };
     }
     if (!colormapTexture) {
@@ -577,9 +587,11 @@ export default function App() {
         mode === "similarity" ? similarityThreshold : mode === "change" ? changeThreshold : probabilityThreshold,
       opacity,
       // classifier and change label what they show at >= the threshold: that, in yellow (similarity labels nothing)
-      highlight: highlightLabel && mode !== "similarity",
+      highlight: highlightLabel && mode !== "similarity" && !previewActive,
+      fadeAll: previewActive,
     };
   }, [
+    previewActive,
     highlightLabel,
     segSel,
     mode,
@@ -599,6 +611,7 @@ export default function App() {
     () => makeRenderTile(rgb, view, backdrop),
     [rgb, view, backdrop],
   );
+
 
   // ── labelling ──────────────────────────────────────────────────────────────
   const [labels, setLabels] = useState<Record<string, LabelRecord>>(() => loadLabels(loadExpert()));
@@ -639,6 +652,41 @@ export default function App() {
   const imagery = useRef<ImageryApi | null>(null);
   const [layersReady, setLayersReady] = useState(false);
   const [showEmbedding, setShowEmbedding] = useState(false);
+
+  // ── what a shape will label, in yellow on the LABEL grid (analysis/label-preview.ts) ──
+  // Rebuilt (debounced) when the view settles, new model output lands, or the pick / threshold changes. Zoomed out past
+  // MAX_PREVIEW_CELLS it is off and the overlay's own yellow is drawn (a cell is then about one screen pixel).
+  const previewShown = useRef<QuadImage[]>([]);
+  useEffect(() => {
+    const masked = mode === "clusters" ? segSel.length > 0 : mode === "classifier" || mode === "change";
+    const map = mapRef.current?.getMap();
+    const clear = () => {
+      const old = previewShown.current; previewShown.current = [];
+      setPreviewQuads([]); if (old.length) requestAnimationFrame(() => requestAnimationFrame(() => closeQuadImages(old)));
+    };
+    if (!highlightLabel || !showEmbedding || !masked || !source || !map || map.getZoom() < MIN_ZOOM) { setPreviewActive(false); clear(); return; }
+    const b = map.getBounds();
+    const grid = previewGrid(b.getWest(), b.getSouth(), b.getEast(), b.getNorth());
+    if (!grid) { setPreviewActive(false); clear(); return; }
+    setPreviewActive(true);
+    let cancelled = false;
+    const t = setTimeout(() => {
+      const sel = new Set(segSel);
+      const thr = mode === "classifier" ? probabilityThreshold : changeThreshold;
+      const keep = mode === "clusters" ? (v: number) => v >= 0 && sel.has(Math.round(v)) : (v: number) => v >= thr;
+      const img = buildPreview(grid, source, (k) => analysis.getTile(k), (tile) => analysis.outputOf(tile), keep);
+      if (!img) { clear(); return; }
+      void Promise.all(meshQuads(grid).map(async (quad) => ({
+        quad, image: await createImageBitmap(img, quad.sx, quad.sy, quad.sw, quad.sh, { premultiplyAlpha: "none" }),
+      }))).then((q) => {
+        if (cancelled) { closeQuadImages(q); return; }
+        const old = previewShown.current; previewShown.current = q; setPreviewQuads(q);
+        if (old.length) requestAnimationFrame(() => requestAnimationFrame(() => closeQuadImages(old)));
+      });
+    }, 150);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [highlightLabel, showEmbedding, mode, segSel, source, analysis, probabilityThreshold, changeThreshold, status?.renderVersion, viewTick]);
+  useEffect(() => () => closeQuadImages(previewShown.current), []);
   const compareOverlay = useRef<MapLibreOverlay | null>(null);
   const makeLayersRef = useRef<(zarr: boolean) => unknown[]>(() => []);
   // ── the patch picker's state ──
@@ -1629,6 +1677,13 @@ export default function App() {
           textureParameters: { minFilter: "nearest", magFilter: "nearest", mipmapFilter: "none",
             addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" } as never,
         })),
+        // what a polygon or box will label, on the label grid (the patch map's cells): analysis/label-preview.ts
+        ...(withZarr ? previewQuads : []).map(({ quad, image }) => new BitmapLayer({
+          id: `label-preview-${quad.i}-${quad.j}`,
+          image, bounds: quad.bounds as never, opacity: 0.85, visible: vis && showEmbedding, pickable: false,
+          textureParameters: { minFilter: "nearest", magFilter: "nearest", mipmapFilter: "none",
+            addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" } as never,
+        })),
         new ScatterplotLayer<LabeledPoint>({
           id: "markers",
           visible: vis,
@@ -1822,6 +1877,7 @@ export default function App() {
           setBelowMinZoom(e.viewState.zoom < MIN_ZOOM);
           setZoomBand(zoomBandOf(e.viewState.zoom));
         }}
+        onMoveEnd={() => setViewTick((n) => n + 1)}
         onClick={handleClick}
         // Test/debug handle: the Playwright test unprojects pixels through it.
         onLoad={(e) => {

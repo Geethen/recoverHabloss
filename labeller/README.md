@@ -414,6 +414,15 @@ here). `Backspace` stays "back to the previous cell" outside polygon drawing, as
   `highlight`; untick to see the colormap), and with *Label only these classes* the picked map classes on the patch
   map and the country maps (others faded; `RenderOpts.hi` / `MosaicOpts.hi`). Similarity labels nothing, so it
   keeps its colormap. The drawn shape's own mask is yellow as before.
+  **The tool yellow is drawn on the label grid** (`analysis/label-preview.ts`), not on the embedding overlay's pixels.
+  The AlphaEarth mosaic (source.coop `tge-labs/aef-mosaic`) is **EPSG:4326 at 0.0000898°**, a resample of the UTM
+  originals: its pixels are ~10 m tall but cos(lat) × 10 m wide (5 m at 60° N) and on no UTM grid, so they can never
+  line up with a 10 m class-map cell. The preview tests every 10 m UTM cell in view (the zone of the view centre, as
+  a shape drawn there uses) at its centre's mosaic pixel against the output the overlay draws
+  (`TileAnalysis.outputOf`), which is how `modelMask` decides a shape's cells, and draws the result through the
+  patch map's mesh; the overlay's own pixels are then only faded. Measured: every yellow edge within 1 screen px of
+  a UTM cell edge at 57 px per cell; ~0.4 s to rebuild a zoom-15 view. Zoomed out past 1.5 M cells in view it falls
+  back to the overlay's own yellow (a cell is then about one screen pixel).
 * **Panel sizes follow the screen.** The three panels' widths are one set of tokens in `layers/layers.css`
   (`--lpanel-w`, `--rpanel-w`, `--ctrl-w`), each a share of the window: 360 / 380 / 300 px at 1600 px and wider,
   shrinking below that (307 / 324 / 256 on a 1366 px laptop) to floors that keep the three class buttons in a row.

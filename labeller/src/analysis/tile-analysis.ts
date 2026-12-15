@@ -286,7 +286,15 @@ export class TileAnalysis {
   /** The model outputs of resident tiles, kept only when a test asks (window.__labellerKeepOutputs). */
   readonly outputs = new Map<string, Float32Array>();
   private keepOutput(tile: AefTileData, values: Float32Array): void {
+    this.lastOutput.set(tile, { values, generation: this.generation });
     if ((globalThis as { __labellerKeepOutputs?: boolean }).__labellerKeepOutputs) this.outputs.set(tile.key, values);
+  }
+  /** Every tile's latest model output and the task generation it came from (analysis/label-preview.ts reads it). */
+  private readonly lastOutput = new WeakMap<AefTileData, { values: Float32Array; generation: number }>();
+  /** The output the overlay draws for `tile` under the CURRENT task, or null (none yet, or from an earlier task). */
+  outputOf(tile: AefTileData): Float32Array | null {
+    const o = this.lastOutput.get(tile);
+    return o && o.generation === this.generation && tile.result?.generation === this.generation && this.isCurrent(tile) ? o.values : null;
   }
   private runCount = 0;
   private runMsTotal = 0;

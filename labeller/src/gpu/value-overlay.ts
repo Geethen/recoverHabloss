@@ -24,6 +24,8 @@ export type ValueOverlayProps = {
   /** 1: every pixel at or above the threshold (what a polygon or box will label) is drawn in the selection's
    *  yellow instead of its colormap colour. */
   highlight: number;
+  /** 1: the drawn pixels faded, in their colormap colour (the yellow is drawn on the label grid instead) */
+  fadeAll: number;
 };
 
 const MODULE_NAME = "valueOverlay";
@@ -47,6 +49,7 @@ uniform ${MODULE_NAME}Uniforms {
   float opacity;
   float backdrop;
   float highlight;
+  float fadeAll;
   int colormapIndex;
 } ${MODULE_NAME};
 `,
@@ -80,6 +83,9 @@ uniform sampler2DArray valueColormapTex;
           valueOverlay_color = vec3(1.0, 0.92, 0.0);
           valueOverlay_op = max(valueOverlay_op, 0.75);
         }
+        if (${MODULE_NAME}.fadeAll > 0.5) {
+          valueOverlay_op *= 0.3;
+        }
         color = valueOverlay_hasBackdrop
           ? vec4(
               mix(
@@ -100,6 +106,7 @@ uniform sampler2DArray valueColormapTex;
     opacity: "f32",
     backdrop: "f32",
     highlight: "f32",
+    fadeAll: "f32",
     colormapIndex: "i32",
   },
   getUniforms: (props: Partial<ValueOverlayProps>) => {
@@ -110,6 +117,7 @@ uniform sampler2DArray valueColormapTex;
       opacity: props.opacity ?? 1,
       backdrop: props.backdrop ?? 0,
       highlight: props.highlight ?? 0,
+      fadeAll: props.fadeAll ?? 0,
       colormapIndex: props.colormapIndex ?? 0,
       valueTex: props.valueTex,
       valueColormapTex: props.colormapTexture,
