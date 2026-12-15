@@ -54,11 +54,13 @@ export async function mapLimit<T, R>(items: readonly T[], f: (t: T) => Promise<R
 }
 
 export interface QuickFolder { folder: string; label: string; note: string; missing?: boolean }
-/** The quick selections: the round-two random patches (first: they are the labelling priority), the two country
- *  maps and the 100 patch maps of the model that made them, and the
- *  first model's patch maps for comparison. */
+/** The quick selections: the round-two random patches, one set of 100 per labeller (first: they are the labelling
+ *  priority), the two country maps and the 100 patch maps of the model that made them, and the first model's patch
+ *  maps for comparison. */
 export const QUICK_FOLDERS: QuickFolder[] = [
-  { folder: "nature4_20261215_patches_r2_XPc2rNo_c2_s0", label: "Round-two patches", note: "p0100-p0399, current model (XPc2rNo_c2)" },
+  { folder: "nature4_20261215_patches_r2_XPc2rNo_c2_s0_set1", label: "Round two, set 1", note: "100 patches for labeller 1, current model (XPc2rNo_c2)" },
+  { folder: "nature4_20261215_patches_r2_XPc2rNo_c2_s0_set2", label: "Round two, set 2", note: "100 patches for labeller 2, current model (XPc2rNo_c2)" },
+  { folder: "nature4_20261215_patches_r2_XPc2rNo_c2_s0_set3", label: "Round two, set 3", note: "100 patches for labeller 3, current model (XPc2rNo_c2)" },
   { folder: "engine_norway_XPc2rNo_c2", label: "Norway country map", note: "current model" },
   { folder: "engine_za_XPc2rNo_c2", label: "South Africa country map", note: "current model" },
   { folder: "nature4_20261211_014612_20261118b_XPc2rNo_c2_s0", label: "100 patches", note: "current model (XPc2rNo_c2)" },

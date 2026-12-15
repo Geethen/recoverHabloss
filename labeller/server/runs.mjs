@@ -13,9 +13,13 @@ export const EXTRA_RUNS = {
   // XPc2rNo_c2 (2026-12-11): XPc2rNf + oil palm + MapBiomas pasture state rows + mountain tops @0.05 + river wb2 @0.005
   // + the user's round-8 grazing polygons. Passes 15 seeds; awaiting the user's map read (cropland loss on p0062/p0063).
   nature4_20261211_014612_20261118b_XPc2rNo_c2_s0: "XPc2rNo_c2 + grazing polygons, pasture, mountain, river — newest·s0",
-  // Round two of the random patches (p0100-p0399, seed 0, 2026-12-15) with the same XPc2rNo_c2 ensemble as the
+  // Round two of the random patches (300, p0100-p0457, seed 0, 2026-12-15) with the same XPc2rNo_c2 ensemble as the
   // Norway / South Africa maps: inferenceengine --patches (UTM-seam patches by infer_nature4.py), not sharpened.
-  nature4_20261215_patches_r2_XPc2rNo_c2_s0: "XPc2rNo_c2 — round-two random patches·s0",
+  // Split 100 / 100 / 100, one set per labeller, balanced on change share, built-up, cropland and latitude
+  // (data/patches/patches_r2_labeller_sets.csv; each folder's _labeller_build.json lists its patches).
+  nature4_20261215_patches_r2_XPc2rNo_c2_s0_set1: "Round two, set 1 (XPc2rNo_c2)·s0",
+  nature4_20261215_patches_r2_XPc2rNo_c2_s0_set2: "Round two, set 2 (XPc2rNo_c2)·s0",
+  nature4_20261215_patches_r2_XPc2rNo_c2_s0_set3: "Round two, set 3 (XPc2rNo_c2)·s0",
   // c2 without the round-8 grazing polygons, for comparison (passes 15 seeds).
   nature4_20261211_021014_20261118b_XPc2rNo_c1_s0: "XPc2rNo_c1 = c2 without the grazing polygons·s0",
 };
