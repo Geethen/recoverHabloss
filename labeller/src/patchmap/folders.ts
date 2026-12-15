@@ -9,6 +9,14 @@
 //  * Firefox: no such API. The folder input is used, and a quick-select copies the folder's path so it can be
 //    pasted into the dialog's address bar.
 //
+// Chrome on Linux takes the Chromium route like Chrome on Windows. What differs is only what the user is told: the
+// share is mounted at LINUX_MOUNT (/data/P-Prosjekter2), paths are written with "/", and the GTK dialog opens in the
+// home folder, so connecting copies the data/inference path for its location bar (Ctrl+L).
+//
+// Folders on the share are walked with MAX_PARALLEL requests in flight, not one at a time: every getFile() and every
+// sidecar read is a round trip to the file server, and a 650-file run folder over a VPN spent most of its opening
+// time waiting on them in turn.
+//
 // Either way the files are read where they are; the result is a list of Files with their paths kept
 // (layers/local-mosaic.ts `setRelativePath`), which patchmap/local.ts and layers/local-mosaic.ts sort into runs
 // and mosaics.
@@ -19,10 +27,30 @@ export const INFERENCE_PATH = "P:\\155069_habloss\\Geethen\\recoverHabloss\\data
 /** The same folders below the drive, which is all that is the same on every machine: on Linux the share is mounted
  *  somewhere else (/data/P-Prosjekter2 here), and a browser never sees full paths anyway. */
 export const INFERENCE_CHAIN = ["155069_habloss", "Geethen", "recoverHabloss", "data", "inference"];
-const isWindows = (): boolean => /win/i.test(navigator.platform || navigator.userAgent);
-/** The path of a folder in data/inference, written for this machine (for the Firefox dialog). */
+/** Where the share is mounted on the project's Linux machines (P: on Windows). */
+export const LINUX_MOUNT = "/data/P-Prosjekter2";
+const isWindows = (): boolean => /^win/i.test(navigator.platform) || /Windows/.test(navigator.userAgent);
+/** data/inference as this machine writes it: P:\...\data\inference on Windows, /data/P-Prosjekter2/.../data/inference elsewhere. */
+export function inferencePath(): string {
+  return isWindows() ? INFERENCE_PATH : `${LINUX_MOUNT}/${INFERENCE_CHAIN.join("/")}`;
+}
+/** "data\inference" or "data/inference", for messages. */
+export const inferenceName = (): string => (isWindows() ? "data\\inference" : "data/inference");
+/** The project drive as the user knows it on this machine. */
+export const driveName = (): string => (isWindows() ? "the P drive" : `the project drive (${LINUX_MOUNT})`);
+/** The path of a folder in data/inference, written for this machine (for a file dialog's address bar). */
 export function folderPath(folder: string): string {
-  return isWindows() ? `${INFERENCE_PATH}\\${folder}` : `<P drive mount, e.g. /data/P-Prosjekter2>/${INFERENCE_CHAIN.join("/")}/${folder}`;
+  return isWindows() ? `${INFERENCE_PATH}\\${folder}` : `${inferencePath()}/${folder}`;
+}
+
+/** Up to MAX_PARALLEL calls of `f` in flight at once over `items`; results in input order. */
+export const MAX_PARALLEL = 32;
+export async function mapLimit<T, R>(items: readonly T[], f: (t: T) => Promise<R>, limit = MAX_PARALLEL): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => { while (next < items.length) { const i = next++; out[i] = await f(items[i]!); } };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
 }
 
 export interface QuickFolder { folder: string; label: string; note: string; missing?: boolean }
@@ -65,17 +93,20 @@ async function readable(h: DirHandle, ask: boolean): Promise<boolean> {
   return ask && (await h.requestPermission({ mode: "read" })) === "granted";
 }
 
-/** Every file under a directory handle, its path starting with the directory's own name (as a folder input's). */
+/** Every file under a directory handle, its path starting with the directory's own name (as a folder input's).
+ *  The listing is one request per folder; the getFile() calls, one round trip each, go MAX_PARALLEL at a time. */
 async function filesUnder(dir: DirHandle, prefix = dir.name): Promise<File[]> {
-  const out: File[] = [];
-  for await (const h of dir.values()) {
-    if (h.kind === "file") {
-      const f = await (h as FileSystemFileHandle).getFile();
-      setRelativePath(f, `${prefix}/${h.name}`);
-      out.push(f);
-    } else out.push(...(await filesUnder(h as DirHandle, `${prefix}/${h.name}`)));
-  }
-  return out;
+  const files: [FileSystemFileHandle, string][] = [];
+  const walk = async (d: DirHandle, pre: string): Promise<void> => {
+    const subs: Promise<void>[] = [];
+    for await (const h of d.values()) {
+      if (h.kind === "file") files.push([h as FileSystemFileHandle, `${pre}/${h.name}`]);
+      else subs.push(walk(h as DirHandle, `${pre}/${h.name}`));
+    }
+    await Promise.all(subs);
+  };
+  await walk(dir, prefix);
+  return mapLimit(files, async ([h, path]) => { const f = await h.getFile(); setRelativePath(f, path); return f; });
 }
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase(); // the share is case-insensitive
@@ -86,20 +117,34 @@ async function child(dir: DirHandle, name: string): Promise<DirHandle | null> {
 }
 /** data/inference from any folder on its path: the drive root or mount, 155069_habloss, ..., inference itself.
  *  The part above 155069_habloss differs between Windows (P:\) and Linux (/data/P-Prosjekter2) and is never
- *  looked at. Null if the folder is not on the path. */
+ *  looked at, except that /data itself (the mount's parent on Linux) is also accepted. Null if the folder is not on
+ *  the path. */
 async function inferenceFrom(dir: DirHandle): Promise<DirHandle | null> {
+  const down = async (from: DirHandle, names: string[]): Promise<DirHandle | null> => {
+    let cur: DirHandle | null = from;
+    for (const name of names) { cur = await child(cur, name); if (!cur) return null; }
+    return cur;
+  };
+  // a folder on the chain ("data" is on it twice over: /data and recoverHabloss/data, so each reading is tried)
   const at = INFERENCE_CHAIN.findIndex((n) => same(n, dir.name));
-  let cur: DirHandle | null = dir;
-  for (const name of INFERENCE_CHAIN.slice(at + 1)) { cur = await child(cur, name); if (!cur) return null; }
-  return cur;
+  if (at >= 0) { const r = await down(dir, INFERENCE_CHAIN.slice(at + 1)); if (r) return r; }
+  // the drive root or mount, then the mount's parent (/data on Linux)
+  return (await down(dir, INFERENCE_CHAIN)) ?? (await down(dir, [LINUX_MOUNT.split("/").pop()!, ...INFERENCE_CHAIN]));
 }
 const isMapFolder = (name: string) => /^(engine_|nature4_)/i.test(name);
 
 /** The remembered data/inference folder, if this browser has it and may still read it. With `ask`, a browser that
- *  forgot the grant after a restart asks "view files?" again (needs a click). */
+ *  forgot the grant after a restart asks "view files?" again (needs a click). A handle that no longer answers (the
+ *  share unmounted, the folder moved) counts as not connected. */
 export async function connectedRoot(ask = false): Promise<DirHandle | null> {
   const root = await loadRoot();
-  return root && (await readable(root, ask)) ? root : null;
+  try { return root && (await readable(root, ask)) ? root : null; } catch { return null; }
+}
+/** True when this browser remembers data/inference but must be allowed to view it again (after a restart): one
+ *  click on "Allow again" (`connectedRoot(true)`), no dialog. */
+export async function rememberedButAsleep(): Promise<boolean> {
+  const root = await loadRoot();
+  try { return !!root && (await root.queryPermission({ mode: "read" })) === "prompt"; } catch { return false; }
 }
 
 /** Connect the project drive once (Chromium). Any folder on the path to data/inference will do. A map folder picked
@@ -113,7 +158,7 @@ export async function connectDrive(): Promise<{ root: DirHandle | null; files?: 
   const root = await inferenceFrom(dir);
   if (root) { await saveRoot(root); return { root }; }
   if (isMapFolder(dir.name)) return { root: await connectedRoot(), files: await filesUnder(dir) };
-  throw new Error(`"${dir.name}" is not on the way to ${INFERENCE_CHAIN.join("\\")}: choose the data\\inference folder`);
+  throw new Error(`"${dir.name}" is not on the way to ${inferencePath()}: choose the ${inferenceName()} folder`);
 }
 
 /** The map folders in data/inference (run and engine folders), newest first. */
@@ -136,7 +181,7 @@ export async function openFolder(folder: string): Promise<File[] | null> {
     if (!root) return [];
   }
   const sub = await child(root, folder);
-  if (!sub) throw new Error(`${folder} is not in data\\inference`);
+  if (!sub) throw new Error(`${folder} is not in ${inferenceName()}`);
   return filesUnder(sub);
 }
 
@@ -156,8 +201,8 @@ export async function viewFolder(): Promise<File[] | null> {
   try { dir = await p({ id: "labeller-inference", mode: "read", startIn: root }); }
   catch (e) { if ((e as DOMException).name === "AbortError") return []; throw e; }
   const rel = await root.resolve(dir);
-  if (!rel) throw new Error(`"${dir.name}" is not in data\\inference: only folders in ${INFERENCE_PATH} can be opened`);
-  if (!rel.length) throw new Error("That is data\\inference itself: choose one map folder inside it");
+  if (!rel) throw new Error(`"${dir.name}" is not in ${inferenceName()}: only folders in ${inferencePath()} can be opened`);
+  if (!rel.length) throw new Error(`That is ${inferenceName()} itself: choose one map folder inside it`);
   return filesUnder(dir);
 }
 
@@ -166,5 +211,5 @@ export async function viewFolder(): Promise<File[] | null> {
 export function refuseOutsideInference(files: File[], pathOf: (f: File) => string): string | null {
   const tops = [...new Set(files.map((f) => pathOf(f).split("/")[0] ?? ""))];
   const bad = tops.filter((t) => !isMapFolder(t));
-  return bad.length ? `${bad.join(", ")}: only map folders from data\\inference (engine_… or nature4_…) can be opened` : null;
+  return bad.length ? `${bad.join(", ")}: only map folders from ${inferenceName()} (engine_… or nature4_…) can be opened` : null;
 }

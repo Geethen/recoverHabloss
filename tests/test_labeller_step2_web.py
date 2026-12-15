@@ -1059,3 +1059,95 @@ def test_V_B_and_Space_survive_a_mouse_focused_select_and_button(s):
     p.keyboard.press(" ")
     p.wait_for_function("window.__labellerImagery.debug().hidden === false", timeout=5000)
     assert p.evaluate("document.querySelector('#base-select').value") == "s2c2018"
+
+
+# ---- the published site's folder chooser (no /maps server) on Chrome on Linux -------------------------------------
+# The File System Access dialog cannot be driven by a test, so showDirectoryPicker is stubbed to hand back a folder of
+# the origin-private file system holding the fixture runs under the share's real Linux path
+# (data/P-Prosjekter2/155069_habloss/.../data/inference). navigator.platform reads as Linux. Every getFile() waits a
+# little, so files read one after another and files read side by side can be told apart.
+FOLDER_INIT = """(() => {
+  Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'Linux x86_64' });
+  let live = 0; window.__getFile = { n: 0, max: 0 }; window.__pickerCalls = 0;
+  const g = FileSystemFileHandle.prototype.getFile;
+  FileSystemFileHandle.prototype.getFile = async function () {
+    live++; window.__getFile.n++; window.__getFile.max = Math.max(window.__getFile.max, live);
+    await new Promise((r) => setTimeout(r, 15));
+    try { return await g.call(this); } finally { live--; }
+  };
+  // asleep: the remembered folder must be allowed again (as after a browser restart), until requestPermission
+  let granted = !sessionStorage.getItem('asleep');
+  FileSystemHandle.prototype.queryPermission = async function () { return granted ? 'granted' : 'prompt'; };
+  FileSystemHandle.prototype.requestPermission = async function () { window.__asked = true; granted = true; return 'granted'; };
+  window.showDirectoryPicker = async () => {
+    window.__pickerCalls++;
+    return (await navigator.storage.getDirectory()).getDirectoryHandle(window.__pickName || 'data');
+  };
+})()"""
+
+
+def test_chrome_on_linux_connects_the_mount_reads_in_parallel_and_allows_again(browser, server):
+    runs = sorted(d.name for d in FX.inference_dir().iterdir() if d.is_dir())
+    files = {r: sorted(f.name for f in (FX.inference_dir() / r).iterdir()) for r in runs}
+    ctx = browser.new_context(viewport={"width": 1500, "height": 900})
+    ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=server.rstrip("/"))
+    errors: list[str] = []
+    try:
+        # no data server: the published site's chooser
+        ctx.route("**/maps/index.json", lambda r: r.fulfill(status=404, body="not here"))
+        ctx.route("**/__fx/**", lambda r: r.fulfill(path=str(FX.inference_dir() / "/".join(urlparse(r.request.url).path.split("/")[-2:]))))
+        ctx.add_init_script(FOLDER_INIT)
+        p = ctx.new_page()
+        p.on("pageerror", lambda e: errors.append(str(e)))
+        p.goto(server)
+        p.wait_for_selector("[data-testid=drive-connect]", timeout=60000)
+        t = lambda tid: p.locator(f"[data-testid={tid}]")
+        # the share under /data, as on the project's Linux machines
+        p.evaluate("""async (files) => {
+          let d = await navigator.storage.getDirectory();
+          for (const n of ['data', 'P-Prosjekter2', '155069_habloss', 'Geethen', 'recoverHabloss', 'data', 'inference']) d = await d.getDirectoryHandle(n, { create: true });
+          for (const [run, names] of Object.entries(files)) {
+            const dir = await d.getDirectoryHandle(run, { create: true });
+            for (const n of names) {
+              const w = await (await dir.getFileHandle(n, { create: true })).createWritable();
+              await w.write(await (await fetch('/__fx/' + run + '/' + n)).blob()); await w.close();
+            }
+          }
+        }""", files)
+        linux = "/data/P-Prosjekter2/155069_habloss/Geethen/recoverHabloss/data/inference"
+        # Linux words and paths, nothing of P:\ or backslashes
+        assert t("drive-connect").inner_text() == "Connect the project drive…"
+        quick = p.locator("[data-testid=quick-folders] button").first
+        assert quick.get_attribute("title").startswith(linux + "/")
+        t("folder-help").locator("summary").click()
+        help_text = t("folder-help").inner_text()
+        assert linux in help_text and "P:\\" not in help_text and "data\\inference" not in help_text
+        # a folder off the path is refused, and says so in Linux terms
+        p.evaluate("navigator.storage.getDirectory().then(d => d.getDirectoryHandle('elsewhere', { create: true })); window.__pickName = 'elsewhere'")
+        t("drive-connect").click()
+        p.wait_for_selector("[data-testid=folder-note]:has-text('is not on the way to')", timeout=30000)
+        assert linux in t("folder-note").inner_text()
+        # pick /data itself (the mount's parent): the rest of the way is walked by name; the path went to the clipboard
+        p.evaluate("window.__pickName = 'data'")
+        t("drive-connect").click()
+        p.wait_for_selector("text=Project drive connected (2 map folders)", timeout=30000)
+        assert p.evaluate("navigator.clipboard.readText()") == linux
+        assert p.evaluate("window.__pickerCalls") == 2
+        # a quick select opens its folder with the getFile() calls side by side, not one after another
+        p.evaluate("window.__getFile = { n: 0, max: 0 }")
+        p.locator(f"[data-testid=quick-folders] button[data-folder='{runs[1]}']").click()
+        p.wait_for_function("document.querySelectorAll('[data-testid=patch-select] option').length > 1", timeout=30000)
+        gf = p.evaluate("window.__getFile")
+        assert gf["n"] == len(files[runs[1]]) and gf["max"] > 4, gf
+        # the next visit after a browser restart: the folder is remembered, one click allows it again, no dialog
+        p.evaluate("sessionStorage.setItem('asleep', '1')")
+        p.reload()
+        p.wait_for_selector("[data-testid=drive-connect]", timeout=60000)
+        p.wait_for_function("document.querySelector('[data-testid=drive-connect]').textContent === 'Allow again'", timeout=10000)
+        assert "remembered" in t("drive-status").inner_text()
+        t("drive-connect").click()
+        p.wait_for_selector("text=Project drive connected (2 map folders)", timeout=30000)
+        assert p.evaluate("window.__asked") is True and p.evaluate("window.__pickerCalls") == 0
+        assert not errors, errors
+    finally:
+        ctx.close()

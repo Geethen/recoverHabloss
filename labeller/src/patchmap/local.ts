@@ -8,6 +8,7 @@
 // same run labels from server/runs.mjs, same sidecars), so the rest of the app cannot tell the two apart.
 import { blockFor, NINE_RE } from "../../server/runs.mjs";
 import { relativePath } from "../layers/local-mosaic.js";
+import { mapLimit } from "./folders.js";
 import type { IndexEntry } from "./load.js";
 
 /** `run/file` -> the picked File. Filled by `indexFromFiles`, read by load.ts before it falls back to fetch. */
@@ -38,6 +39,13 @@ export async function indexFromFiles(files: Iterable<File>): Promise<IndexEntry[
   }
   const runs = [...byRun.keys()].filter((r) => [...byRun.get(r)!.keys()].some((n) => NINE_RE.test(n))).sort();
   const known = runs.filter((r) => blockFor(r) !== null);
+  // the json sidecars first, all of them MAX_PARALLEL at a time (one round trip to the share each; read one after
+  // another they were most of the time it took to open a 100-patch folder)
+  const sidecars = (known.length ? known : runs).flatMap((run) => [...byRun.get(run)!.entries()]
+    .filter(([n]) => n.endsWith("_nature4.json")).map(([, f]) => f));
+  type Meta = { bbox?: [number, number, number, number]; epsg?: number; shape?: [number, number] };
+  const metaOf = new Map<File, Meta>();
+  await mapLimit(sidecars, async (f) => { try { metaOf.set(f, JSON.parse(await f.text())); } catch { /* geometry is read from the tif */ } });
   const out: IndexEntry[] = [];
   for (const run of known.length ? known : runs) {
     const dir = byRun.get(run)!;
@@ -49,9 +57,8 @@ export async function indexFromFiles(files: Iterable<File>): Promise<IndexEntry[
       const qml = file.replace(/\.tif$/, ".qml");
       if (!dir.has(qml)) continue;                               // no legend, no map: codes come from the qml
       const probsName = `${patch}_nature4_nine_probs.tif`;
-      let meta: { bbox?: [number, number, number, number]; epsg?: number; shape?: [number, number] } | null = null;
       const js = dir.get(`${patch}_nature4.json`);
-      if (js) { try { meta = JSON.parse(await js.text()); } catch { /* geometry is read from the tif */ } }
+      const meta: Meta | null = (js && metaOf.get(js)) || null;
       const [h, w] = meta?.shape ?? [null, null];
       for (const name of [file, qml, ...(dir.has(probsName) ? [probsName] : [])]) picked.set(key(run, name), dir.get(name)!);
       out.push({
