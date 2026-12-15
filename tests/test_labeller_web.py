@@ -26,6 +26,9 @@ import pytest
 ROOT = Path(__file__).parents[1]
 APP = ROOT / "labeller"
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).parent))
+import labeller_maps_fixture as FX  # noqa: E402
+
 import label_cell as LC  # noqa: E402
 
 sync_api = pytest.importorskip("playwright.sync_api")
@@ -52,7 +55,8 @@ def _free_port() -> int:
 
 def _serve(cmd: str):
     port = _free_port()
-    env = dict(os.environ, LABELLER_PORT=str(port))
+    # a fixed four-patch set of maps, not the drive's runs (tests/labeller_maps_fixture.py)
+    env = dict(os.environ, LABELLER_PORT=str(port), LABELLER_INFERENCE_DIR=str(FX.inference_dir()))
     proc = subprocess.Popen([NODE, str(VITE), cmd, "--host", "127.0.0.1"], cwd=APP, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     url = f"http://127.0.0.1:{port}/"

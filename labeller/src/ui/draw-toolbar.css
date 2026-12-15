@@ -1,7 +1,7 @@
 /* The drawing-tools toolbar and the box tool. Every colour is a label.css token (both themes). */
 #draw-tools {
   position: absolute; top: 16px; z-index: 5;
-  right: calc(var(--rpanel-w, clamp(320px, 26vw, 380px)) + 36px + var(--ctrl-w, 300px) + 10px);
+  right: calc(var(--rpanel-w, clamp(268px, 23.75vw, 380px)) + 36px + var(--ctrl-w, 300px) + 10px);
   display: flex; gap: 0; padding: 3px;
   background: var(--glass-2); backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--glass-edge); border-radius: 12px; box-shadow: var(--shadow);

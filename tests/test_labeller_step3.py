@@ -222,19 +222,20 @@ def test_graph_inputs_outputs_are_what_the_runner_feeds():
 # the probability tifs (`*_nine_probs.tif`): order, argmax, serving
 # ---------------------------------------------------------------------------------------------------------
 def _maps():
-    import re
-    rx = re.compile(r"^nature4_\d{8}_\d{6}_20261118b_W1ac25_s(0|5)$")
-    inf = ROOT / "data" / "inference"
-    return [(d, f) for d in sorted(inf.iterdir()) if rx.match(d.name) for f in sorted(d.glob("*_nature4_nine.tif"))]
+    """the four W1ac25 patch maps of the fixed fixture (tests/labeller_maps_fixture.py), one run of it"""
+    import labeller_maps_fixture as FX
+    d = FX.inference_dir() / FX.runs()[0]
+    return [(d, f) for f in sorted(d.glob("*_nature4_nine.tif"))]
 
 
 def test_probs_band_order_is_the_qml_code_order_and_argmax_is_the_class_map():
-    import rasterio
     import xml.etree.ElementTree as ET
+
+    import rasterio
     maps = _maps()
-    assert len(maps) == 6
+    assert len(maps) == 4
     total_first_argmax_disagree = 0
-    for d, f in maps:
+    for _d, f in maps:
         names = {int(e.get("value")): e.get("label") for e in ET.parse(f.with_suffix(".qml")).getroot().iter("paletteEntry")}
         pf = f.with_name(f.name.replace("_nine.tif", "_nine_probs.tif"))
         with rasterio.open(f) as r:
@@ -260,13 +261,13 @@ def test_probs_band_order_is_the_qml_code_order_and_argmax_is_the_class_map():
     assert total_first_argmax_disagree > 0     # the tie case is real: the tie-break is not dead code
 
 
-def test_index_lists_the_probs_files_and_serves_them_with_range(mapserver):
-    import http.client
+def test_index_lists_the_probs_files_and_serves_them_with_range(mapserver):  # noqa: F811  (the imported fixture)
     st, _, body = _get_probs(mapserver, "/maps/index.json")
     maps = json.loads(body)["maps"]
-    assert len(maps) == 6 and all(m["probs"] == m["file"].replace("_nine.tif", "_nine_probs.tif") for m in maps)
+    import labeller_maps_fixture as FX
+    assert len(maps) == 8 and all(m["probs"] == m["file"].replace("_nine.tif", "_nine_probs.tif") for m in maps)
     m = maps[0]
-    full = (ROOT / "data" / "inference" / m["run"] / m["probs"]).read_bytes()
+    full = (FX.inference_dir() / m["run"] / m["probs"]).read_bytes()
     st, h, body = _get_probs(mapserver, f"/maps/{m['run']}/{m['probs']}", {"Range": "bytes=0-7"})
     assert st == 206 and body == full[:8]
     st, _, _ = _get_probs(mapserver, f"/maps/{m['run']}/{m['probs']}.bak")
@@ -275,7 +276,8 @@ def test_index_lists_the_probs_files_and_serves_them_with_range(mapserver):
     assert st == 404
 
 
-from test_labeller_step2 import _get as _get_probs, mapserver  # noqa: E402,F401
+from test_labeller_step2 import _get as _get_probs  # noqa: E402,I001
+from test_labeller_step2 import mapserver  # noqa: E402,F401,F811  (a pytest fixture, used by name)
 
 
 # ---------------------------------------------------------------------------------------------------------

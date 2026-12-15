@@ -2783,14 +2783,20 @@ function setCard(id, open) {
   try { localStorage.setItem('labeller:card:' + id, open ? '1' : '0'); }
   catch (e) { /* private mode */ }
 }
+/** A laptop screen: the breakpoint of the COMPACT blocks in layers.css, control-panel.css and label.css. There the
+ *  card's sections start folded (until the user opens one, which is then remembered as on a big screen). */
+const COMPACT_MQ = '(max-width: 1480px), (max-height: 820px)';
 function initChrome() {
+  const compact = window.matchMedia?.(COMPACT_MQ).matches ?? false;
   document.querySelectorAll('#ctrl-right [data-toggle]').forEach(h => {
     const id = h.dataset.toggle;
     let saved = null;
     try { saved = localStorage.getItem('labeller:card:' + id); } catch (e) { /* private mode */ }
-    setCard(id, saved === null ? CARDS_OPEN_BY_DEFAULT.has(id) : saved === '1');
+    setCard(id, saved === null ? CARDS_OPEN_BY_DEFAULT.has(id) && !compact : saved === '1');
     h.addEventListener('click', () => setCard(id, $(id).style.display === 'none'));
   });
+  const ids0 = [...document.querySelectorAll('#ctrl-right [data-toggle]')].map(h => h.dataset.toggle);
+  $('btn-cards').textContent = ids0.some(id => $(id).style.display !== 'none') ? '⌃ Hide' : '⌄ Show';
   $('btn-cards').addEventListener('click', () => {
     const ids = [...document.querySelectorAll('#ctrl-right [data-toggle]')].map(h => h.dataset.toggle);
     const anyOpen = ids.some(id => $(id).style.display !== 'none');
