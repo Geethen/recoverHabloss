@@ -499,8 +499,10 @@ def test_space_hides_every_layer_but_the_basemap(s):
     assert vis() == {"esri": "visible", "labels": "none"}                      # the basemap stays, the place labels go
     assert p.locator("[data-testid=hidden-pill]").inner_text().startswith("layers hidden")
     # every deck layer goes but the saved labels: only the eye / L hides those
-    LABEL_LAYERS = {"saved-points", "saved-casing", "saved-cells", "saved-polys", "saved-poly-masks"}
-    assert {l["id"] for l in p.evaluate("window.__labellerDeck") if l["visible"]} == LABEL_LAYERS
+    # (a saved mask is one "saved-mask-<tile>" image layer per 128-cell tile it covers, and none without masks)
+    LABEL_LAYERS = {"saved-points", "saved-casing", "saved-cells", "saved-polys"}
+    shown = {l["id"] for l in p.evaluate("window.__labellerDeck") if l["visible"]}
+    assert {i for i in shown if not i.startswith("saved-mask-")} == LABEL_LAYERS, shown
     p.keyboard.press(" ")
     p.wait_for_function("window.__labellerImagery.debug().hidden === false")
     assert vis() == {"esri": "visible", "labels": "visible"}                   # exactly what was there
@@ -646,11 +648,32 @@ def test_paint_tool_paints_erases_sizes_and_labels_exactly_the_painted_cells(s):
     p.keyboard.press("Backspace")
     count_is(3)
     s.shot("s2_paint_1_painted.png")
+    # the paint is drawn as images on the label grid; the eye (L) hides it with the saved labels, the brush stays
+    paint_vis = lambda: p.evaluate("window.__labellerDeck.filter(l => l.id.startsWith('paint-') && l.id !== 'paint-brush').map(l => l.visible)")
+    assert paint_vis() and all(paint_vis())
+    t("toggle-labels").click()
+    p.wait_for_function("window.__labellerDeck.filter(l => l.id.startsWith('paint-') && l.id !== 'paint-brush').every(l => !l.visible)")
+    assert p.evaluate("window.__labellerDeck.find(l => l.id === 'paint-brush').visible")
+    t("toggle-labels").click()
+    p.wait_for_function("window.__labellerDeck.filter(l => l.id.startsWith('paint-') && l.id !== 'paint-brush').every(l => l.visible)")
+    # Clear is one undoable step: Undo brings back exactly the cells it cleared
+    t("paint-clear").click()
+    p.wait_for_function("document.querySelector('[data-testid=paint-count]')?.textContent.startsWith('left paints')", timeout=3000)
+    p.wait_for_function("!window.__labellerDeck.some(l => l.id.startsWith('paint-') && l.id !== 'paint-brush')", timeout=3000)
+    t("paint-undo").click()
+    count_is(3)
     # Enter: exactly those cells are the selection, the form unlocks, and the label stores them as its cell mask
     p.keyboard.press("Enter")
     p.wait_for_function("document.querySelector('[data-testid=cell-id]')?.textContent === 'new polygon'")
     assert t("panel-locked").count() == 0
     assert "3 10 m cells" in p.locator(".lp .cellbox").inner_text()
+    # the selection's mask (not yet saved) is hidden by the eye too
+    sel_vis = "window.__labellerDeck.filter(l => l.id.startsWith('selected-mask-')).map(l => l.visible)"
+    assert p.evaluate(sel_vis) and all(p.evaluate(sel_vis))
+    p.keyboard.press("l")
+    p.wait_for_function(f"{sel_vis}.every(v => !v)")
+    p.keyboard.press("l")
+    p.wait_for_function(f"{sel_vis}.every(v => v)")
     assert p.evaluate("document.querySelector('#draw-tools button.on').dataset.tool") == "paint"   # stays on, empty
     for k in ("a", "z", "3", "Enter"):
         p.keyboard.press(k)
@@ -664,6 +687,8 @@ def test_paint_tool_paints_erases_sizes_and_labels_exactly_the_painted_cells(s):
             for c in range(int(a), int(b or a) + 1):
                 got.add((int(row), c))
     assert got == want and int(rec["epsg"]) == 32612
+    # the saved label's cells are drawn as mask images, hidden by the eye
+    p.wait_for_function("window.__labellerDeck.some(l => l.id.startsWith('saved-mask-') && l.visible)")
     # a drag paints a stroke with no gaps; Esc ends the tool and drops what was not labelled
     p.keyboard.press("Control+Equal"); p.keyboard.press("Control+Equal")
     p.mouse.move(520, 600); p.mouse.down(); p.mouse.move(700, 640, steps=3); p.mouse.up()

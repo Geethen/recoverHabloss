@@ -199,11 +199,27 @@ export function loadLabels(expert: string): Record<string, LabelRecord> {
   }
 }
 
+/** A record's JSON, made once per record object: records are replaced on every change, never edited, so the object is
+ *  the version. A painted label's `cell_mask` can be hundreds of kB, and every save used to re-serialise every one. */
+const recJson = new WeakMap<LabelRecord, string>();
+/** Exactly `JSON.stringify(labels)`, from the per-record cache: a save serialises only the record it changed. */
+export function labelsJson(labels: Record<string, LabelRecord>): string {
+  const parts: string[] = [];
+  for (const [k, r] of Object.entries(labels)) {
+    // anything but a record object (a hand-edited or damaged store) is serialised as JSON.stringify would, uncached
+    let j = r && typeof r === "object" ? recJson.get(r) : JSON.stringify(r);
+    if (j === undefined && r && typeof r === "object") { j = JSON.stringify(r); recJson.set(r, j); }
+    if (j === undefined) continue;
+    parts.push(`${JSON.stringify(k)}:${j}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
 /** Write the labels; `null` on success, otherwise the reason it was NOT stored (quota, private
  *  mode). The caller must not announce "Saved" on a failure. */
 export function persistLabels(expert: string, labels: Record<string, LabelRecord>): string | null {
   try {
-    localStorage.setItem(lsLabelsKey(slugExpert(expert)), JSON.stringify(labels));
+    localStorage.setItem(lsLabelsKey(slugExpert(expert)), labelsJson(labels));
     return null;
   } catch (e) {
     console.warn("localStorage write failed", e);
