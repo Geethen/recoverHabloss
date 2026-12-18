@@ -96,7 +96,7 @@ const refBlockFor = (block: string): string | null =>
 import type { QuadImage } from "./patchmap/render.js";
 import type { BlendStyle, PatchFilter, PatchLayerKind } from "./patchmap/render.js";
 import { buildQuadImages, closeQuadImages, probColor } from "./patchmap/render.js";
-import { meshQuads } from "./patchmap/geo.js";
+import { gridBounds, meshQuads } from "./patchmap/geo.js";
 import { buildPreview, previewGrid } from "./analysis/label-preview.js";
 
 const DEFAULT_LOCATION = LOCATIONS[0]!;
@@ -2239,6 +2239,17 @@ export default function App() {
     ...(masking ? ["class mask"] : []),
     ...(waitingImagery ? ["the map (the country map opens when it is ready)"] : []),
   ];
+  // The Earth Engine overlay covers the whole loaded patch (with a 10% margin) while the view is on it
+  // (layers/imagery.ts eeTarget); without this it was clipped to 7 km round the last click, wherever that was.
+  const patchGrid = patch?.grid;
+  useEffect(() => {
+    const api = imagery.current;
+    if (!api) return;
+    if (!patchGrid) { api.setEeArea(null); return; }
+    const [w, s, e, n] = gridBounds(patchGrid), lat = (s + n) / 2;
+    const km = Math.max((e - w) * 111.32 * Math.cos(lat * Math.PI / 180), (n - s) * 110.574) * 1.1;
+    api.setEeArea({ lon: (w + e) / 2, lat, km });
+  }, [patchGrid, layersReady]);
   // Space: the map-style and DOM layers (Wayback, Earth Engine, labels) follow `layersHidden` through the imagery
   // module, which restores exactly what it hid; the deck layers get `visible` props in makeLayers.
   useEffect(() => { imagery.current?.setHidden(layersHidden); }, [layersHidden, layersReady]);

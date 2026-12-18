@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -788,6 +789,20 @@ def test_earth_engine_broker_mints_dw24_and_a_tile_loads(s):
     assert resp.value.status == 200, resp.value.url
     assert resp.value.headers.get("content-type", "").startswith("image/")
     s.shot("s2_09_ee_dw24.png")
+    # the overlay covers the WHOLE loaded patch (it used to be 7 km round the last click, wherever that was) ...
+    with rasterio.open(_mapspec("cov_p0026")) as r:
+        H, W = r.height, r.width
+    side_km = max(W, H) * 10 / 1000
+    m = s.debug()["ee"]["minted"]
+    assert m["id"].startswith("area:") and m["km"] >= side_km, (m, side_km)
+    corners = [_cell_lonlat(_mapspec("cov_p0026"), rr, cc) for rr, cc in [(0, 0), (0, W - 1), (H - 1, 0), (H - 1, W - 1)]]
+    for lon, lat in corners:
+        assert abs(lat - m["lat"]) * 110.574 < m["km"] / 2 and abs(lon - m["lon"]) * 111.32 * math.cos(math.radians(m["lat"])) < m["km"] / 2, (lon, lat, m)
+    # ... and follows the view off it: 40 km away the box is the view's, and back on the patch it is the patch's again
+    p.evaluate("([lon, lat]) => window.__labellerMap.jumpTo({ center: [lon + 0.45, lat] })", [m["lon"], m["lat"]])
+    p.wait_for_function("window.__labellerImagery.debug().ee.minted?.id.startsWith('view:')", timeout=60000)
+    p.evaluate("([lon, lat]) => window.__labellerMap.jumpTo({ center: [lon, lat] })", [m["lon"], m["lat"]])
+    p.wait_for_function("window.__labellerImagery.debug().ee.minted?.id.startsWith('area:')", timeout=60000)
     assert p.locator("#ee-legend-box").is_visible() and "Dynamic World 2024" in p.locator("#ee-legend-title").inner_text()
     assert p.locator("#ee-layer-note").inner_text().strip() == "", p.locator("#ee-layer-note").inner_text()
     d = s.debug()
