@@ -7,11 +7,15 @@ import { useControl } from "react-map-gl/maplibre";
  *
  * Drop inside a `<Map>` element: `<DeckGlOverlay layers={[layer]} interleaved />`.
  */
-export function DeckGlOverlay(props: MapLibreOverlayProps) {
+export function DeckGlOverlay({ onOverlay, ...props }: MapLibreOverlayProps & {
+  /** Hands out the overlay instance, for updates that must not wait for a React render (the paint tool's strokes). */
+  onOverlay?: (overlay: MapLibreOverlay) => void;
+}) {
   const overlay = useControl<MapLibreOverlay>(
     () => new MapLibreOverlay(withReusedDevice(props)),
   );
   overlay.setProps(withReusedDevice(props));
+  onOverlay?.(overlay);
   return null;
 }
 

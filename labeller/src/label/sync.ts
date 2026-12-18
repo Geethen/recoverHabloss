@@ -60,6 +60,17 @@ function loadSent(expertId: string): Sent {
 function saveSent(expertId: string, s: Sent): void {
   try { localStorage.setItem(lsSentKey(expertId), JSON.stringify(s)); } catch { /* resent next time: harmless */ }
 }
+/** A label's row and signature per workspace, made once per record object (records are replaced on a change, never
+ *  edited): `pending` runs on every change and several times a flush, and hashing every label's row each time -- masks
+ *  of hundreds of kB included -- grew with every label saved. */
+const rowCache = new WeakMap<LabelRecord, { id: string; row: Record<string, unknown>; s: string }>();
+function labelRowSig(r: LabelRecord, expertId: string): { row: Record<string, unknown>; s: string } {
+  const c = rowCache.get(r);
+  if (c && c.id === expertId) return c;
+  const row = labelRow(r, expertId), e = { id: expertId, row, s: sig(row) };
+  rowCache.set(r, e);
+  return e;
+}
 /** A record's signature: any change to what would be sent changes it. */
 function sig(o: object): string {
   const t = JSON.stringify(o);
@@ -100,7 +111,7 @@ function pending(who: string): Pending {
   let dirty = false;
   const firstSeen = (m: Record<string, string>, k: string) => (m[k] ??= ((dirty = true), new Date().toISOString()));
   for (const [pid, r] of Object.entries(now.labels)) {
-    const row = labelRow(r, id), s = sig(row);
+    const { row, s } = labelRowSig(r, id);
     if (sent.del.labels[pid]) { delete sent.del.labels[pid]; dirty = true; }
     if (sent.labels[pid]?.s !== s) out.labels.push({ id: pid, row, s, c: r.campaign, b: r.batch_id });
   }

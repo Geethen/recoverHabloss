@@ -450,11 +450,24 @@ here). `Backspace` stays "back to the previous cell" outside polygon drawing, as
   narrow the paint as they narrow a box, and the bar says so; the cluster / classifier / change masks do not (the
   brush is already that choice). The tool stays on, empty, for the next patch; `Esc` ends it and drops anything
   not yet labelled.
+* **Cell masks are drawn as images, not polygons** (`label/mask-raster.ts`): the live paint, every saved masked
+  label and the selection's mask are RGBA tiles of 128 x 128 cells on the zone's own 10 m lattice, each a
+  BitmapLayer between its four exactly projected corners (`meshQuads`, the patch map's block size). They used to be
+  one PolygonLayer feature per run of a row, rebuilt and re-tessellated in full on every frame of a stroke and, for
+  every saved mask, on every save -- so painting slowed as the paint grew and as labels piled up. Now a dab changes
+  a brush's worth of texels and re-uploads its tile only, and a save re-draws only the tiles its label covers
+  (`MaskCompositor`, keyed on the immutable record). During a stroke the deck layers go straight to the overlay
+  once a frame (`pushDeck`) instead of re-rendering the app; the bar's count follows every 250 ms and at the end
+  of the stroke. Undo stores what each stroke changed (`StrokeDelta`), not a copy of the whole paint, and *Clear*
+  is an undoable step. Saving serialises only the changed record (`labelsJson`, a per-record JSON cache) and the
+  Sheet sync hashes only changed records (`labelRowSig`); the write itself is still synchronous, so a failed one
+  is reported at once and another tab sees it at once.
 * **The label form waits while a shape is open.** A box, a polygon being drawn, or paint not yet labelled has no
   selection to take classes, so the class, flag, confidence, notes and Save controls are disabled (one
   `<fieldset disabled>`) with a note saying what unlocks them, and the class / flag / confidence keys flash the
   same note instead of editing whatever was selected before.
-* **Saved labels are always drawn**: Space does not hide them, only the eye button / `L` does. They have a dark
+* **Saved labels are always drawn**: Space does not hide them, only the eye button / `L` does. The eye also hides
+  the paint tool's brush strokes and the selection's cell mask (not the brush cursor, which is the tool). They have a dark
   casing under their coloured outline, since they share the model maps' transition colours.
 * **Space** hides every layer but the basemap imagery and the saved labels: the embedding overlay, the model map,
   the selection and drawing outlines, Wayback and its swipe, Earth Engine and its legend, place

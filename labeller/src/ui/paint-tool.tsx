@@ -23,7 +23,6 @@ export function nextBrush(cur: number, dir: 1 | -1): number {
 /** Painted cells on one UTM zone's 10 m lattice: row (y index) -> the set of columns (x index), absolute indices. */
 export type Paint = { epsg: number; rows: Map<number, Set<number>>; count: number };
 export const emptyPaint = (epsg: number): Paint => ({ epsg, rows: new Map(), count: 0 });
-export const clonePaint = (p: Paint): Paint => ({ epsg: p.epsg, rows: new Map([...p.rows].map(([r, s]) => [r, new Set(s)])), count: p.count });
 
 /** The cells one brush dab covers, centred at (x, y) in CELL units (UTM metres / 10): every cell whose centre lies
  *  within half the diameter, and for a 1-cell brush the cell under the point (whose centre may be 0.7 cells away). */
@@ -39,28 +38,54 @@ export function brushCells(x: number, y: number, diam: number): [number, number]
   return out;
 }
 
+/** Called for every cell a stroke actually changes: `on` = painted, false = erased. The raster (paint-raster.ts) and the
+ *  stroke's undo record are kept from it, so neither is ever rebuilt from the whole paint. */
+export type Touch = (c: number, r: number, on: boolean) => void;
+
+/** Set one cell on or off. @return whether it changed */
+export function paintSet(p: Paint, c: number, r: number, on: boolean): boolean {
+  let row = p.rows.get(r);
+  if (!on) {
+    if (!row?.delete(c)) return false;
+    p.count--; if (!row.size) p.rows.delete(r);
+    return true;
+  }
+  if (!row) { row = new Set(); p.rows.set(r, row); }
+  if (row.has(c)) return false;
+  row.add(c); p.count++;
+  return true;
+}
+
 /** Paint (or erase) a stroke segment from a to b (cell units), dabbing often enough that a fast drag leaves no gaps.
  *  @return false when painting stopped at `cap` cells */
-export function strokeSegment(p: Paint, a: [number, number] | null, b: [number, number], diam: number, erase: boolean, cap: number): boolean {
+export function strokeSegment(p: Paint, a: [number, number] | null, b: [number, number], diam: number, erase: boolean, cap: number, touch?: Touch): boolean {
   const from = a ?? b;
   const d = Math.hypot(b[0] - from[0], b[1] - from[1]);
   const n = Math.max(1, Math.ceil(d / Math.max(0.5, diam / 4)));
   for (let k = a ? 1 : 0; k <= n; k++) {
     const t = k / n, x = from[0] + (b[0] - from[0]) * t, y = from[1] + (b[1] - from[1]) * t;
     for (const [c, r] of brushCells(x, y, diam)) {
-      let row = p.rows.get(r);
-      if (erase) {
-        if (row?.delete(c)) { p.count--; if (!row.size) p.rows.delete(r); }
-      } else {
-        if (!row) { row = new Set(); p.rows.set(r, row); }
-        if (!row.has(c)) {
-          if (p.count >= cap) return false;
-          row.add(c); p.count++;
-        }
-      }
+      if (!erase && p.count >= cap && !p.rows.get(r)?.has(c)) return false;
+      if (paintSet(p, c, r, !erase)) touch?.(c, r, !erase);
     }
   }
   return true;
+}
+
+/** What one stroke changed, for Undo: the cells it painted and the cells it erased, as flat [c, r, c, r, ...] lists.
+ *  Undo applies the inverse; memory is the stroke's, not a copy of the whole paint per stroke. */
+export type StrokeDelta = { epsg: number; added: number[]; removed: number[] };
+export const emptyDelta = (epsg: number): StrokeDelta => ({ epsg, added: [], removed: [] });
+/** Every painted cell as a delta that erases it (the bar's Clear, undoable). */
+export function clearDelta(p: Paint): StrokeDelta {
+  const d = emptyDelta(p.epsg);
+  for (const [r, row] of p.rows) for (const c of row) d.removed.push(c, r);
+  return d;
+}
+/** Undo `d` on `p`, reporting each changed cell to `touch`. */
+export function undoDelta(p: Paint, d: StrokeDelta, touch?: Touch): void {
+  for (let i = 0; i < d.added.length; i += 2) if (paintSet(p, d.added[i]!, d.added[i + 1]!, false)) touch?.(d.added[i]!, d.added[i + 1]!, false);
+  for (let i = 0; i < d.removed.length; i += 2) if (paintSet(p, d.removed[i]!, d.removed[i + 1]!, true)) touch?.(d.removed[i]!, d.removed[i + 1]!, true);
 }
 
 /** Runs [row, c0, c1] in row-major order (the order `runsToText` stores). */

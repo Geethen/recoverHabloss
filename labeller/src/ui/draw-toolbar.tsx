@@ -36,9 +36,9 @@ export function DrawToolbar({ tool, onTool, labelsHidden, onToggleLabels }:
       ))}
       {onToggleLabels && <>
         <span className="sep" aria-hidden="true" />
-        {/* not a tool: a toggle that hides the saved labels only (L) */}
+        {/* not a tool: a toggle that hides the labels only -- saved ones, the selection's cells and the brush strokes (L) */}
         <button type="button" className={labelsHidden ? "on" : ""} aria-pressed={!!labelsHidden}
-          aria-label="Hide labels" title={labelsHidden ? "Show the saved labels (L)" : "Hide the saved labels only: cells, points, polygons (L)"}
+          aria-label="Hide labels" title={labelsHidden ? "Show the labels and brush strokes (L)" : "Hide the labels only: cells, points, polygons and brush strokes (L)"}
           data-testid="toggle-labels" onClick={(e) => { onToggleLabels(); e.currentTarget.blur(); }}>
           <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
             <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" /><circle cx="12" cy="12" r="3" />

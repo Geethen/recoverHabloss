@@ -63,7 +63,9 @@ import { currentTheme, setTheme } from "./theme/theme.js";
 import type { Tool } from "./ui/draw-toolbar.js";
 import { DrawToolbar } from "./ui/draw-toolbar.js";
 import type { Paint } from "./ui/paint-tool.js";
-import { BRUSH_MAX, BRUSH_MIN, BRUSH_STORE, clonePaint, emptyPaint, nextBrush, PaintBar, paintRing, paintRuns, strokeSegment } from "./ui/paint-tool.js";
+import type { StrokeDelta } from "./ui/paint-tool.js";
+import { BRUSH_MAX, BRUSH_MIN, BRUSH_STORE, clearDelta, emptyDelta, emptyPaint, nextBrush, PaintBar, paintRing, paintRuns, strokeSegment, undoDelta } from "./ui/paint-tool.js";
+import { MaskCompositor, type MaskSrc, type MaskTile, PaintRaster } from "./label/mask-raster.js";
 import type { BoxB } from "./ui/box-tool.js";
 import { BoxTool, boxRing, initialBox } from "./ui/box-tool.js";
 // ── step 2 ──
@@ -151,15 +153,18 @@ type PolyMask = { runs: Run[] };
 type PolySel = { id: string | null; ring: LonLat[]; pc: PolyCells; mask?: PolyMask | null };
 /** The cells a polygon selection labels: its mask when it has one, else every cell of the geometry. */
 const selRuns = (ps: PolySel): Run[] => ps.mask?.runs ?? ps.pc.runs;
-/** One lon/lat ring per run of cells (a row strip), for drawing a mask without one polygon per cell. */
-function runRings(epsg: number, runs: Run[]): LonLat[][] {
-  return runs.map(([r, c0, c1]) => {
-    const x0 = c0 * 10, x1 = (c1 + 1) * 10, y0 = r * 10, y1 = (r + 1) * 10;
-    const ring = ([[x0, y0], [x1, y0], [x1, y1], [x0, y1]] as [number, number][]).map(([x, y]) => utmInverse(x, y, epsg) as LonLat);
-    ring.push(ring[0]!);
-    return ring;
-  });
-}
+/** The paint tool's paint, and the selection's mask: the selection yellow. */
+const PAINT_RGB = [255, 235, 0] as const;
+/** Mask tiles (label/mask-raster.ts) as BitmapLayers: nearest-neighbour, so a cell is a crisp square at any zoom. */
+const maskLayers = (prefix: string, tiles: MaskTile[], opacity: number, visible: boolean) =>
+  tiles.map((t) => new BitmapLayer({
+    id: `${prefix}-${t.key}`, image: t.image, bounds: t.bounds as never, opacity, visible, pickable: false,
+    textureParameters: { minFilter: "nearest", magFilter: "nearest", mipmapFilter: "none",
+      addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" } as never,
+  }));
+/** A label record's mask, parsed once per record object (records are replaced, never edited, on a change). */
+const maskSrcOf = new WeakMap<LabelRecord, MaskSrc | null>();
+let maskSrcSeq = 0;
 
 export default function App() {
   const mapRef = useRef<MapRef>(null);
@@ -638,18 +643,23 @@ export default function App() {
   const [layersHidden, setLayersHidden] = useState(false);
   const spaceDownAt = useRef<{ at: number; wasHidden: boolean } | null>(null);
   const hiddenRef = useRef(false);
-  // L: hide only the saved labels (cells, point dots, polygons and their masks); everything else stays
+  // L: hide only the labels (saved cells, point dots, polygons and their masks, the selection's mask and the paint
+  // tool's brush strokes -- not the brush itself); everything else stays
   const [labelsHidden, setLabelsHidden] = useState(false);
   // step 2+: the box tool's rectangle (lon/lat bounds) while that tool is the active one
   const [box, setBox] = useState<BoxB | null>(null);
   // the point-sample tool: no geometry of its own, so it survives a save, a patch step and a jump to a label
   const [pointTool, setPointTool] = useState(false);
-  // the paint tool (ui/paint-tool.tsx): on/off, the painted cells (a ref, mutated per pointer move; `paintVer` redraws),
-  // the strokes to undo, the brush diameter in cells and where the brush is on the map
+  // the paint tool (ui/paint-tool.tsx): on/off, the painted cells (a ref, mutated per pointer move) and their image
+  // (label/mask-raster.ts, updated cell by cell), the strokes to undo (what each changed, not a copy of the paint), the
+  // brush diameter in cells and where the brush is on the map. While a stroke is drawn the deck layers are pushed
+  // straight to the overlay once a frame (`pushDeck`), without re-rendering the app; `paintVer` re-renders it for the
+  // bar's count, at the end of a stroke and a few times a second during one.
   const [paintOn, setPaintOn] = useState(false);
   const paintRef = useRef<Paint | null>(null);
+  const paintRaster = useRef<PaintRaster | null>(null);
   const [paintVer, setPaintVer] = useState(0);
-  const paintUndo = useRef<Paint[]>([]);
+  const paintUndo = useRef<StrokeDelta[]>([]);
   const [brush, setBrushState] = useState(() => {
     const v = Number(localStorage.getItem(BRUSH_STORE));
     return Number.isFinite(v) && v >= BRUSH_MIN && v <= BRUSH_MAX ? v : 3;
@@ -657,8 +667,13 @@ export default function App() {
   const brushRef = useRef(brush);
   brushRef.current = brush;
   const stepBrush = useCallback((dir: 1 | -1) => setBrushState((b) => { const n = nextBrush(b, dir); localStorage.setItem(BRUSH_STORE, String(n)); return n; }), []);
-  const [brushAt, setBrushAt] = useState<{ at: LonLat; erase: boolean } | null>(null);
-  const clearPaint = () => { paintRef.current = null; paintUndo.current = []; setBrushAt(null); setPaintVer((v) => v + 1); };
+  const brushAt = useRef<{ at: LonLat; erase: boolean } | null>(null);
+  /** Ends the stroke in progress, if any (set by the paint tool's pointer handlers): Undo, Clear, Enter or leaving the
+   *  tool mid-stroke must not leave it writing into the paint they just changed. */
+  const abortStroke = useRef<() => void>(() => {});
+  const clearPaint = () => { abortStroke.current(); paintRef.current = null; paintRaster.current = null; paintUndo.current = []; brushAt.current = null; setPaintVer((v) => v + 1); };
+  /** The main deck overlay (shared/deckgl-overlay.tsx), for `pushDeck`. */
+  const deckOverlay = useRef<MapLibreOverlay | null>(null);
   /** cells painted and not yet made the selection: the label panel waits for them (`lockedBy`) */
   const paintPending = paintOn && (paintRef.current?.count ?? 0) > 0;
   /** Leave the polygon / box / paint tool without a word: the map is about to go somewhere else (a saved label, a patch). */
@@ -740,6 +755,12 @@ export default function App() {
   useEffect(() => () => closeQuadImages(previewShown.current), []);
   const compareOverlay = useRef<MapLibreOverlay | null>(null);
   const makeLayersRef = useRef<(zarr: boolean) => unknown[]>(() => []);
+  /** The current layers, straight to both deck overlays, without re-rendering the app: the paint tool's per-frame
+   *  redraw. The layers read the paint and the brush from refs, so they are the latest whoever builds them. */
+  const pushDeck = useCallback(() => {
+    deckOverlay.current?.setProps({ layers: makeLayersRef.current(true) as never });
+    compareOverlay.current?.setProps({ layers: makeLayersRef.current(false) as never });
+  }, []);
   // ── the patch picker's state ──
   const [patchIndex, setPatchIndex] = useState<IndexEntry[] | null>(null);
   const [patchIndexErr, setPatchIndexErr] = useState<string | null>(null);
@@ -1137,19 +1158,27 @@ export default function App() {
     [labels, ringOf],
   );
   const savedCasing = useMemo(() => [...savedCells, ...savedPolys], [savedCells, savedPolys]);
-  // a masked polygon is drawn as its cells (one strip per run), its outline unfilled; so is the selection's mask
-  const maskStrips = useMemo(() => {
-    const out: { ring: LonLat[]; rgb: [number, number, number] }[] = [];
+  // A masked polygon is drawn as its cells, its outline unfilled; so is the selection's mask. The cells are images on
+  // the label grid (label/mask-raster.ts), composited per 128-cell tile and kept between saves: a save re-draws only
+  // the tiles the new label covers, where one polygon per run of every saved mask was rebuilt and re-tessellated.
+  const savedMaskComp = useRef(new MaskCompositor());
+  const selMaskComp = useRef(new MaskCompositor());
+  const maskTiles = useMemo(() => {
+    const srcs: MaskSrc[] = [];
     for (const r of Object.values(labels)) {
       if (!isPolygonRecord(r) || !r.cell_mask) continue;
-      const runs = runsFromText(r.cell_mask);
-      if (!runs) continue;
-      const rgb = transitionRgb(r.transition, r.flags.includes("uninterpretable"));
-      for (const ring of runRings(r.epsg, runs)) out.push({ ring, rgb });
+      let m = maskSrcOf.get(r);
+      if (m === undefined) {
+        const runs = runsFromText(r.cell_mask);
+        m = runs ? { id: ++maskSrcSeq, epsg: r.epsg, runs, rgb: transitionRgb(r.transition, r.flags.includes("uninterpretable")) } : null;
+        maskSrcOf.set(r, m);
+      }
+      if (m) srcs.push(m);
     }
-    return out;
+    return savedMaskComp.current.update(srcs);
   }, [labels]);
-  const selMaskStrips = useMemo(() => (poly?.mask && !poly.id ? runRings(poly.pc.epsg, poly.mask.runs) : []), [poly]);
+  const selMaskTiles = useMemo(() => selMaskComp.current.update(poly?.mask && !poly.id
+    ? [{ id: ++maskSrcSeq, epsg: poly.pc.epsg, runs: poly.mask.runs, rgb: PAINT_RGB }] : []), [poly]);
   // the same array object between renders unless the selection changed: a new `[x]` every render makes deck re-tessellate
   const polyData = useMemo(() => (poly ? [poly] : []), [poly]);
   const selData = useMemo(() => (selected ? [selected] : []), [selected]);
@@ -1247,14 +1276,22 @@ export default function App() {
     const el = m.getCanvasContainer();
     let mode: "paint" | "erase" | "pan" | null = null;
     let last: [number, number] | null = null, panAt: [number, number] = [0, 0], frame = 0, capWarned = false, dirty = false;
-    let cursor: { at: LonLat; erase: boolean } | null = null;
-    // at most one React update a frame, for the paint and the brush cursor together (a pointermove is far more often)
-    const redraw = () => {
-      if (!frame) frame = requestAnimationFrame(() => {
+    let stroke: StrokeDelta | null = null, countAt = 0;
+    // At most one deck update a frame, for the paint and the brush cursor together (a pointermove is far more often).
+    // The layers go straight to the overlay: re-rendering the whole app per frame was most of a stroke's cost. The app
+    // itself re-renders (the bar's cell count) only every COUNT_MS during a stroke, and once at its end.
+    const COUNT_MS = 250;
+    const redraw = (now = false) => {
+      if (now) { if (frame) { cancelAnimationFrame(frame); frame = 0; } pushDeck(); return; }
+      if (!frame) frame = requestAnimationFrame((t) => {
         frame = 0;
-        setBrushAt(cursor);
-        if (dirty) { dirty = false; setPaintVer((v) => v + 1); }
+        pushDeck();
+        if (dirty && t - countAt > COUNT_MS) { dirty = false; countAt = t; setPaintVer((v) => v + 1); }
       });
+    };
+    const touch = (c: number, r: number, on: boolean) => {
+      paintRaster.current?.set(c, r, on);
+      if (stroke) (on ? stroke.added : stroke.removed).push(c, r);
     };
     const where = (e: PointerEvent) => {
       const r = el.getBoundingClientRect(), ll = m.unproject([e.clientX - r.left, e.clientY - r.top]);
@@ -1262,40 +1299,53 @@ export default function App() {
     };
     const dab = (e: PointerEvent) => {
       const [lon, lat] = where(e);
-      if (!paintRef.current) paintRef.current = emptyPaint(utmEpsg(lon, lat));
+      if (!paintRef.current) {
+        paintRef.current = emptyPaint(utmEpsg(lon, lat));
+        paintRaster.current = new PaintRaster(paintRef.current.epsg, PAINT_RGB);
+        if (stroke) stroke.epsg = paintRef.current.epsg;
+      }
       const p = paintRef.current, [x, y] = utmForward(lon, lat, p.epsg), at: [number, number] = [x / 10, y / 10];
-      const ok = strokeSegment(p, last, at, brushRef.current, mode === "erase", MAX_POLY_CELLS);
+      const ok = strokeSegment(p, last, at, brushRef.current, mode === "erase", MAX_POLY_CELLS, touch);
       last = at;
       if (!ok && !capWarned) { capWarned = true; flash(`One label holds at most ${MAX_POLY_CELLS.toLocaleString("en")} cells: label these, then paint on.`); }
       dirty = true;
       redraw();
     };
+    abortStroke.current = () => { if (mode === "paint" || mode === "erase") { mode = null; stroke = null; last = null; } };
     const down = (e: PointerEvent) => {
+      if (mode) return;                                      // one stroke (or pan) at a time
       if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
       e.preventDefault(); e.stopPropagation();
       el.setPointerCapture(e.pointerId);
       if (e.button === 1) { mode = "pan"; panAt = [e.clientX, e.clientY]; return; }
       mode = e.button === 2 ? "erase" : "paint";
       if (mode === "erase" && !paintRef.current) { mode = null; return; }   // nothing to erase
-      cursor = { at: where(e), erase: mode === "erase" };
-      paintUndo.current.push(paintRef.current ? clonePaint(paintRef.current) : emptyPaint(0));
-      if (paintUndo.current.length > 30) paintUndo.current.shift();
+      brushAt.current = { at: where(e), erase: mode === "erase" };
+      stroke = emptyDelta(paintRef.current?.epsg ?? 0);
       last = null; capWarned = false;
       dab(e);
     };
     const move = (e: PointerEvent) => {
       if (mode === "pan") { m.panBy([panAt[0] - e.clientX, panAt[1] - e.clientY], { duration: 0 }); panAt = [e.clientX, e.clientY]; return; }
-      cursor = { at: where(e), erase: mode === "erase" };
+      brushAt.current = { at: where(e), erase: mode === "erase" };
       if (mode) dab(e); else redraw();
     };
     const up = (e: PointerEvent) => {
       if (!mode) return;
       if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
-      mode = null; last = null;
-      if (cursor) cursor = { ...cursor, erase: false };
-      redraw();
+      // the stroke is one undo step (an empty one -- a dab on painted cells, an erase of nothing -- is none)
+      if (stroke && (stroke.added.length || stroke.removed.length)) {
+        paintUndo.current.push(stroke);
+        if (paintUndo.current.length > 30) paintUndo.current.shift();
+      }
+      if (paintRef.current && !paintRef.current.count) { paintRef.current = null; paintRaster.current = null; }
+      stroke = null; mode = null; last = null;
+      if (brushAt.current) brushAt.current = { ...brushAt.current, erase: false };
+      dirty = false;
+      redraw(true);
+      setPaintVer((v) => v + 1);
     };
-    const leave = () => { if (!mode) { cursor = null; redraw(); } };
+    const leave = () => { if (!mode) { brushAt.current = null; redraw(); } };
     const noMenu = (e: MouseEvent) => e.preventDefault();
     el.addEventListener("pointerdown", down, true);
     el.addEventListener("pointermove", move);
@@ -1313,14 +1363,33 @@ export default function App() {
       el.removeEventListener("contextmenu", noMenu);
       m.dragPan.enable(); m.doubleClickZoom.enable();
       if (!live.current.box) m.dragRotate.enable();
-      setBrushAt(null);
+      brushAt.current = null;
+      abortStroke.current = () => {};
+      pushDeck();
     };
-  }, [paintOn, flash]);
+  }, [paintOn, flash, pushDeck]);
+  /** Apply `d`'s inverse to the paint (creating it on `d`'s zone if it was cleared), keeping the image in step. */
+  const applyUndo = useCallback((d: StrokeDelta) => {
+    if (paintRef.current && paintRef.current.epsg !== d.epsg) { paintUndo.current = []; setPaintVer((v) => v + 1); return; }   // another zone's paint: nothing to undo onto
+    if (!paintRef.current) { paintRef.current = emptyPaint(d.epsg); paintRaster.current = new PaintRaster(d.epsg, PAINT_RGB); }
+    undoDelta(paintRef.current, d, (c, r, on) => paintRaster.current?.set(c, r, on));
+    if (!paintRef.current.count) { paintRef.current = null; paintRaster.current = null; }
+    setPaintVer((v) => v + 1);
+  }, []);
   /** Backspace / the bar's Undo: the paint as it was before the last stroke. */
   const undoPaint = useCallback(() => {
-    const prev = paintUndo.current.pop();
-    if (!prev) return;
-    paintRef.current = prev.count ? prev : null;
+    abortStroke.current();
+    const d = paintUndo.current.pop();
+    if (d) applyUndo(d);
+  }, [applyUndo]);
+  /** The bar's Clear: every painted cell erased, as one undoable step. */
+  const clearPaintStep = useCallback(() => {
+    abortStroke.current();
+    const p = paintRef.current;
+    if (!p) return;
+    paintUndo.current.push(clearDelta(p));
+    if (paintUndo.current.length > 30) paintUndo.current.shift();
+    paintRef.current = null; paintRaster.current = null;
     setPaintVer((v) => v + 1);
   }, []);
   // Ctrl+= / Ctrl++ / Ctrl+- size the brush while the paint tool is on (and not the page: the browser's zoom is kept off)
@@ -1336,11 +1405,6 @@ export default function App() {
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [paintOn, stepBrush]);
-  const paintStrips = useMemo(() => {
-    const p = paintRef.current;
-    return paintOn && p && p.count ? runRings(p.epsg, paintRuns(p)) : [];
-  // biome-ignore lint/correctness/useExhaustiveDependencies: paintRef is mutated in place; paintVer says when
-  }, [paintOn, paintVer]);
   const togglePolygon = useCallback(() => {
     if (live.current.draw) { cancelDraw(); return; }
     setTool("polygon");
@@ -2076,26 +2140,9 @@ export default function App() {
           pickable: false,
           updateTriggers: { getFillColor: savedPolys },
         }),
-        new PolygonLayer<{ ring: LonLat[]; rgb: [number, number, number] }>({
-          id: "saved-poly-masks",
-          visible: labVis,
-          data: maskStrips,
-          getPolygon: (c) => c.ring,
-          getFillColor: (c) => [...c.rgb, 140],
-          stroked: false,
-          filled: true,
-          pickable: false,
-        }),
-        new PolygonLayer<LonLat[]>({
-          id: "selected-poly-mask",
-          visible: vis,
-          data: selMaskStrips,
-          getPolygon: (c) => c,
-          getFillColor: [255, 235, 0, 110],
-          stroked: false,
-          filled: true,
-          pickable: false,
-        }),
+        ...maskLayers("saved-mask", maskTiles, 140 / 255, labVis),
+        // the selection's mask (painted cells just made the selection, not yet saved): the eye hides it too
+        ...maskLayers("selected-mask", selMaskTiles, 110 / 255, vis && labVis),
         new PolygonLayer<PolySel>({
           id: "selected-poly",
           visible: vis,
@@ -2129,21 +2176,13 @@ export default function App() {
           radiusUnits: "pixels",
           getRadius: (d) => (d.first ? 7 : 5),
         }),
-        // the paint tool: the cells painted so far (one strip per run of a row), and the brush where the pointer is
-        new PolygonLayer<LonLat[]>({
-          id: "paint-cells",
-          visible: paintOn,
-          data: paintStrips,
-          getPolygon: (c) => c,
-          getFillColor: [255, 235, 0, 150],
-          stroked: false,
-          filled: true,
-          pickable: false,
-        }),
+        // the paint tool: the cells painted so far (images, label/mask-raster.ts; the eye hides them with the labels),
+        // and the brush where the pointer is (never hidden: it is the tool, not a label)
+        ...maskLayers("paint", paintOn ? paintRaster.current?.tiles() ?? [] : [], 150 / 255, paintOn && labVis),
         new ScatterplotLayer<{ at: LonLat; erase: boolean }>({
           id: "paint-brush",
           visible: paintOn,
-          data: paintOn && brushAt ? [brushAt] : [],
+          data: paintOn && brushAt.current ? [brushAt.current] : [],
           getPosition: (d) => d.at,
           getRadius: Math.max(brush, 1) * 5,
           radiusUnits: "meters",
@@ -2155,7 +2194,7 @@ export default function App() {
           lineWidthUnits: "pixels",
           getLineWidth: 1.5,
           pickable: false,
-          updateTriggers: { getFillColor: brushAt?.erase, getLineColor: brushAt?.erase },
+          updateTriggers: { getFillColor: brushAt.current?.erase, getLineColor: brushAt.current?.erase },
         }),
         // The selected cell: outline only, so the pixel underneath stays visible.
         new PolygonLayer<S2Cell>({
@@ -2263,6 +2302,7 @@ export default function App() {
         }
       >
         <DeckGlOverlay
+          onOverlay={(o) => { deckOverlay.current = o; }}
           layers={layers}
           widgets={loadingWidgets}
           interleaved
@@ -2280,7 +2320,7 @@ export default function App() {
       {paintOn && mapRef.current && (
         <PaintBar map={mapRef.current} count={paintRef.current?.count ?? 0} brush={brush}
           full={(paintRef.current?.count ?? 0) >= MAX_POLY_CELLS} classes={classOn} canUndo={paintUndo.current.length > 0}
-          onBrush={stepBrush} onCommit={finishDraw} onClear={() => { if (paintRef.current) { paintUndo.current.push(clonePaint(paintRef.current)); paintRef.current = null; setPaintVer((v) => v + 1); } }}
+          onBrush={stepBrush} onCommit={finishDraw} onClear={clearPaintStep}
           onUndo={undoPaint} onDone={() => setTool("hand")} />
       )}
       {layersHidden && (
