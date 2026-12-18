@@ -240,8 +240,12 @@ The **Map controls** card (top, left of the labelling panel) is the deployed app
   the dev and preview servers serve that file at `/app-config.js` at request time, so **nothing of it is
   copied into `labeller/`** (a test checks). A production `dist/` served by something else has no
   `/app-config.js`; the card then shows the app's own "Connect Earth Engine" sign-in path (client id box).
-  An overlay is minted around the selected cell (or the loaded patch, or the view) and re-minted when the
-  selection leaves the middle 60% of that box, not on every click.
+  An overlay is computed over a box (`eeTarget` in `layers/imagery.ts`): the **whole loaded patch** plus 10%
+  while the view is on it; else 7 km round the selected cell while that is in view; else the view itself
+  (7-25 km). It is re-minted on a selection, a patch change or a pan (`eeFollow`, on `moveend`) only when the
+  target's centre leaves the middle 60% of the minted box or needs a bigger one, not on every click. It used to
+  be 7 km round the last click, and loading a patch did not move it: a patch (9-17 km) was never wholly
+  covered, and the layer stayed wherever the last click had been.
 * **One source at a time**, exactly `useMapSource`: choosing a basemap turns Wayback and the Earth Engine
   layer off, turning Wayback on turns the layer off, and so on. Raster layers are added to the labeller's
   maplibre style under a `deck-floor` sentinel, so every deck.gl layer (embeddings, patch map, cells,

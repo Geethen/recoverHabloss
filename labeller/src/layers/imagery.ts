@@ -172,7 +172,9 @@ function wbWhenLoaded(src, fn, capMs = 6000) {
   const tick = () => {
     frames++;   // give setTiles a couple of frames to queue its requests before "loaded" can mean anything
     let ok = false;
-    try { ok = frames > 2 && map.isSourceLoaded(src); } catch (e) { ok = true; }
+    // a source removed meanwhile (a later swap took it down) is done: MapLibre's isSourceLoaded does not throw for
+    // a missing source, it fires an error event that lands in the console
+    try { ok = !map.getSource(src) || (frames > 2 && map.isSourceLoaded(src)); } catch (e) { ok = true; }
     if (ok || performance.now() - t0 > capMs) fn(); else requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
@@ -1816,9 +1818,18 @@ function esriLc(year, box) {
     .remap(ESRI_CODES, ESRI_CODES.map((_, i) => i)).clip(box);
 }
 
-/** The analysis box for the current point: the 5 km cell with a little air. */
+/** Full width in km of the box minted for `p`: its own `box_km` (a patch, the view), else the 5 km cell with air. */
+const eeBoxKm = (p) => p.box_km || (p.cell_km || 5) * 1.4;
+/** Whether (lon, lat) is within `frac` of the half-width of `p`'s box (1 = anywhere in it, 0.6 = its central 60%). */
+function eeInside(p, lon, lat, frac) {
+  const half = eeBoxKm(p) / 2 * frac;
+  return Math.abs((lat - p.lat) * 110.574) < half
+    && Math.abs((lon - p.lon) * 111.320 * Math.cos(p.lat * Math.PI / 180)) < half;
+}
+
+/** The analysis box for the current point: the 5 km cell with a little air (or the point's own `box_km`). */
 function eeBox(p) {
-  const km = (p.cell_km || 5) * 1.4;
+  const km = eeBoxKm(p);
   const dLat = km / 2 / 110.574;
   const dLon = km / 2 / (111.320 * Math.cos(p.lat * Math.PI / 180));
   return ee.Geometry.Rectangle([p.lon - dLon, p.lat - dLat,
@@ -2299,8 +2310,9 @@ function eeDiagnose(err) {
 }
 
 // ── one overlay at a time, scoped to the point ──────────────────────────────
-// The mapid is minted per point, so the collection reductions run over a 7 km
-// box rather than over the globe at every tile. It is also re-minted when the
+// The mapid is minted per point, so the collection reductions run over a box
+// (the loaded patch, a 7 km box round the selected cell, or the view: eeTarget)
+// rather than over the globe at every tile. It is also re-minted when the
 // point changes, which is why the layer is torn down rather than hidden.
 const eeActive = { key: null, layerId: null, forPoint: null, gen: 0, slot: 0, retire: null };
 // NEW (labeller): a V / B swap between the two members of a pair (dw18 <-> dw24, esri18 <-> esri24) used to remove the
@@ -2348,10 +2360,7 @@ function eeShowLayer(point) {
   const key = eeActive.key;
   if (!key) return;
   const spec = EE_LAYERS[key];
-  const p = point || eePoint || (() => {   // NEW: nothing selected yet -> the middle of the view
-    const c = map.getCenter();
-    return { id: 'view', lon: c.lng, lat: c.lat, cell_km: 5 };
-  })();
+  const p = point || eeTarget();
   if (!spec || !p || !map) return;
   if (!EE.ready) { eeNote('Sign in first — the overlays need Earth Engine.'); return; }
   if (eeActive.forPoint === p.id && map.getLayer(eeLayerId())) return;
@@ -3192,6 +3201,36 @@ async function initNorway() {
   norUseLayers(layers);
 }
 
+/** NEW (labeller): the loaded patch, as an Earth Engine box covering all of it (`setEeArea`); null = none. */
+let eeArea = null;
+/** Where the overlay is computed: the patch while the view is on it; else the selected point while it is in view;
+ *  else the view itself (its size, 7-25 km). The box used to be 7 km round the last click, or the view's centre with
+ *  nothing selected, and nothing moved it when a patch was loaded: a patch (9-17 km) was never wholly covered, and the
+ *  layer stayed wherever the last click had been, often another patch. */
+function eeTarget() {
+  const c = map.getCenter();
+  if (eeArea && eeInside(eeArea, c.lng, c.lat, 1)) return eeArea;
+  if (eePoint && map.getBounds().contains([eePoint.lon, eePoint.lat])) return eePoint;
+  const b = map.getBounds();
+  const wKm = (b.getEast() - b.getWest()) * 111.320 * Math.cos(c.lat * Math.PI / 180), hKm = (b.getNorth() - b.getSouth()) * 110.574;
+  const km = Math.min(25, Math.max(7, Math.max(wKm, hKm) * 1.2));
+  return { id: 'view:' + c.lng.toFixed(3) + ',' + c.lat.toFixed(3) + ':' + km.toFixed(0), lon: c.lng, lat: c.lat, box_km: km };
+}
+/** Re-mint the overlay if what it should cover has moved: kept while the minted box is at least as large as the
+ *  target's and the target's centre is in its central 60% (each mint is a round trip and re-requests the tiles). */
+function eeFollow() {
+  if (!EE.ready || !eeActive.key || !map) return;
+  const t = eeTarget(), m = eeActive.minted;
+  if (m && eeActive.forPoint && map.getLayer(eeLayerId())
+      && (m.id === t.id || (eeBoxKm(m) >= eeBoxKm(t) && eeInside(m, t.lon, t.lat, 0.6)))) return;
+  eeShowLayer(t);
+}
+/** The loaded patch's extent ({lon, lat, km}: centre and side), or null when none is loaded. */
+function setEeArea(a) {
+  eeArea = a ? { id: 'area:' + a.lon.toFixed(4) + ',' + a.lat.toFixed(4) + ':' + a.km.toFixed(1), lon: a.lon, lat: a.lat, box_km: a.km } : null;
+  eeFollow();
+}
+
 function setPoint(p) {
   if (!p) return;
   NOR.pt = { lon: p.lon, lat: p.lat };
@@ -3208,17 +3247,7 @@ function setPoint(p) {
  *  re-requested): keep the layer while the point is inside the central 60% of the box it was minted for. */
 function eeOnPointChangeLoose(p) {
   eePoint = p;
-  if (!EE.ready || !eeActive.key) return;
-  const m = eeActive.minted;
-  // a patch bigger than the minted box needs a bigger box, wherever its centre is
-  if (m && (p.cell_km || 5) > (m.cell_km || 5)) { eeShowLayer(p); return; }
-  if (m && eeActive.forPoint) {
-    const km = (m.cell_km || 5) * 1.4 * 0.3;      // 60% of the box, as a half-width
-    const dy = (p.lat - m.lat) * 110.574;
-    const dx = (p.lon - m.lon) * 111.320 * Math.cos(m.lat * Math.PI / 180);
-    if (Math.abs(dx) < km && Math.abs(dy) < km) return;
-  }
-  eeShowLayer(p);
+  eeFollow();
 }
 
 async function loadAppConfig() {
@@ -3260,6 +3289,8 @@ export type MosaicMeta = {
 };
 export type ImageryApi = {
   setPoint: (p: { lon: number; lat: number; cellKm?: number } | null) => void;
+  /** The loaded patch's centre and side (km): the Earth Engine overlay covers all of it while the view is on it. */
+  setEeArea: (a: { lon: number; lat: number; km: number } | null) => void;
   showYear: (year: 2018 | 2024) => Promise<string>;
   /** imagery_a / imagery_b for a saved label: the capture notes of the imagery on screen (app.js 1483). */
   captureNotes: () => { a: string; b: string };
@@ -3309,19 +3340,20 @@ export async function mountImagery(m, h): Promise<ImageryApi> {
   initLayerControls();
   initWayback();
   initEE();
+  map.on('moveend', () => eeFollow());     // the overlay follows the view (eeTarget): re-minted only off its box
   NOR.layers = []; NOR.id = null; NOR.pt = null; NOR.local = false; NOR.product = null; NOR.shown = new Set(); NOR.srcs = [];
   initNorway();
   updateYearNote();
   idle(() => { if (wb.warm) wb.warm(); });
   return {
-    setPoint, showYear, setHidden: setLayersHidden, setLocalMosaic, setMosaicDisplay,
+    setPoint, setEeArea, showYear, setHidden: setLayersHidden, setLocalMosaic, setMosaicDisplay,
     onMosaicChange: (cb) => { norChangeCb = cb; norNotify(); },
     onMosaicMeta: (cb) => { norMetaCb = cb; norMetaNotify(); }, setMosaicView,
     // b only while the swipe is on: with one picture on screen there is no second imagery to record
     captureNotes: () => ({ a: wbCaptureNote('a'), b: wbCmp.on ? wbCaptureNote('b') : '' }),
     debug: () => ({ mapSource, wbYear: wb.year, wbOn: wb.on, wbCmpOn: wbCmp.on, wbIdx: wb.idx, wbIdxB: wbCmp.idxB,
                     release: wb.releases[wb.idx]?.date, releaseB: wb.releases[wbCmp.idxB]?.date,
-                    ee: { ready: EE.ready, key: eeActive.key, layer: eeActive.layerId },
+                    ee: { ready: EE.ready, key: eeActive.key, layer: eeActive.layerId, minted: eeActive.minted ? { id: eeActive.minted.id, lon: eeActive.minted.lon, lat: eeActive.minted.lat, km: eeBoxKm(eeActive.minted) } : null },
                     base: $('base-select').value, hidden, yearLabel: yearLabel && yearLabel.text }),
   };
 }
